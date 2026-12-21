@@ -1823,14 +1823,14 @@ class TestListFreshCli:
             ["claude-swap", "list", "--json", "--fresh"]
         )
         list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True, fresh=True,
+            show_token_status=False, json_output=True, usable_first=False, fresh=True,
         )
         assert json.loads(capsys.readouterr().out)["accounts"] == []
 
     def test_list_fresh_without_json_is_forwarded(self):
         list_accounts = self._list_accounts_after(["claude-swap", "list", "--fresh"])
         list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=False, fresh=True,
+            show_token_status=False, json_output=False, usable_first=False, fresh=True,
         )
 
     def test_legacy_list_flag_takes_fresh_too(self):
@@ -1838,7 +1838,7 @@ class TestListFreshCli:
             ["claude-swap", "--list", "--fresh", "--json"]
         )
         list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True, fresh=True,
+            show_token_status=False, json_output=True, usable_first=False, fresh=True,
         )
 
     @pytest.mark.parametrize("verb", [["status"], ["switch"], ["status", "--json"]])

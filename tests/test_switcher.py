@@ -15980,8 +15980,10 @@ class TestActiveReloginRecovery:
         assert s._read_account_credentials("1", self.EMAIL) == new
         assert not self._row(s).token_dead()
         # Ownership is settled and the backup saved before the usage request.
-        assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
-        net.profile.assert_called_once_with("at-new")
+        # The last probe is the limit-resets read's own, made after a good
+        # usage read with the same token (its request is stubbed by conftest).
+        assert [c[0] for c in net.mock_calls] == ["profile", "usage", "profile"]
+        assert [c.args for c in net.profile.call_args_list] == [("at-new",), ("at-new",)]
 
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
@@ -17147,7 +17149,7 @@ class TestLimitResetsInTheFetchPass:
     def _fake(self, calls, grant_for=("2",)):
         """A fetch that asks the resets gate as the real one does, right
         before it would send the read, and notes whether it was let through."""
-        def fake(info, rejected_fp=None, limit_resets=None):
+        def fake(info, rejected_fp=None, limit_resets=None, **_):
             num = str(info[0])
             # As the real read does: reserve, then admit the account the
             # probe names (the slot's own here).
@@ -17813,7 +17815,7 @@ class TestLimitResetsAfterReplacement:
 
         calls = []
 
-        def fetch(info, rejected_fp=None, limit_resets=None):
+        def fetch(info, rejected_fp=None, limit_resets=None, **_):
             calls.append((str(info[0]), limit_resets is not None))
             return FetchRecord(usage={"seven_day": {"pct": 6.0}})
 
@@ -17923,7 +17925,7 @@ class TestSnapshotIdsReadTogether:
         )
         fetched = []
 
-        def fetch(info, rejected_fp=None, limit_resets=None):
+        def fetch(info, rejected_fp=None, limit_resets=None, **_):
             fetched.append(str(info[0]))
             if str(info[0]) == "2":
                 # While the pass runs, slot 2 moves to the same account in org B.

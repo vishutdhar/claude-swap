@@ -3483,7 +3483,7 @@ class TestFetchUsageWithLimitResets:
         monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: probed.append(token) or _profile_by_token(token))
         calls = []
 
-        def usage(token):
+        def usage(token, **_):
             calls.append(token)
             if len(calls) == 1:
                 raise urllib.error.HTTPError("u", 401, "Unauthorized", hdrs=None, fp=None)
@@ -3506,7 +3506,9 @@ class TestLimitResetsGate:
 
     @staticmethod
     def _creds():
-        return json.dumps({"claudeAiOauth": {"accessToken": "tok", "scopes": ["user:inference"]}})
+        # A Claude Code login's scopes: an inference-only token with no
+        # refresh token is a setup-token, which never reaches the usage read.
+        return json.dumps({"claudeAiOauth": {"accessToken": "tok", "scopes": ["user:inference", "user:profile"]}})
 
     @pytest.mark.parametrize("reserve", [False, OSError("store unwritable")])
     def test_a_refused_or_failing_reservation_sends_nothing(self, monkeypatch, reserve):

@@ -159,7 +159,8 @@ def test_an_alias_is_set_on_the_new_account(temp_home: Path):
 
     _login(s, _sign_in(*B), alias="Work")
 
-    assert s._get_sequence_data()["accounts"]["2"]["alias"] == "work"
+    # An alias keeps the case it was typed in; lookups fold case.
+    assert s._get_sequence_data()["accounts"]["2"]["alias"] == "Work"
 
 
 def test_an_alias_another_account_holds_stores_nothing(temp_home: Path):

@@ -115,8 +115,14 @@ def _snap(*entries):
 
 
 def _account_items(app):
+    """The account block: the rows up to the next separator, after the
+    auto-switch health row and its separator when that row is drawn."""
+    items = list(app.menu._menu.itemArray())
+    health = app._health_item
+    if health is not None and items and items[0] is health._menuitem:
+        items = items[2:]
     out = []
-    for item in app.menu._menu.itemArray():
+    for item in items:
         if item.isSeparatorItem():
             break
         out.append(item)
@@ -777,6 +783,7 @@ def test_a_refresh_reads_the_guards_marker_into_the_snapshot(app, monkeypatch):
         def __init__(self, number, email, is_active, disabled):
             self.number, self.email, self.is_active, self.disabled = number, email, is_active, disabled
             self.alias, self.org_uuid, self.usage = None, "", _Usage()
+            self.login_expires_at = None
 
     class _Raw:
         accounts = [_Acct("1", "a@x.com", True, False), _Acct("2", "b@x.com", False, True)]
@@ -1953,9 +1960,10 @@ def test_a_failed_read_reaches_the_log_once_without_its_message(app, caplog):
         _wait_idle(app)
     (line,) = _warnings(caplog)
     # The innermost frame inside the package: this fake source lives outside
-    # it, so that is the worker's own call; the frames go all the way down.
+    # it, so that is the worker's snapshot step (``_take_worker_snapshot``,
+    # which makes the call); the frames go all the way down.
     assert line.startswith("menubar snapshot failed: RuntimeError at menubar.py:")
-    assert line.endswith(" in _worker")
+    assert line.endswith(" in _take_worker_snapshot")
     (frames,) = [
         r.getMessage() for r in caplog.records
         if r.name == "claude-swap" and r.levelno == logging.DEBUG
