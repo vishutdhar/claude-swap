@@ -834,7 +834,7 @@ class TestCLI:
     def test_the_command_line_save_keeps_every_menu_bar_setting(self, monkeypatch, tmp_path):
         # cswap menubar --auto-switch loads and saves menubar_settings.json
         # through the menu bar's dataclass: the fork's seven keys ride along
-        # with their values, and the file stays owner-only.
+        # with their values, and on POSIX the file stays owner-only.
         path = self._menubar_settings(monkeypatch, tmp_path)
         fork_keys = {
             "show_usage_bars": False,
@@ -852,7 +852,8 @@ class TestCLI:
         saved = json.loads(path.read_text())
         assert saved["auto_switch_enabled"] is True
         assert {key: saved.get(key) for key in fork_keys} == fork_keys
-        assert path.stat().st_mode & 0o777 == 0o600
+        if sys.platform != "win32":  # the atomic writer sets the mode on POSIX only
+            assert path.stat().st_mode & 0o777 == 0o600
 
     def test_service_status_reports_auto_switch(self, monkeypatch, tmp_path, capsys):
         path = self._menubar_settings(monkeypatch, tmp_path)
