@@ -2373,11 +2373,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 rumps.notification("claude-swap", "Could not open dashboard", dashboard_error)
             self._refresh_health_row()
 
-        def _health(self):
+        def _health(self, snap=None):
+            """The health row's ``(label, attention)``, dated from ``snap``
+            (the rebuild's one read of the snapshot), else the current one."""
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
-                usage_age=active_usage_age(self.snapshot),
+                usage_age=active_usage_age(self.snapshot if snap is None else snap),
                 refresh_interval=self.settings.refresh_interval,
             )
 
@@ -2598,7 +2600,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # moment, and every part of this menu must describe one snapshot.
             snap = self.snapshot
             codex = self._codex_shown()  # likewise read once
-            health, attention = self._health()
+            health, attention = self._health(snap)
             self._health_attention = attention
             self._set_title(snap, codex)
             # Stop a rumps memory leak: rumps registers each menu item's callback
