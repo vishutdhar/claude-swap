@@ -175,11 +175,12 @@ def usage_api(monkeypatch):
     return api
 
 
-def usage_body(h5: float, d7: float, fable: float, spend: float, limit: float) -> dict:
+def usage_body(h5: float | None, d7: float, fable: float, spend: float, limit: float) -> dict:
     """The endpoint's answer, ``spend`` percent of ``limit`` used (it states amounts in hundredths)."""
     now = time.time()
     return {
-        "five_hour": {"utilization": h5, "resets_at": _iso(now + 3 * HOUR)},
+        # null: the account has no such limit (oauth._reported_window reads a missing key or {} the same).
+        "five_hour": None if h5 is None else {"utilization": h5, "resets_at": _iso(now + 3 * HOUR)},
         "seven_day": {"utilization": d7, "resets_at": _iso(now + 3 * DAY)},
         "extra_usage": {
             # Not in USD, which cswap fills in when the answer names no currency.
@@ -724,16 +725,21 @@ _WINDOW_BOOLEANS = ("aheadOfPace", "willLastToReset")
 _PACE_KEYS = {"expectedPct", "aheadOfPace"}  # what the widget draws the pace tick from
 
 
-def _usage_figures(usage: dict) -> dict:
+def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
     """Each window of one W1 reading with its own figures, every value of its type.
 
     The row names four windows, each with ``pct`` and ``resetsAt``, a scoped
     one also with a ``name`` and the spend with its amounts and currency. The
     pace is a weekly window's alone. It is typed when it is there, as the
     countdown and the clock are: not every reading has one.
+
+    ``five_hour`` False says the endpoint reported no five-hour window: the
+    reading must then have no such key, and neither have the figures.
     """
     assert isinstance(usage, dict) and isinstance(usage["scoped"], list), usage
-    for window in (usage["fiveHour"], usage["sevenDay"], usage["spend"], *usage["scoped"]):
+    assert ("fiveHour" in usage) is five_hour, usage
+    session = [usage["fiveHour"]] if five_hour else []
+    for window in (*session, usage["sevenDay"], usage["spend"], *usage["scoped"]):
         assert isinstance(window, dict) and {"pct", "resetsAt"} <= window.keys(), window
         for name, value in window.items():
             if name in _WINDOW_NUMBERS:
@@ -743,17 +749,17 @@ def _usage_figures(usage: dict) -> dict:
             elif name in _WINDOW_BOOLEANS:
                 assert isinstance(value, bool), (name, value)
         assert 0 <= window.get("expectedPct", 0) <= 100, window
-    assert _PACE_KEYS.isdisjoint(usage["fiveHour"]), usage["fiveHour"]
+    assert all(_PACE_KEYS.isdisjoint(window) for window in session), session
     assert all(window["name"] for window in usage["scoped"]), usage["scoped"]
     return {
-        "fiveHour": usage["fiveHour"]["pct"],
+        **{"fiveHour": window["pct"] for window in session},
         "sevenDay": usage["sevenDay"]["pct"],
         "scoped": [(window["name"], window["pct"]) for window in usage["scoped"]],
         "spend": {key: usage["spend"][key] for key in ("pct", "used", "limit", "currency")},
     }
 
 
-def _list_answer(out: str) -> dict:
+def _list_answer(out: str, *, five_hour: bool = True) -> dict:
     """``list --json``'s one object, every value of the type row W1 states."""
     answer = json.loads(out)
     assert _is_integer(answer["schemaVersion"]), answer["schemaVersion"]
@@ -765,10 +771,10 @@ def _list_answer(out: str) -> dict:
         assert isinstance(row["usageStatus"], str)
         assert isinstance(row.get("alias", ""), str)  # there when one is set
         if row["usage"] is not None:
-            _usage_figures(row["usage"])
+            _usage_figures(row["usage"], five_hour=five_hour)
             assert isinstance(row["usageFetchedAt"], str)
         else:
-            _usage_figures(row["lastGoodUsage"])
+            _usage_figures(row["lastGoodUsage"], five_hour=five_hour)
             assert isinstance(row["lastGoodFetchedAt"], str)
         if row["usageStatus"] == "unavailable":
             assert isinstance(row["usageError"], str)
@@ -788,15 +794,20 @@ def _assert_refused(out: str) -> None:
 
 class TestUsageWidgetList:
     @pytest.fixture
-    def widget_fleet(self, fleet, usage_api):
+    def five_hours(self):
+        """Slot 1's and slot 2's five-hour figure, None for no such window; a test may parametrize it."""
+        return 8, 12
+
+    @pytest.fixture
+    def widget_fleet(self, fleet, usage_api, five_hours):
         # Slot 2 is the live one, so that its number is not the schema's 1.
         fleet.add(1, "a@example.com")
         fleet.add(2, "b@example.com")
         fleet.log_in(2, "b@example.com")
         fleet.switcher.set_alias("2", "work")
         usage_api.answers = {
-            "sk-1": usage_body(8, 10, 15, spend=3, limit=700),
-            "sk-2": usage_body(12, 40, 30, spend=5, limit=900),
+            "sk-1": usage_body(five_hours[0], 10, 15, spend=3, limit=700),
+            "sk-2": usage_body(five_hours[1], 40, 30, spend=5, limit=900),
         }
         # Both read two days ago, as the store keeps them, then slot 1's
         # token starts failing: its row carries last good usage and an error.
@@ -808,14 +819,15 @@ class TestUsageWidgetList:
         return fleet
 
     @staticmethod
-    def _assert_lists(capsys, argv: list[str], *, live: dict) -> None:
+    def _assert_lists(capsys, argv: list[str], *, live: dict, five_hour: bool = True) -> None:
         """``argv`` lists the widget fleet: slot 2 live at ``live``, slot 1 failing.
 
         Slot 1's last good reading is compared whole. No figure appears in
-        two windows, so none can stand in for another.
+        two windows, so none can stand in for another. ``five_hour`` says
+        whether the two readings have that window.
         """
         assert _cswap(argv) == 0
-        answer = _list_answer(capsys.readouterr().out)
+        answer = _list_answer(capsys.readouterr().out, five_hour=five_hour)
         assert answer["schemaVersion"] == 1
         assert answer["activeAccountNumber"] == 2
         one, two = sorted(answer["accounts"], key=lambda row: row["number"])
@@ -824,14 +836,14 @@ class TestUsageWidgetList:
             2, "b@example.com", "work", True,
         )
         assert two["usageStatus"] == "ok"
-        assert _usage_figures(two["usage"]) == live
+        assert _usage_figures(two["usage"], five_hour=five_hour) == live
 
         assert (one["number"], one["email"], one["active"]) == (1, "a@example.com", False)
         assert one["usage"] is None
         assert one["usageStatus"] == "unavailable"
         assert one["usageError"] == "http-500"
-        assert _usage_figures(one["lastGoodUsage"]) == {
-            "fiveHour": 8, "sevenDay": 10, "scoped": [("Fable", 15)],
+        assert _usage_figures(one["lastGoodUsage"], five_hour=five_hour) == {
+            **({"fiveHour": 8} if five_hour else {}), "sevenDay": 10, "scoped": [("Fable", 15)],
             "spend": {"pct": 3, "used": 21, "limit": 700, "currency": "EUR"},
         }
 
@@ -847,6 +859,16 @@ class TestUsageWidgetList:
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
         self._assert_lists(capsys, argv, live={
             "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)],
+            "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
+        })
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    @pytest.mark.parametrize("five_hours", [(None, None)], ids=["no-five-hour"])
+    def test_usage_widget_list_leaves_out_a_window_not_reported(self, widget_fleet, capsys, fresh):
+        # As the owner's accounts are; a made-up window at 0 would draw a wrong session row.
+        argv = ["list", "--json"] + (["--fresh"] if fresh else [])
+        self._assert_lists(capsys, argv, five_hour=False, live={
+            "sevenDay": 40, "scoped": [("Fable", 30)],
             "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
         })
 
