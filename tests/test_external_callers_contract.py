@@ -303,61 +303,32 @@ def _serve(monkeypatch, readings):
     monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", _entries_for(readings))
 
 
-class TestRotationJobExitCodes:
-    def test_rotation_job_exit_codes_are_the_tick_outcomes(self):
-        assert {o.name: o.value for o in TickOutcome} == {
-            "SWITCHED": 0, "ERROR": 1, "NO_ACTION": 2, "BLOCKED": 3,
-        }
-
-    def test_rotation_job_exit_0_when_it_switches(self, three_accounts, monkeypatch, capsys):
-        _serve(monkeypatch, {
-            "1": _reading(50, 5 * DAY, 40),
-            "2": _reading(20, 1 * DAY, 20),  # resets sooner, plenty of room
-            "3": _reading(30, 4 * DAY, 30),
-        })
-        assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
-        assert [e["event"] for e in _json_lines(capsys.readouterr().out)][-1] == "switch"
-
-    def test_rotation_job_exit_2_when_nothing_is_to_do(self, three_accounts, monkeypatch, capsys):
-        _serve(monkeypatch, {
-            "1": _reading(50, 1 * DAY, 40),  # already the soonest reset
-            "2": _reading(20, 4 * DAY, 20),
-            "3": _reading(30, 5 * DAY, 30),
-        })
-        assert _cswap(ROTATION_PHASE_1) == 2
-        assert _json_lines(capsys.readouterr().out)[-1]["event"] == "no-switch"
-        assert three_accounts.switcher.current_account_number() == "1"
-
-    def test_rotation_job_exit_3_when_blocked(self, three_accounts, monkeypatch, capsys):
-        _serve(monkeypatch, {
-            "1": _reading(100, 2 * DAY, 100),
-            "2": _reading(100, 1 * DAY, 100),
-            "3": _reading(100, 3 * DAY, 100),
-        })
-        assert _cswap(ROTATION_PHASE_1) == 3
-        _json_lines(capsys.readouterr().out)
-        assert three_accounts.switcher.current_account_number() == "1"
-
-    def test_rotation_job_exit_1_on_an_error(self, three_accounts, capsys):
-        three_accounts.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
-        assert _cswap(ROTATION_PHASE_1) == 1
-        _json_lines(capsys.readouterr().out)  # still one object per line
+def _is_integer(value) -> bool:
+    return type(value) is int  # not true and not 1.0, which compare equal to 1
 
 
 def _is_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_account_ref(value) -> bool:
+    """An account as cswap names one: an integer ``number`` and an ``email``."""
+    return isinstance(value, dict) and _is_integer(value["number"]) and isinstance(value["email"], str)
+
+
+def _the_event(events: list[dict], kind: str) -> dict:
+    (event,) = [e for e in events if e["event"] == kind]
+    return event
+
+
 def _poll_event(events: list[dict]) -> dict:
-    """The stream's one ``poll`` event, every value of the shape row C4 states.
+    """The stream's one ``poll`` event, every value of the type row C4 states.
 
     The rotation job uses the active number as an integer and every
-    percentage as a number, a headroom also as null. true, false and 1.0
-    compare equal to 1, 0 and 1, so the types are checked apart from the values.
+    percentage as a number, a headroom also as null.
     """
-    (poll,) = [e for e in events if e["event"] == "poll"]
-    assert type(poll["active"]["number"]) is int
-    assert isinstance(poll["active"]["email"], str)
+    poll = _the_event(events, "poll")
+    assert _is_account_ref(poll["active"]), poll["active"]
     headroom, windows = poll["headroomPct"], poll["windowsPct"]
     assert isinstance(headroom, dict)
     for num, left in headroom.items():
@@ -370,45 +341,151 @@ def _poll_event(events: list[dict]) -> dict:
     return poll
 
 
+def _switch_event(events: list[dict]) -> dict:
+    """The stream's one ``switch`` event: two integer numbers, ``dryRun`` a Boolean."""
+    switch = _the_event(events, "switch")
+    assert _is_integer(switch["from"]["number"]), switch["from"]
+    assert _is_account_ref(switch["to"]), switch["to"]
+    assert isinstance(switch["trigger"], str)
+    assert isinstance(switch["dryRun"], bool)
+    return switch
+
+
+def _no_switch_event(events: list[dict]) -> dict:
+    """The stream's one ``no-switch`` event: ``reason`` and ``detail`` are text."""
+    no_switch = _the_event(events, "no-switch")
+    assert isinstance(no_switch["reason"], str)
+    assert isinstance(no_switch["detail"], str)  # free wording, and it may be empty
+    return no_switch
+
+
+def _quarantine_event(events: list[dict]) -> dict:
+    """The stream's one ``account-quarantined`` event: its number is text, unlike a switch's."""
+    quarantined = _the_event(events, "account-quarantined")
+    for field in ("number", "email", "reason"):
+        assert isinstance(quarantined[field], str), (field, quarantined[field])
+    return quarantined
+
+
+def _assert_polled_at_50_20_30(events: list[dict]) -> None:
+    """The poll of accounts 1 to 3 at 50, 20 and 30 of their week and 40, 15 and 25 of the model's.
+
+    No two of an account's windows share a figure, so neither can stand in
+    for the other. The headroom is 100 less the fuller of the two.
+    """
+    poll = _poll_event(events)
+    assert poll["active"] == {"number": 1, "email": "a@example.com"}
+    assert poll["headroomPct"] == {"1": 50.0, "2": 80.0, "3": 70.0}
+    assert poll["windowsPct"] == {
+        "1": {"7d": 50.0, "Fable": 40.0},
+        "2": {"7d": 20.0, "Fable": 15.0},
+        "3": {"7d": 30.0, "Fable": 25.0},
+    }
+
+
+def _assert_moved_from_1_to_2(events: list[dict], *, dry_run: bool) -> None:
+    """The switch event of a consume-first move, live or only decided."""
+    switch = _switch_event(events)
+    assert switch["from"]["number"] == 1
+    assert switch["to"] == {"number": 2, "email": "b@example.com"}
+    assert switch["trigger"] == "consume-first"
+    assert switch["dryRun"] is dry_run
+
+
+class TestRotationJobExitCodes:
+    def test_rotation_job_exit_codes_are_the_tick_outcomes(self):
+        codes = {o.name: o.value for o in TickOutcome}
+        assert codes == {"SWITCHED": 0, "ERROR": 1, "NO_ACTION": 2, "BLOCKED": 3}
+        # Python exits 1 for sys.exit(0.0): a code must be an integer to be the code.
+        assert all(_is_integer(code) for code in codes.values()), codes
+
+    def test_rotation_job_exit_0_when_it_switches(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
+        })
+        assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
+        events = _json_lines(capsys.readouterr().out)
+        _assert_polled_at_50_20_30(events)
+        _assert_moved_from_1_to_2(events, dry_run=True)
+        assert events[-1]["event"] == "switch"
+
+    def test_rotation_job_exit_2_when_nothing_is_to_do(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {
+            "1": _reading(50, 1 * DAY, 40),  # already the soonest reset
+            "2": _reading(20, 4 * DAY, 15),
+            "3": _reading(30, 5 * DAY, 25),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 2
+        events = _json_lines(capsys.readouterr().out)
+        _assert_polled_at_50_20_30(events)
+        assert _no_switch_event(events)["reason"] == "already-consuming-soonest"
+        assert events[-1]["event"] == "no-switch"
+        assert three_accounts.switcher.current_account_number() == "1"
+
+    def test_rotation_job_exit_3_when_blocked(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {  # each full on one window, whichever it is
+            "1": _reading(100, 2 * DAY, 97),
+            "2": _reading(98, 1 * DAY, 100),
+            "3": _reading(100, 3 * DAY, 96),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 3
+        # The poll is how the job sees why: no headroom anywhere, a number 0
+        # and not null (unknown) or false.
+        poll = _poll_event(_json_lines(capsys.readouterr().out))
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
+        assert poll["headroomPct"] == {"1": 0.0, "2": 0.0, "3": 0.0}
+        assert poll["windowsPct"] == {
+            "1": {"7d": 100.0, "Fable": 97.0},
+            "2": {"7d": 98.0, "Fable": 100.0},
+            "3": {"7d": 100.0, "Fable": 96.0},
+        }
+        assert three_accounts.switcher.current_account_number() == "1"
+
+    def test_rotation_job_exit_1_on_an_error(self, three_accounts, capsys):
+        three_accounts.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        assert _cswap(ROTATION_PHASE_1) == 1
+        # No poll event: the store is refused before any usage is read, and the
+        # stream is the error alone, which row C4 does not name.
+        _json_lines(capsys.readouterr().out)  # still one object per line
+
+
 class TestRotationJobEventStream:
     def test_rotation_job_reads_poll_and_switch_events(self, three_accounts, monkeypatch, capsys):
         three_accounts.add(4, "d@example.com")
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40, h5=10),
-            "2": _reading(20, 1 * DAY, 20, h5=5),
-            "3": _reading(30, 4 * DAY, 30, h5=0),
+            "2": _reading(20, 1 * DAY, 15, h5=5),
+            "3": _reading(30, 4 * DAY, 25, h5=0),
             "4": None,  # unknown this tick
         })
         assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
         events = _json_lines(capsys.readouterr().out)
         poll = _poll_event(events)
-        assert poll["active"]["number"] == 1
-        assert poll["active"]["email"] == "a@example.com"
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
         # Every managed account: 100 less its fullest window, Fable's among
         # them (50, 20 and 30 used), and null for the one not known.
         assert poll["headroomPct"] == {"1": 50.0, "2": 80.0, "3": 70.0, "4": None}
-        assert poll["windowsPct"]["1"] == {"5h": 10.0, "7d": 50.0, "Fable": 40.0}  # in any order
-        assert poll["windowsPct"]["2"] == {"5h": 5.0, "7d": 20.0, "Fable": 20.0}
-        (switch,) = [e for e in events if e["event"] == "switch"]
-        assert switch["from"]["number"] == 1
-        assert switch["to"] == {"number": 2, "email": "b@example.com"}
-        assert switch["trigger"] == "consume-first"
-        assert switch["dryRun"] is True
+        assert poll["windowsPct"] == {  # in any order; nothing for the one not known
+            "1": {"5h": 10.0, "7d": 50.0, "Fable": 40.0},
+            "2": {"5h": 5.0, "7d": 20.0, "Fable": 15.0},
+            "3": {"5h": 0.0, "7d": 30.0, "Fable": 25.0},
+        }
+        _assert_moved_from_1_to_2(events, dry_run=True)
 
     def test_rotation_job_switches_live_with_its_phase_1_line(self, three_accounts, monkeypatch, capsys):
         # The job's every-minute call as it runs, with no --dry-run: the
         # switch is made, the exit code says so, and the event says it was live.
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40),
-            "2": _reading(20, 1 * DAY, 20),  # resets sooner, plenty of room
-            "3": _reading(30, 4 * DAY, 30),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
         })
         assert _cswap(ROTATION_PHASE_1) == 0
-        (switch,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "switch"]
-        assert switch["from"]["number"] == 1
-        assert switch["to"] == {"number": 2, "email": "b@example.com"}
-        assert switch["trigger"] == "consume-first"
-        assert switch["dryRun"] is False
+        events = _json_lines(capsys.readouterr().out)
+        _assert_polled_at_50_20_30(events)
+        _assert_moved_from_1_to_2(events, dry_run=False)
         assert three_accounts.switcher.current_account_number() == "2"
         # That number also comes from the config's account when no login is
         # live, so the login and the account it belongs to are read as well.
@@ -427,42 +504,57 @@ class TestRotationJobEventStream:
         # percentage of false. The order of the keys is not part of the contract.
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40),  # no five-hour window
-            "2": _reading(20, 1 * DAY, 20, h5=0),  # a five-hour window at 0
-            "3": _reading(30, 4 * DAY, 30, h5=7),
+            "2": _reading(20, 1 * DAY, 15, h5=0),  # a five-hour window at 0
+            "3": _reading(30, 4 * DAY, 25, h5=7),
         })
         assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
-        poll = _poll_event(_json_lines(capsys.readouterr().out))
-        assert poll["active"]["number"] == 1
+        events = _json_lines(capsys.readouterr().out)
+        poll = _poll_event(events)
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
+        assert poll["headroomPct"] == {"1": 50.0, "2": 80.0, "3": 70.0}
         windows = poll["windowsPct"]
-        assert windows["1"] == {"7d": 50.0, "Fable": 40.0}
         assert "5h" not in windows["1"]
-        assert windows["2"] == {"5h": 0.0, "7d": 20.0, "Fable": 20.0}
-        assert windows["3"] == {"5h": 7.0, "7d": 30.0, "Fable": 30.0}
+        assert windows == {
+            "1": {"7d": 50.0, "Fable": 40.0},
+            "2": {"5h": 0.0, "7d": 20.0, "Fable": 15.0},
+            "3": {"5h": 7.0, "7d": 30.0, "Fable": 25.0},
+        }
+        _assert_moved_from_1_to_2(events, dry_run=True)
 
     def test_rotation_job_reads_the_no_switch_reason_and_detail(
         self, three_accounts, monkeypatch, capsys
     ):
         _serve(monkeypatch, {
-            "1": _reading(50, 1 * DAY, 40),
-            "2": _reading(20, 4 * DAY, 20),
-            "3": _reading(30, 5 * DAY, 30),
+            "1": _reading(50, 1 * DAY, 40),  # already the soonest reset
+            "2": _reading(20, 4 * DAY, 15),
+            "3": _reading(30, 5 * DAY, 25),
         })
         _cswap(ROTATION_PHASE_1)
-        (no_switch,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "no-switch"]
-        assert isinstance(no_switch["reason"], str) and no_switch["reason"]
-        assert isinstance(no_switch["detail"], str)
+        events = _json_lines(capsys.readouterr().out)
+        _assert_polled_at_50_20_30(events)
+        no_switch = _no_switch_event(events)
+        assert no_switch["reason"] == "already-consuming-soonest"
+        assert no_switch["detail"]  # says something here
 
     def test_rotation_job_reads_the_quarantine_event(self, fleet, monkeypatch, capsys):
         fleet.add(1, "a@example.com")
         fleet.add(2, "b@example.com", credentials=json.dumps({"note": "no login in here"}))
         fleet.log_in(1, "a@example.com")
-        _serve(monkeypatch, {"1": _reading(100, 2 * DAY, 100), "2": _reading(20, 1 * DAY, 20)})
+        _serve(monkeypatch, {"1": _reading(100, 2 * DAY, 97), "2": _reading(20, 1 * DAY, 15)})
         assert _cswap(ROTATION_PHASE_1) == 3
         events = _json_lines(capsys.readouterr().out)
-        (quarantined,) = [e for e in events if e["event"] == "account-quarantined"]
+        poll = _poll_event(events)
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
+        assert poll["headroomPct"] == {"1": 0.0, "2": 80.0}
+        assert poll["windowsPct"] == {
+            "1": {"7d": 100.0, "Fable": 97.0},
+            "2": {"7d": 20.0, "Fable": 15.0},
+        }
+        quarantined = _quarantine_event(events)
         assert quarantined["number"] == "2"
         assert quarantined["email"] == "b@example.com"
-        assert isinstance(quarantined["reason"], str) and quarantined["reason"]
+        assert quarantined["reason"] == "invalid_grant"  # no login stored reads as a dead one
+        assert _no_switch_event(events)["reason"] == "no-viable-target"
 
 
 # --- C5: switch N --json --------------------------------------------------------------
