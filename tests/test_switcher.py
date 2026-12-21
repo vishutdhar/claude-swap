@@ -3738,6 +3738,33 @@ class TestListFresh:
     def _ages(payload):
         return {str(r["number"]): r["usageAgeSeconds"] for r in payload["accounts"]}
 
+    def test_fresh_and_usable_first_order_the_fresh_readings(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        # Served from the store, both slots are usable and keep their order;
+        # re-measured now, slot 1 has hit its 5h limit, so usable-first puts
+        # slot 2 ahead of it. The order is the fresh readings'.
+        s = self._switcher(sample_sequence_data)
+        self._seed(s)
+        soon = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        week = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        new = {
+            "1": {"five_hour": {"pct": 100.0, "resets_at": soon}, "seven_day": {"pct": 21.0, "resets_at": week}},
+            "2": {"five_hour": {"pct": 31.0, "resets_at": soon}, "seven_day": {"pct": 41.0, "resets_at": week}},
+        }
+        live, backup = self._creds()
+        with live, backup, patch.object(
+            s, "_fetch_account_usage",
+            side_effect=lambda info, **_: FetchRecord(usage=new[str(info[0])]),
+        ) as fetch:
+            served = s.list_accounts(json_output=True, usable_first=True)
+            assert fetch.call_args_list == []
+            payload = s.list_accounts(json_output=True, fresh=True, usable_first=True)
+        assert [str(r["number"]) for r in served["accounts"]] == ["1", "2"]
+        assert sorted(str(c.args[0][0]) for c in fetch.call_args_list) == ["1", "2"]
+        assert [str(r["number"]) for r in payload["accounts"]] == ["2", "1"]
+        assert payload["accounts"][1]["usage"]["fiveHour"]["pct"] == 100.0
+
     def test_plain_list_serves_rows_inside_the_ttl_without_fetching(
         self, temp_home, mock_claude_config, sample_sequence_data
     ):

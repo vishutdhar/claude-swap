@@ -3005,3 +3005,30 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestFreshBesideStruckOk:
+    """``fresh`` (``cswap list --fresh``) and upstream's ``struck_ok`` meet in
+    ``reserve``: the dead-token guard runs first, and ``fresh`` lifts only
+    "not due yet" (the serve TTL and the poll plan)."""
+
+    def _struck_inside_the_ttl(self, store, clock):
+        """Slot 1 read just now, its next poll far ahead, and struck dead."""
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT, plans={"1": (clock.now + 600.0, 600.0)})
+        table = json.loads(store.path.read_text())
+        table["accounts"]["1"]["authDeadStrikes"] = usage_store.AUTH_DEAD_STRIKES
+        store.path.write_text(json.dumps(table))
+        clock.advance(1)
+
+    def test_fresh_never_re_measures_a_struck_row_upstream_holds_back(self, store, clock):
+        self._struck_inside_the_ttl(store, clock)
+        assert store.reserve(["1"], IDENT, respect_plans=True, fresh=True) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=False, fresh=True) == {}
+
+    def test_fresh_lifts_not_due_yet_for_a_slot_named_struck_ok(self, store, clock):
+        self._struck_inside_the_ttl(store, clock)
+        # Named struck_ok, it is still not due inside the TTL ...
+        assert store.reserve(["1"], IDENT, respect_plans=True, struck_ok={"1"}) == {}
+        # ... until a forced re-measure asks for it now.
+        won = store.reserve(["1"], IDENT, respect_plans=True, fresh=True, struck_ok={"1"})
+        assert set(won) == {"1"}
