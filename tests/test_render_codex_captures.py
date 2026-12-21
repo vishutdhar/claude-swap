@@ -12,6 +12,7 @@ from __future__ import annotations
 import builtins
 import io
 import os
+import re
 import threading
 
 import pytest
@@ -111,13 +112,22 @@ def test_codex_states_scene_shows_nothing_left_as_no_pill():
 # --- the four account states ---------------------------------------------------------
 
 
+REFUSED = (
+    (builtins, "open"), (io, "open"), (os, "open"), (os, "stat"),
+    (os, "lstat"), (os, "scandir"), (os, "listdir"), (os, "readlink"),
+)
+
+
 @pytest.fixture
 def scene(monkeypatch):
-    """Builds a registered scene's panels with every way to a file refused.
+    """Builds a registered scene's panels with these calls refused:
+    ``builtins.open``, ``io.open``, ``os.open``, ``os.stat``, ``os.lstat``,
+    ``os.scandir``, ``os.listdir`` and ``os.readlink``.
 
-    A scene is made of typed values. One that opens a file, or stats one,
-    shows whatever the machine it runs on holds: it fails here, at the call
-    and before anything is read.
+    A scene is made of typed values. One that goes to a file shows whatever
+    the machine it runs on holds: it fails here, at the call and before
+    anything is read. This is a tripwire for the calls by which Python code
+    opens or looks at a file, not a proof against every system call.
     """
     here = threading.get_ident()
 
@@ -134,7 +144,7 @@ def scene(monkeypatch):
         panels, highlighted = captures.SCENES[name]
         assert highlighted is False
         with monkeypatch.context() as patched:
-            for module, function in ((builtins, "open"), (io, "open"), (os, "open"), (os, "stat")):
+            for module, function in REFUSED:
                 patched.setattr(
                     module, function, refusing(f"{module.__name__}.{function}", getattr(module, function))
                 )
@@ -147,18 +157,47 @@ def _rows(panel):
     return [(row.label, row.pct_text, row.note, row.urgent) for row in panel.rows]
 
 
-def test_a_scene_that_reads_a_file_fails(scene, monkeypatch, tmp_path):
-    # The control for the four tests below: the marker read they must not
-    # make is refused, whether the marker is there or not.
+# A scene for each refused call, making that call and no other. Typed here, not
+# taken from REFUSED: a call that leaves the list fails its control. Each looks
+# its function up when it runs, so it meets the refusal and not the real one.
+CONTROLS = {
+    "builtins.open": lambda at: open(at["file"], "rb"),
+    "io.open": lambda at: io.open(at["file"], "rb"),
+    "os.open": lambda at: os.open(at["file"], os.O_RDONLY),
+    "os.stat": lambda at: os.stat(at["file"]),
+    "os.lstat": lambda at: os.lstat(at["file"]),
+    "os.scandir": lambda at: os.scandir(at["folder"]),
+    "os.listdir": lambda at: os.listdir(at["folder"]),
+    "os.readlink": lambda at: os.readlink(at["link"]),
+}
+
+
+@pytest.mark.parametrize("call", CONTROLS)
+def test_a_scene_that_makes_a_refused_call_fails(scene, monkeypatch, tmp_path, call):
+    # The control for the four tests below. What the call asks for is there,
+    # so without the refusal it would answer and the scene would build.
+    at = {"folder": tmp_path, "file": tmp_path / "file", "link": tmp_path / "link"}
+    at["file"].write_text("typed")
+    at["link"].symlink_to(at["file"])
+    monkeypatch.setitem(captures.SCENES, "control", (lambda: CONTROLS[call](at), False))
+    with pytest.raises(pytest.fail.Exception, match=re.escape(f"went to the file system: {call}(")):
+        scene("control")
+
+
+def test_every_refused_call_has_a_control():
+    assert {f"{module.__name__}.{function}" for module, function in REFUSED} == set(CONTROLS)
+
+
+def test_a_scene_that_reads_the_hold_marker_fails(scene, monkeypatch, tmp_path):
+    # The marker read the four tests below must not make is refused, whether
+    # the marker is there or not.
     marker = tmp_path / "marker"
     monkeypatch.setitem(captures.SCENES, "reads", (lambda: menubar.read_hold_marker(marker), False))
-    monkeypatch.setitem(captures.SCENES, "stats", (marker.stat, False))
     for present in (False, True):
         if present:
             marker.write_text("2:second@example.com")
-        for name in ("reads", "stats"):
-            with pytest.raises(pytest.fail.Exception, match="went to the file system"):
-                scene(name)
+        with pytest.raises(pytest.fail.Exception, match="went to the file system"):
+            scene("reads")
 
 
 def test_held_and_paused_scene_shows_the_guards_hold_beside_the_owners_pause(scene):
