@@ -3058,6 +3058,34 @@ def test_engine_gets_no_gate_without_a_label(rotation, monkeypatch):
     assert seen["gate"] is None  # the engine runs exactly as it does today
 
 
+def test_the_menu_bars_own_service_label_is_no_rotation_daemon(rotation, monkeypatch):
+    # A label set by hand to the menu bar's own launchd job, whose plist sits
+    # in the same folder whenever Start at login is on: no daemon rotates, so
+    # the mode stays off, the engine starts with no gate, and Settings keeps
+    # the auto-switch items.
+    from claude_swap import launch_agent
+
+    seen = {}
+
+    class Gated(_FakeEngine):
+        def __init__(self, *a, may_act="unset", **k):
+            super().__init__(*a, **k)
+            seen["gate"] = may_act
+
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", Gated)
+    (rotation.agents / f"{launch_agent.LABEL}.plist").write_text("x", encoding="utf-8")
+    app = rotation(
+        auto_switch_enabled=True, external_rotation_label=launch_agent.LABEL, external_rotation_summary="d",
+    )
+    app.rebuild_menu()
+    assert app._external_rotation is False
+    assert len(_FakeEngine.made) == 1 and _running(app)
+    assert seen["gate"] is None
+    assert _settings_titles(app) == _NORMAL_SETTINGS
+    app.on_sync_tick(None)
+    assert _running(app) and app._external_rotation is False
+
+
 
 def test_stale_toggle_then_daemon_gone_restarts_on_the_next_tick(rotation):
     app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import menubar, oauth
+from claude_swap import launch_agent, menubar, oauth
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
@@ -2959,6 +2959,19 @@ def test_external_rotation_active_with_the_plist(tmp_path: Path):
 def test_external_rotation_active_refuses_a_directory_named_like_the_plist(tmp_path: Path):
     (tmp_path / "com.example.rotate.plist").mkdir()
     assert menubar.external_rotation_active("com.example.rotate", tmp_path) is False
+
+
+@pytest.mark.parametrize("label", [launch_agent.LABEL, launch_agent.LABEL.upper()])
+def test_external_rotation_active_never_takes_the_menu_bars_own_service(tmp_path: Path, label):
+    # The menu bar's own launchd job keeps its plist in this folder whenever
+    # Start at login is on. A label naming it would turn rotation mode on with
+    # no daemon installed. The default macOS volume ignores case in file
+    # names, so a label that differs only in case names the same file.
+    (tmp_path / f"{launch_agent.LABEL}.plist").write_bytes(plistlib.dumps({"Label": launch_agent.LABEL}))
+    assert menubar.safe_launchd_label(label) is True  # premise: a well-formed label
+    assert menubar.external_rotation_active(label, tmp_path) is False
+    assert menubar.rotation_label_usable(label) is False
+    assert menubar.rotation_label_usable("com.example.rotate") is True
 
 
 def test_external_rotation_active_refuses_an_unsafe_label_even_when_its_file_exists(tmp_path: Path):

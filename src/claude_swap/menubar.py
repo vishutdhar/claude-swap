@@ -747,14 +747,27 @@ def safe_launchd_label(label: object) -> bool:
     return _LAUNCHD_LABEL_RE.fullmatch(label) is not None  # a "$" anchor would pass a final newline
 
 
+def rotation_label_usable(label: object) -> bool:
+    """Whether ``label`` can name an external rotation daemon.
+
+    A safe launchd label that is not the menu bar's own service
+    (``launch_agent.LABEL``): that job's plist sits in the same folder
+    whenever Start at login is on, so naming it would turn rotation mode on
+    with no daemon installed. Compared without case, since the default
+    macOS volume ignores case in file names.
+    """
+    return safe_launchd_label(label) and label.casefold() != launch_agent.LABEL.casefold()
+
+
 def external_rotation_active(label: str, launch_agents_dir: Path) -> bool:
-    """Whether an external daemon rotates accounts: a safe label whose plist exists.
+    """Whether an external daemon rotates accounts: a usable label whose plist exists.
 
     A single stat, cheap enough for every menu rebuild. An empty or unsafe
-    label is off without touching the disk; a folder that cannot be read is
-    off too.
+    label, or the menu bar's own service label (``rotation_label_usable``),
+    is off without touching the disk; a folder that cannot be read is off
+    too.
     """
-    if not safe_launchd_label(label):
+    if not rotation_label_usable(label):
         return False
     try:
         return (launch_agents_dir / f"{label}.plist").is_file()
@@ -2533,7 +2546,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             gets no gate at all: it runs exactly as it always has.
             """
             label = self.settings.external_rotation_label
-            if not safe_launchd_label(label):
+            if not rotation_label_usable(label):
                 return None
             return lambda: not external_rotation_active(label, agents_dir)
 
