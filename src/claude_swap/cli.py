@@ -1772,7 +1772,7 @@ def _print_menubar_auto_switch(*, suggest_flag: bool) -> None:
 
     settings = MenuBarSettings.load(_menubar_settings_path())
     if external_rotation_active(settings.external_rotation_label, default_launch_agents_dir()):
-        print(f"  auto-switch: external -- {external_rotation_text(settings.external_rotation_summary)}")
+        print(f"  auto-switch: external ({external_rotation_text(settings.external_rotation_summary)})")
         return
     if settings.auto_switch_enabled:
         print("  auto-switch: on")

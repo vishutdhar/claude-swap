@@ -810,7 +810,7 @@ class TestCLI:
         assert exc.value.code == 0
         captured = capsys.readouterr()
         assert "auto-switch: on" not in captured.out + captured.err
-        assert "auto-switch: external -- Rotation: cswap auto at 99.9%" in captured.out
+        assert "  auto-switch: external (Rotation: cswap auto at 99.9%)" in captured.out.splitlines()
         saved = json.loads(path.read_text())
         assert saved["auto_switch_enabled"] is True  # written as asked
         assert saved["external_rotation_label"] == "com.example.rotate"
