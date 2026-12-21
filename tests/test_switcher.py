@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from claude_swap import cli
 from claude_swap import macos_keychain
 from claude_swap import oauth
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
@@ -3763,6 +3764,37 @@ class TestListFresh:
             assert fetch.call_args_list == []
             payload = s.list_accounts(json_output=True, fresh=True, usable_first=True)
         assert [str(r["number"]) for r in served["accounts"]] == ["1", "2"]
+        assert sorted(str(c.args[0][0]) for c in fetch.call_args_list) == ["1", "2"]
+        assert [str(r["number"]) for r in payload["accounts"]] == ["2", "1"]
+        assert payload["accounts"][1]["usage"]["fiveHour"]["pct"] == 100.0
+
+    def test_the_command_line_gives_fresh_readings_in_usable_first_order(
+        self, temp_home, mock_claude_config, sample_sequence_data, capsys
+    ):
+        # The same fleet through `cswap list --fresh --usable-first --json`,
+        # with the switcher the command line builds for itself. Only both
+        # flags together give 2 before 1: without --fresh the stored readings
+        # keep 1 first, and without --usable-first the fresh rows keep the
+        # roster order.
+        s = self._switcher(sample_sequence_data)
+        self._seed(s)
+        soon = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        week = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+        new = {
+            "1": {"five_hour": {"pct": 100.0, "resets_at": soon}, "seven_day": {"pct": 21.0, "resets_at": week}},
+            "2": {"five_hour": {"pct": 31.0, "resets_at": soon}, "seven_day": {"pct": 41.0, "resets_at": week}},
+        }
+        live, backup = self._creds()
+        with live, backup, patch.object(
+            ClaudeAccountSwitcher, "_fetch_account_usage",
+            side_effect=lambda info, **_: FetchRecord(usage=new[str(info[0])]),
+        ) as fetch, patch.object(
+            sys, "argv", ["cswap", "list", "--fresh", "--usable-first", "--json"]
+        ), patch("os.geteuid", return_value=1000, create=True), patch(
+            "claude_swap.update_check.check_for_update", return_value=None
+        ):
+            cli.main()
+        payload = json.loads(capsys.readouterr().out)
         assert sorted(str(c.args[0][0]) for c in fetch.call_args_list) == ["1", "2"]
         assert [str(r["number"]) for r in payload["accounts"]] == ["2", "1"]
         assert payload["accounts"][1]["usage"]["fiveHour"]["pct"] == 100.0
