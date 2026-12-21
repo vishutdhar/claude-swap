@@ -59,6 +59,29 @@ def _raise_locked(*args, **kwargs):
     raise KeychainError("locked")
 
 
+def _double_of_the_fetch(double):
+    """Decorates a stand-in for ``_fetch_account_usage``: it must bind as the real one does.
+
+    The collector passes everything after the account by keyword, and a
+    double's ``**_`` would swallow a name it does not know, so a double that
+    drifted from the real signature would go unseen. Checked as it is made:
+    the real positional names in their order, the resets gate by keyword
+    only, and upstream's own call, with ``last_usage`` third.
+    """
+    def positional(signature):
+        return [
+            p.name for p in signature.parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+        ]
+
+    real, own = inspect.signature(ClaudeAccountSwitcher._fetch_account_usage), inspect.signature(double)
+    assert positional(own) == positional(real)[1:]  # self aside
+    assert own.parameters["limit_resets"].kind is inspect.Parameter.KEYWORD_ONLY
+    bound = own.bind("info", None, "stored", limit_resets="gate").arguments
+    assert (bound["last_usage"], bound["limit_resets"]) == ("stored", "gate")
+    return double
+
+
 class TestEmailValidation:
     """Test email validation."""
 
@@ -17293,8 +17316,9 @@ class TestLimitResetsInTheFetchPass:
     def _fake(self, calls, grant_for=("2",)):
         """A fetch that asks the resets gate as the real one does, right
         before it would send the read, and notes whether it was let through."""
-        def fake(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
-            num = str(info[0])
+        @_double_of_the_fetch
+        def fake(account_info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
+            num = str(account_info[0])
             # As the real read does: reserve, then admit the account the
             # probe names (the slot's own here).
             allowed = bool(
@@ -17959,8 +17983,9 @@ class TestLimitResetsAfterReplacement:
 
         calls = []
 
-        def fetch(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
-            calls.append((str(info[0]), limit_resets is not None))
+        @_double_of_the_fetch
+        def fetch(account_info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
+            calls.append((str(account_info[0]), limit_resets is not None))
             return FetchRecord(usage={"seven_day": {"pct": 6.0}})
 
         live = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
@@ -18069,9 +18094,10 @@ class TestSnapshotIdsReadTogether:
         )
         fetched = []
 
-        def fetch(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
-            fetched.append(str(info[0]))
-            if str(info[0]) == "2":
+        @_double_of_the_fetch
+        def fetch(account_info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
+            fetched.append(str(account_info[0]))
+            if str(account_info[0]) == "2":
                 # While the pass runs, slot 2 moves to the same account in org B.
                 sample_sequence_data["accounts"]["2"]["organizationUuid"] = "org-B"
                 s._write_json(s.sequence_file, sample_sequence_data)
