@@ -331,6 +331,56 @@ def test_window_rolled_to_zero_shows_zero_and_no_stale_tick():
         assert row.ahead is False
 
 
+# --- a passed weekly window: the panels roll it forward, every other view says "?" ---
+#
+# The roll-forward helper is the panels' own (``menubar_panel``): the text
+# rows, the title and the command line views print "?" for a window whose
+# reset has passed. The two rules differ only between a reset and the next
+# reading.
+
+def test_rolled_weekly_window_advances_passed_reset():
+    w = {"pct": 95.0, "resets_at": _iso(-3 * 86400), "countdown": "stale", "clock": "old"}
+    rolled = mp._rolled_weekly_window(w, _NOW)
+    assert rolled["pct"] == 0.0  # the window objectively rolled over
+    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
+    assert "countdown" not in rolled and "clock" not in rolled  # stale strings dropped
+
+
+def test_rolled_weekly_window_advances_multiple_missed_weeks():
+    w = {"pct": 80.0, "resets_at": _iso(-10 * 86400)}  # two boundaries crossed
+    rolled = mp._rolled_weekly_window(w, _NOW)
+    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
+
+
+def test_rolled_weekly_window_leaves_future_or_unknown_untouched():
+    future = {"pct": 42.0, "resets_at": _iso(2 * 86400)}
+    assert mp._rolled_weekly_window(future, _NOW) is future
+    no_reset = {"pct": 42.0}
+    assert mp._rolled_weekly_window(no_reset, _NOW) is no_reset
+    assert mp._rolled_weekly_window(None, _NOW) is None
+
+
+def test_the_roll_forward_lives_in_the_panel_module_only():
+    # An upstream edit of menubar.py cannot delete what the panels use.
+    assert not hasattr(menubar, "_rolled_weekly_window")
+    assert mp.WEEKLY_PERIOD_S == 7 * 86400
+
+
+def test_a_passed_weekly_window_is_zero_in_the_panel_and_unknown_in_the_text_row_and_title():
+    usage = {
+        "five_hour": {"pct": 10.0, "resets_at": _iso(3600)},
+        "seven_day": {"pct": 95.0, "resets_at": _iso(-3 * 86400)},
+    }
+    fetched_at = _NOW - 4 * 86400
+    panel = mp.build_account_panel(_entry(usage, active=True, fetched_at=fetched_at), _NOW)
+    (seven,) = [r for r in panel.rows if r.label == "7d"]
+    assert (seven.pct_text, seven.state, seven.pace_fraction) == ("0%", "ok", None)
+    row = menubar.format_account_label(1, "a@x.com", usage, _NOW, fetched_at=fetched_at)
+    assert "7d ?" in row and "95%" not in row
+    settings = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
+    assert menubar.format_title("a@x.com", usage, settings, _NOW) == "\u21c4 10% \u00b7 ?"
+
+
 def test_unrolled_window_keeps_its_tick_and_ahead_flag():
     usage = {"seven_day": {"pct": 50.0, "resets_at": _iso(6 * 86400)}}
     (row,) = mp.window_rows(usage, _NOW, fetched_at=_NOW)
