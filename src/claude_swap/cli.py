@@ -1759,10 +1759,22 @@ def _print_menubar_auto_switch(*, suggest_flag: bool) -> None:
     The toggle defaults to off and lives only in the menu, so a service
     installed from a terminal can run for weeks as a display while its owner
     believes it is switching (it only shows when an account hits its limit).
+    While an external rotation agent named in the settings is installed, the
+    menu bar's own engine stays off whatever the toggle says, so the line
+    names that agent instead.
     """
-    from claude_swap.menubar import MenuBarSettings
+    from claude_swap.menubar import (
+        MenuBarSettings,
+        default_launch_agents_dir,
+        external_rotation_active,
+        external_rotation_text,
+    )
 
-    if MenuBarSettings.load(_menubar_settings_path()).auto_switch_enabled:
+    settings = MenuBarSettings.load(_menubar_settings_path())
+    if external_rotation_active(settings.external_rotation_label, default_launch_agents_dir()):
+        print(f"  auto-switch: external -- {external_rotation_text(settings.external_rotation_summary)}")
+        return
+    if settings.auto_switch_enabled:
         print("  auto-switch: on")
         return
     hint = (

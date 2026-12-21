@@ -770,6 +770,67 @@ class TestCLI:
         assert "--auto-switch" in captured.err
         assert not path.exists()  # reporting never writes the setting
 
+    def _rotation_agent(self, monkeypatch, tmp_path, path, *, installed):
+        """An external rotation agent named in the menu bar settings; its
+        plist exists when ``installed``."""
+        agents = tmp_path / "LaunchAgents"
+        agents.mkdir()
+        monkeypatch.setattr("claude_swap.menubar.default_launch_agents_dir", lambda: agents)
+        path.write_text(json.dumps({
+            "external_rotation_label": "com.example.rotate",
+            "external_rotation_summary": "cswap auto at 99.9%",
+        }))
+        if installed:
+            (agents / "com.example.rotate.plist").write_text("x")
+
+    @pytest.mark.parametrize("argv, stub", [
+        (["cswap", "menubar", "--install-service", "--auto-switch"], "install"),
+        (["cswap", "menubar", "--auto-switch"], "ensure"),
+    ])
+    def test_auto_switch_under_external_rotation_names_the_agent_not_on(
+        self, monkeypatch, tmp_path, capsys, argv, stub
+    ):
+        path = self._menubar_settings(monkeypatch, tmp_path)
+        self._rotation_agent(monkeypatch, tmp_path, path, installed=True)
+        self._service_harness(monkeypatch, argv)
+        if stub == "install":
+            monkeypatch.setattr("claude_swap.launch_agent.install", lambda: {
+                "label": "com.cswap.menubar", "plist": "/tmp/p.plist",
+                "stderr_log": "/tmp/e.log", "profile_changes": [],
+            })
+        else:
+            monkeypatch.setattr(
+                "claude_swap.launch_agent.ensure",
+                lambda *, restart=False: self._ensure_payload(action="restarted", pid=4243),
+            )
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+
+        assert exc.value.code == 0
+        captured = capsys.readouterr()
+        assert "auto-switch: on" not in captured.out + captured.err
+        assert "auto-switch: external -- Rotation: cswap auto at 99.9%" in captured.out
+        saved = json.loads(path.read_text())
+        assert saved["auto_switch_enabled"] is True  # written as asked
+        assert saved["external_rotation_label"] == "com.example.rotate"
+
+    def test_auto_switch_says_on_when_the_named_agent_is_not_installed(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        path = self._menubar_settings(monkeypatch, tmp_path)
+        self._rotation_agent(monkeypatch, tmp_path, path, installed=False)
+        self._service_harness(monkeypatch, ["cswap", "menubar", "--install-service", "--auto-switch"])
+        monkeypatch.setattr("claude_swap.launch_agent.install", lambda: {
+            "label": "com.cswap.menubar", "plist": "/tmp/p.plist",
+            "stderr_log": "/tmp/e.log", "profile_changes": [],
+        })
+
+        with pytest.raises(SystemExit):
+            cli.main()
+
+        assert "auto-switch: on" in capsys.readouterr().out
+
     def test_service_status_reports_auto_switch(self, monkeypatch, tmp_path, capsys):
         path = self._menubar_settings(monkeypatch, tmp_path)
         path.write_text(json.dumps({"auto_switch_enabled": True}))

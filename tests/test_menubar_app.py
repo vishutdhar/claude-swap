@@ -3139,6 +3139,9 @@ def test_sync_tick_leaving_the_mode_starts_exactly_one_engine(rotation):
 
 def test_the_mode_is_read_once_per_decision(rotation, monkeypatch):
     app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    # The launch menu is drawn before the engine starts, so the first tick
+    # redraws the health row once (a decision of its own); count after it.
+    app.on_sync_tick(None)
     calls = _mode_reads(monkeypatch)
     app.on_sync_tick(None)
     assert len(calls) == 1
@@ -3259,3 +3262,48 @@ def test_a_dead_login_row_is_urgent_by_its_sentinel_with_the_slot_number(app, tm
     ((_num, panel),) = app._panels_for(snap, None, time.time())
     (row,) = panel.rows
     assert (row.note, row.urgent) == (menubar.menu_note(display), urgent)
+
+
+# --- the health row under external rotation (upstream's row, the fork's daemon) ----
+
+def _top_titles(app):
+    return [i.title() for i in app.menu._menu.itemArray()]
+
+
+def test_under_external_rotation_there_is_no_health_row_no_mark_and_no_restart(rotation, monkeypatch):
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    rotation.plist.write_text("x", encoding="utf-8")
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert app._health_item is None
+    assert not any(t.startswith(("Auto-switch", "\u26a0")) for t in _top_titles(app))
+    assert _top_titles(app)[0].startswith("1  a@x.com")  # the accounts lead
+    assert app._health_attention is False and not app.title.startswith("\u26a0")
+    app.on_sync_tick(None)  # the row's own refresh finds nothing to keep current
+    assert app._health_item is None and not app.title.startswith("\u26a0")
+    app.on_restart_engine(None)  # a click on a row drawn before the daemon came
+    assert _FakeEngine.made == [] and app._engine is None
+    assert notes == []
+
+
+def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotation, monkeypatch):
+    # The label names a daemon whose plist is absent: the mode is off.
+    app = rotation(auto_switch_enabled=False, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert _top_titles(app)[0].startswith("Auto-switch off")
+    assert app._health_item is not None and not app.title.startswith("\u26a0")
+
+    app.settings.auto_switch_enabled = True
+    app._start_engine()
+    app.rebuild_menu()
+    assert _running(app) and _top_titles(app)[0].startswith("Auto-switch running")
+
+    app._stop_engine()  # enabled, and no engine: stopped, click to restart
+    app.rebuild_menu()
+    assert _top_titles(app)[0].startswith("\u26a0 Auto-switch stopped")
+    assert app._health_attention is True and app.title.startswith("\u26a0")
+    app.on_restart_engine(None)
+    assert _running(app) and _top_titles(app)[0].startswith("Auto-switch running")

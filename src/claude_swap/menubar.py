@@ -2390,7 +2390,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
         def _health(self, snap=None):
             """The health row's ``(label, attention)``, dated from ``snap``
-            (the rebuild's one read of the snapshot), else the current one."""
+            (the rebuild's one read of the snapshot), else the current one.
+
+            ``(None, False)`` while an external daemon rotates accounts: the
+            in-process engine is meant to be off then, so there is no row to
+            draw, no warning mark and nothing to restart.
+            """
+            if self._external_rotation:
+                return None, False
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
@@ -2410,7 +2417,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             if self._health_item is None:
                 return
             label, attention = self._health()
-            if attention != self._health_attention:
+            if label is None or attention != self._health_attention:
                 self.rebuild_menu()
             elif label != self._health_item.title:
                 self._health_item.title = label
@@ -2636,16 +2643,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             refresh_item = rumps.MenuItem("Refresh now", callback=self.on_refresh_now)
             self._attach_refresh_row(refresh_item)
 
-            health_item = rumps.MenuItem(
-                health, callback=self.on_restart_engine if attention else None
-            )
-            if attention and self._engine_failure:
-                _set_tooltip(health_item, self._engine_failure)
+            health_item = None
+            if health is not None:  # no row under external rotation
+                health_item = rumps.MenuItem(
+                    health, callback=self.on_restart_engine if attention else None
+                )
+                if attention and self._engine_failure:
+                    _set_tooltip(health_item, self._engine_failure)
             self._health_item = health_item
 
             self.menu = [
-                health_item,
-                None,
+                *([health_item, None] if health_item is not None else []),
                 *account_items,
                 None,
                 rumps.MenuItem("Open dashboard…", callback=self.on_open_dashboard),
@@ -3517,6 +3525,11 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
         def on_restart_engine(self, _sender):
             # The health row's click while auto-switch is enabled but not running.
+            # Under external rotation there is no row and nothing to restart: a
+            # click on a row drawn before the daemon appeared changes nothing
+            # (a flip of the mode marks the menu for its redraw).
+            if self._follow_external_rotation():
+                return
             self._engine_failure = None
             self._start_engine()
             self.rebuild_menu()
