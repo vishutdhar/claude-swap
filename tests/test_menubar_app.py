@@ -3365,6 +3365,25 @@ def test_under_external_rotation_there_is_no_health_row_no_mark_and_no_restart(r
     assert notes == []
 
 
+def test_a_hosted_engines_queued_exit_raises_no_notification_once_the_daemon_appears(rotation, monkeypatch):
+    # The hosted engine has queued its own exit (a failure) when the agent's
+    # plist appears. One sync tick lets the engine go under the mode before it
+    # reads the queue, so the exit belongs to an engine the app no longer
+    # hosts: no "Auto-switch stopped" notification, and nothing to restart.
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    hosted = app._engine
+    assert _running(app)
+    app._on_engine_event(menubar.EngineStoppedEvent(hosted, "RuntimeError: synthetic failure"))
+    rotation.plist.write_text("x", encoding="utf-8")
+    app.on_sync_tick(None)
+    assert notes == []
+    assert hosted.stopped.is_set() and app._engine is None  # let go by the mode
+    assert app._engine_failure is None
+    assert _FakeEngine.made == [hosted]
+
+
 def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotation, monkeypatch):
     # The label names a daemon whose plist is absent: the mode is off.
     app = rotation(auto_switch_enabled=False, external_rotation_label=_LABEL)
