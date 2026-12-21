@@ -2443,6 +2443,55 @@ def test_codex_row_leaving_preserves_the_in_place_text_refresh(capp, codex, csho
     assert capp._rebuild_pending
 
 
+@pytest.mark.parametrize("bars", [True, False])
+def test_a_short_note_redrawn_in_place_drops_the_rows_remedy(capp, on_screen, bars):
+    # "API key (no quota)" is shown whole and names no remedy: a row redrawn
+    # to it from a state that had one is left with no tooltip. The Codex row
+    # never carries an account's remedy.
+    from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, sentinel_note
+
+    relogin, short = sentinel_note(USAGE_RELOGIN_REQUIRED, "2"), sentinel_note(USAGE_API_KEY, "2")
+    assert menubar.menu_note(relogin) != relogin and menubar.menu_note(short) == short  # premise
+    capp.settings.show_usage_bars = bars
+    capp.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    capp.rebuild_menu()
+    _open(capp)
+    items = _account_items(capp)
+    assert [item.view() is not None for item in items] == [bars, bars, bars]
+    assert [item.toolTip() for item in items] == [None, relogin, None]
+    assert capp.apply_snapshot_in_place(
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", short))
+    )
+    assert _account_items(capp) == items  # the same items, redrawn in place
+    assert [item.toolTip() for item in items] == [None, None, None]
+    _close(capp)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_a_new_remedy_reaches_its_row_while_the_codex_block_waits(capp, codex, on_screen, bars):
+    # Only the accounts fit in place: the Codex panel needs a second row, or
+    # its text row (which has no height to change) is gone. The account still
+    # gets its new remedy, and the waiting Codex row gets none.
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, sentinel_note
+
+    expired, relogin = sentinel_note(USAGE_TOKEN_EXPIRED, "2"), sentinel_note(USAGE_RELOGIN_REQUIRED, "2")
+    capp.settings.show_usage_bars = bars
+    capp.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", expired))
+    capp.rebuild_menu()
+    _open(capp)
+    items = _account_items(capp)
+    assert [item.view() is not None for item in items] == [bars, bars, bars]
+    assert [item.toolTip() for item in items] == [None, expired, None]
+    two = (cu.CodexWindow("5h", 10.0, 300, time.time() + 3600), cu.CodexWindow("7d", 56.0, 10080, time.time() + 86400))
+    codex.state = _codex_state(windows=two) if bars else cu.ABSENT
+    assert not capp.apply_snapshot_in_place(  # the Codex part owes a rebuild
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    )
+    assert _account_items(capp) == items
+    assert [item.toolTip() for item in items] == [None, relogin, None]
+    _close(capp)
+
+
 def test_show_codex_toggle_switches_the_monitor(capp, codex, monkeypatch):
     monkeypatch.setattr(capp.settings, "save", lambda _p: None)
     assert codex.enabled is True
