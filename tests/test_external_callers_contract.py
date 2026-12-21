@@ -653,3 +653,54 @@ class TestRotationJobEngineAtMarginZero:
         assert outcome.value == 3  # the rotation job's "blocked" exit code
         assert self._switches(events) == []
         assert three_accounts.switcher.current_account_number() == "1"
+
+
+# --- section 9, E4: the same fleets at upstream's default margin ---------------------
+#
+# Proves that the setting, not the engine, restores the old rule: with
+# autoswitch.hysteresisPct left at its default (10) the 1.7.0 engine keeps
+# upstream's room rule.
+
+ROTATION_SETTINGS_DEFAULT_MARGIN = AutoSwitchSettings(
+    threshold=99.9, strategy="consume-first", model="Fable",
+)
+
+
+class TestRotationJobEngineAtTheDefaultMargin:
+    @pytest.fixture
+    def tick(self, three_accounts, monkeypatch):
+        def run(readings):
+            sw = three_accounts.switcher
+            monkeypatch.setattr(sw, "usage_entries_by_account", MethodType(_entries_for(readings), sw))
+            events: list = []
+            engine = AutoSwitchEngine(sw, ROTATION_SETTINGS_DEFAULT_MARGIN, events.append)
+            assert engine.settings.hysteresis_pct == 10.0
+            return engine.tick(), events
+
+        return run
+
+    @staticmethod
+    def _switches(events):
+        return [e for e in events if e.kind == "switch"]
+
+    def test_rotation_job_e4_no_move_below_the_line_to_a_peer_with_no_room(self, three_accounts, tick):
+        outcome, events = tick({
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(99, 1 * DAY, 60),  # resets sooner, but 0.9 points of room
+            "3": _reading(30, 6 * DAY, 30),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert self._switches(events) == []
+        assert three_accounts.switcher.current_account_number() == "1"
+
+    def test_rotation_job_e4_escape_prefers_the_peer_with_room(self, three_accounts, tick):
+        outcome, events = tick({
+            "1": _reading(100, 2 * DAY, 100),
+            "2": _reading(60, 1 * DAY, 95),  # A: resets tomorrow, 4.9 points of room on Fable
+            "3": _reading(30, 5 * DAY, 20),  # B: room on every window
+        })
+        assert outcome is TickOutcome.SWITCHED
+        (switch,) = self._switches(events)
+        assert switch.trigger == "at-limit"
+        assert switch.to_ref["number"] == 3
+        assert three_accounts.switcher.current_account_number() == "3"
