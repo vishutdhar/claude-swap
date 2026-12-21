@@ -7,10 +7,13 @@ does the layout arithmetic. It imports neither rumps nor AppKit, so it is
 unit-tested on any platform; ``menubar_panel_view`` draws the model with
 AppKit.
 
-Every number comes from the helpers the text row already uses (the live reset
-countdown, the weekly roll-forward, ``pace.compute_pace``), and the colour
-bands and the limit are the TUI's own ``WARN_PCT``/``CRIT_PCT``/``LIMIT_PCT``,
-so the bars, the text row and the terminal dashboard always agree.
+Every number comes from the helpers the text row uses (the live reset
+countdown, ``pace.compute_pace``), and the colour bands and the limit are the
+TUI's own ``WARN_PCT``/``CRIT_PCT``/``LIMIT_PCT``, so the bars, the text row
+and the terminal dashboard agree, with one difference on purpose: a weekly
+window whose reset has passed draws here as 0% with no pace (the panels' own
+roll-forward, ``_rolled_weekly_window``), while the text row prints ``?`` for
+it until the next reading.
 """
 
 from __future__ import annotations
@@ -271,8 +274,9 @@ def window_rows(
     ``urgent`` when the slot's login is dead; no usable window at all reads
     "usage unavailable". A confirmed quota rejection leads the rows as an
     urgent note, "rejected (!) (1h 5m)", as it leads the text row.
-    Weekly windows are rolled forward past a passed reset and paced against
-    the rolled window, exactly as ``menubar.usage_summary`` does.
+    A weekly window past its reset is rolled forward and drawn as 0% with no
+    pace, where ``menubar.usage_summary`` prints ``?`` for the same window;
+    any other weekly window is paced as the text row paces it.
     """
     if isinstance(usage, str):
         return [_unknown(menu_note(usage), urgent=urgent)]
