@@ -996,7 +996,7 @@ def test_dashboard_executable_module_launch_beats_competing_path_install(tmp_pat
     cmd = menubar.dashboard_executable(
         argv0=str(main_py), which=which, python="/venv-A/bin/python"
     )
-    assert cmd == ["/venv-A/bin/python", "-m", "claude_swap", "watch"]
+    assert cmd == ["/venv-A/bin/python", "-P", "-m", "claude_swap", "watch"]
     assert seen == []
 
 
@@ -1042,9 +1042,22 @@ def test_dashboard_executable_tries_claude_swap_after_cswap():
     assert cmd == [os.path.abspath("/opt/bin/claude-swap"), "watch"]
 
 
+def test_both_module_forms_start_python_with_safe_path():
+    # The dashboard child runs as every Python child of the tool does since
+    # upstream 1.7.0 (launch_agent.resolve_program): -P right after the
+    # interpreter, so the working folder Terminal starts in is not on sys.path.
+    module_launch = menubar.dashboard_executable(
+        argv0="/venv/lib/python3.14/site-packages/claude_swap/__main__.py",
+        which=_no_which, python="/venv/bin/python",
+    )
+    fallback = menubar.dashboard_executable(argv0="/x/python", which=_no_which, python="/v/bin/python")
+    for cmd, python in ((module_launch, "/venv/bin/python"), (fallback, "/v/bin/python")):
+        assert cmd == [python, "-P", "-m", "claude_swap", "watch"]
+
+
 def test_dashboard_executable_falls_back_to_python_module():
     cmd = menubar.dashboard_executable(argv0="/x/python", which=_no_which, python="/v/bin/python")
-    assert cmd == ["/v/bin/python", "-m", "claude_swap", "watch"]
+    assert cmd == ["/v/bin/python", "-P", "-m", "claude_swap", "watch"]
 
 
 def test_dashboard_executable_defaults_to_sys_argv0(monkeypatch, tmp_path: Path):

@@ -1369,6 +1369,9 @@ def dashboard_executable(
     (the same interpreter, before PATH can pick another install); PATH; and
     finally the current interpreter. Every result is absolute, because
     Terminal starts the command in the user's home directory, not our cwd.
+    A module launch runs with ``-P``, as every Python child of the tool does
+    (``launch_agent.resolve_program``): the folder it starts in is not put on
+    ``sys.path``, so nothing there can stand in for the package.
     """
     arg = sys.argv[0] if argv0 is None else argv0
     if arg and os.path.basename(arg) in DASHBOARD_NAMES:
@@ -1378,12 +1381,12 @@ def dashboard_executable(
         if found:
             return [os.path.abspath(found), "watch"]
     if arg and _is_package_main(arg):
-        return [python, "-m", "claude_swap", "watch"]
+        return [python, "-P", "-m", "claude_swap", "watch"]
     for name in DASHBOARD_NAMES:
         found = which(name)
         if found:
             return [os.path.abspath(found), "watch"]
-    return [python, "-m", "claude_swap", "watch"]
+    return [python, "-P", "-m", "claude_swap", "watch"]
 
 
 # Environment variables that decide which profile, data directory, and copy of
