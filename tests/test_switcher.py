@@ -17275,7 +17275,7 @@ class TestLimitResetsInTheFetchPass:
     def _fake(self, calls, grant_for=("2",)):
         """A fetch that asks the resets gate as the real one does, right
         before it would send the read, and notes whether it was let through."""
-        def fake(info, rejected_fp=None, limit_resets=None, **_):
+        def fake(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
             num = str(info[0])
             # As the real read does: reserve, then admit the account the
             # probe names (the slot's own here).
@@ -17941,7 +17941,7 @@ class TestLimitResetsAfterReplacement:
 
         calls = []
 
-        def fetch(info, rejected_fp=None, limit_resets=None, **_):
+        def fetch(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
             calls.append((str(info[0]), limit_resets is not None))
             return FetchRecord(usage={"seven_day": {"pct": 6.0}})
 
@@ -18051,7 +18051,7 @@ class TestSnapshotIdsReadTogether:
         )
         fetched = []
 
-        def fetch(info, rejected_fp=None, limit_resets=None, **_):
+        def fetch(info, rejected_fp=None, last_usage=None, *, limit_resets=None, **_):
             fetched.append(str(info[0]))
             if str(info[0]) == "2":
                 # While the pass runs, slot 2 moves to the same account in org B.
