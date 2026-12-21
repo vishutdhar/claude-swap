@@ -775,6 +775,17 @@ def _list_answer(out: str) -> dict:
     return answer
 
 
+def _assert_refused(out: str) -> None:
+    """A refused ``list --json`` prints one object whose ``error`` has a type and a message, both text.
+
+    It is the whole output, over several lines, where the rotation job's
+    stream has an object per line. The wording is not part of the contract.
+    """
+    error = json.loads(out)["error"]
+    for field in ("type", "message"):
+        assert isinstance(error[field], str) and error[field], (field, error[field])
+
+
 class TestUsageWidgetList:
     @pytest.fixture
     def widget_fleet(self, fleet, usage_api):
@@ -854,6 +865,13 @@ class TestUsageWidgetList:
             "spend": {"pct": 6, "used": 54, "limit": 900, "currency": "EUR"},
         })
         assert usage_api.requests.count("sk-2") == before + 1
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_usage_widget_reads_the_error_of_a_refused_list(self, widget_fleet, capsys, fresh):
+        widget_fleet.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        code = _cswap(["list", "--json"] + (["--fresh"] if fresh else []))
+        assert _is_integer(code) and code == 1
+        _assert_refused(capsys.readouterr().out)
 
 
 # --- section 9: the rotation job's settings with the margin at 0 (E1 to E3) --------------
