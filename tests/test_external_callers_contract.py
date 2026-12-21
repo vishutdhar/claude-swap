@@ -175,15 +175,16 @@ def usage_api(monkeypatch):
     return api
 
 
-def usage_body(h5: float, d7: float, fable: float, spend: float) -> dict:
+def usage_body(h5: float, d7: float, fable: float, spend: float, limit: float) -> dict:
+    """The endpoint's answer, ``spend`` percent of ``limit`` used (it states amounts in hundredths)."""
     now = time.time()
     return {
         "five_hour": {"utilization": h5, "resets_at": _iso(now + 3 * HOUR)},
         "seven_day": {"utilization": d7, "resets_at": _iso(now + 3 * DAY)},
         "extra_usage": {
-            # Of a limit of 200.00, so the amount used is never the percentage.
-            "is_enabled": True, "used_credits": spend * 200, "monthly_limit": 20000,
-            "utilization": spend, "currency": "USD", "resets_at": _iso(now + 20 * DAY),
+            # Not in USD, which cswap fills in when the answer names no currency.
+            "is_enabled": True, "used_credits": spend * limit, "monthly_limit": limit * 100,
+            "utilization": spend, "currency": "EUR", "resets_at": _iso(now + 20 * DAY),
         },
         "limits": [{
             "scope": {"model": {"display_name": "Fable"}},
@@ -714,18 +715,22 @@ class TestRenewHelperImports:
 # --- W1: the usage widget's list --json and list --json --fresh ------------------------------
 
 
-# What a usage window holds, by type. All but ``pct`` depends on the clock, so
-# its type is checked and its value is not compared.
-_WINDOW_NUMBERS = ("pct", "expectedPct")
-_WINDOW_TEXTS = ("resetsAt", "countdown", "clock", "projectedExhaustionAt")
+# What a usage window holds, by type. ``_usage_figures`` returns the ones a
+# fixture fixes, to be compared; the rest depends on the clock, so its type is
+# checked and its value is not compared.
+_WINDOW_NUMBERS = ("pct", "expectedPct", "used", "limit")
+_WINDOW_TEXTS = ("resetsAt", "countdown", "clock", "projectedExhaustionAt", "name", "currency")
 _WINDOW_BOOLEANS = ("aheadOfPace", "willLastToReset")
+_PACE_KEYS = {"expectedPct", "aheadOfPace"}  # what the widget draws the pace tick from
 
 
 def _usage_figures(usage: dict) -> dict:
-    """Each window of one W1 reading with its own percentage, every value of its type.
+    """Each window of one W1 reading with its own figures, every value of its type.
 
-    The row names four windows, each with ``pct`` and ``resetsAt``. The
-    countdown, the clock and the pace beside them are typed when they are there.
+    The row names four windows, each with ``pct`` and ``resetsAt``, a scoped
+    one also with a ``name`` and the spend with its amounts and currency. The
+    pace is a weekly window's alone. It is typed when it is there, as the
+    countdown and the clock are: not every reading has one.
     """
     assert isinstance(usage, dict) and isinstance(usage["scoped"], list), usage
     for window in (usage["fiveHour"], usage["sevenDay"], usage["spend"], *usage["scoped"]):
@@ -737,11 +742,14 @@ def _usage_figures(usage: dict) -> dict:
                 assert isinstance(value, str), (name, value)
             elif name in _WINDOW_BOOLEANS:
                 assert isinstance(value, bool), (name, value)
+        assert 0 <= window.get("expectedPct", 0) <= 100, window
+    assert _PACE_KEYS.isdisjoint(usage["fiveHour"]), usage["fiveHour"]
+    assert all(window["name"] for window in usage["scoped"]), usage["scoped"]
     return {
         "fiveHour": usage["fiveHour"]["pct"],
         "sevenDay": usage["sevenDay"]["pct"],
         "scoped": [(window["name"], window["pct"]) for window in usage["scoped"]],
-        "spend": usage["spend"]["pct"],
+        "spend": {key: usage["spend"][key] for key in ("pct", "used", "limit", "currency")},
     }
 
 
@@ -776,7 +784,8 @@ class TestUsageWidgetList:
         fleet.log_in(2, "b@example.com")
         fleet.switcher.set_alias("2", "work")
         usage_api.answers = {
-            "sk-1": usage_body(8, 10, 15, spend=3), "sk-2": usage_body(12, 40, 30, spend=5),
+            "sk-1": usage_body(8, 10, 15, spend=3, limit=700),
+            "sk-2": usage_body(12, 40, 30, spend=5, limit=900),
         }
         # Both read two days ago, as the store keeps them, then slot 1's
         # token starts failing: its row carries last good usage and an error.
@@ -811,25 +820,38 @@ class TestUsageWidgetList:
         assert one["usageStatus"] == "unavailable"
         assert one["usageError"] == "http-500"
         assert _usage_figures(one["lastGoodUsage"]) == {
-            "fiveHour": 8, "sevenDay": 10, "scoped": [("Fable", 15)], "spend": 3,
+            "fiveHour": 8, "sevenDay": 10, "scoped": [("Fable", 15)],
+            "spend": {"pct": 3, "used": 21, "limit": 700, "currency": "EUR"},
         }
+
+        for usage in (
+            two["usage"],  # four days into its week: compute_pace gives none in the first 24 hours
+            one["lastGoodUsage"],  # two days in, as a pace is measured at the fetch and not now
+        ):
+            for window in (usage["sevenDay"], *usage["scoped"]):
+                assert _PACE_KEYS <= window.keys(), window
 
     @pytest.mark.parametrize("fresh", [False, True])
     def test_usage_widget_list_json_keys(self, widget_fleet, capsys, fresh):
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
         self._assert_lists(capsys, argv, live={
-            "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)], "spend": 5,
+            "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)],
+            "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
         })
 
     def test_usage_widget_fresh_measures_again(self, widget_fleet, usage_api, capsys):
-        first = {"fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)], "spend": 5}
+        first = {
+            "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)],
+            "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
+        }
         self._assert_lists(capsys, ["list", "--json"], live=first)
         before = usage_api.requests.count("sk-2")
-        usage_api.answers["sk-2"] = usage_body(13, 41, 31, spend=6)
+        usage_api.answers["sk-2"] = usage_body(13, 41, 31, spend=6, limit=900)
         self._assert_lists(capsys, ["list", "--json"], live=first)  # a reading this new is served
         assert usage_api.requests.count("sk-2") == before
         self._assert_lists(capsys, ["list", "--json", "--fresh"], live={  # the press measures now
-            "fiveHour": 13, "sevenDay": 41, "scoped": [("Fable", 31)], "spend": 6,
+            "fiveHour": 13, "sevenDay": 41, "scoped": [("Fable", 31)],
+            "spend": {"pct": 6, "used": 54, "limit": 900, "currency": "EUR"},
         })
         assert usage_api.requests.count("sk-2") == before + 1
 
