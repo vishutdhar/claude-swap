@@ -1781,13 +1781,14 @@ def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
     monkeypatch.setattr(app, "_engine", object())
     app.on_refresh_tick(None)
     _wait_idle(app)
+    assert source.plan_refreshes == 1  # the store-only read refreshed them
     app.on_refresh_pressed()
     _wait_idle(app)
     assert source.takes == [
         {"full": False, "store_only": True, "fresh": False},
         {"full": True, "store_only": False, "fresh": True},
     ]
-    assert source.plan_refreshes == 1  # after the store-only read alone
+    assert source.plan_refreshes == 1  # and the fresh read did not
 
 
 def test_a_second_press_while_refreshing_reads_once(app, monkeypatch):
