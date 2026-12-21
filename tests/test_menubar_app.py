@@ -766,6 +766,41 @@ def test_the_in_place_redraw_takes_the_new_hold(app, on_screen):
     _close(app)
 
 
+def _sentinel_entry(num, email, note):
+    """A row whose display usage is a sentinel's full note, as ``_adapt_snapshot`` builds it."""
+    return (num, email, False, note, None, None, False, None)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_the_in_place_redraw_carries_the_rows_remedy_as_its_tooltip(app, on_screen, bars):
+    # The row shows a sentinel's state; its remedy is the native item's
+    # tooltip. Refresh now redraws the open menu in place, so the tooltip
+    # must follow the new reading: the new remedy, or none once it recovers.
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, sentinel_note
+
+    expired = sentinel_note(USAGE_TOKEN_EXPIRED, "2")
+    relogin = sentinel_note(USAGE_RELOGIN_REQUIRED, "2")
+    assert "cswap login 2" in relogin and "cswap login" not in expired  # premise: two remedies
+    app.settings.show_usage_bars = bars
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", expired))
+    app.rebuild_menu()
+    _open(app)
+    first, second = _account_items(app)
+    assert (second.view() is not None) is bars
+    assert second.toolTip() == expired  # premise: the rebuild attaches the remedy
+    assert first.toolTip() is None
+    assert app.apply_snapshot_in_place(
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    )
+    assert _account_items(app) == [first, second]  # the same items, redrawn in place
+    assert second.toolTip() == relogin
+    assert app.apply_snapshot_in_place(_snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com")))
+    assert _account_items(app) == [first, second]
+    assert second.toolTip() is None  # recovered: no remedy left to hover
+    assert first.toolTip() is None
+    _close(app)
+
+
 def test_a_refresh_reads_the_guards_marker_into_the_snapshot(app, monkeypatch):
     # The real adaptation path, under this test's own home (conftest).
     from pathlib import Path

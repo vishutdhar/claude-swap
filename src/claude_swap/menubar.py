@@ -362,11 +362,22 @@ def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     return state
 
 
-def _set_tooltip(item, text: str) -> None:
-    """Attach ``text`` as the row's hover tooltip; NSMenuItem carries one natively."""
+def _set_tooltip(item, text: str | None) -> None:
+    """Attach ``text`` as the row's hover tooltip, or clear it with None; NSMenuItem carries one natively."""
     ns_item = getattr(item, "_menuitem", None)
     if ns_item is not None and hasattr(ns_item, "setToolTip_"):
         ns_item.setToolTip_(text)
+
+
+def row_tooltip(display) -> str | None:
+    """An account row's tooltip: a sentinel's full note when the row shows only its state half.
+
+    None when the row carries no remedy (a reading, or a note short enough to
+    show whole), so a row redrawn in place drops a remedy that no longer holds.
+    """
+    if isinstance(display, str) and display != menu_note(display):
+        return display
+    return None
 
 
 def usage_summary(
@@ -2227,6 +2238,11 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 layout = pv.PanelLayout([panel for _view, panel in drawn])
                 for view, panel in drawn:
                     pv.update_panel_view(view, panel, layout)
+                if applied[False]:
+                    # The native item's tooltip is the remedy of the row it
+                    # draws: it follows the new reading with the panel.
+                    for (_num, item), entry in zip(part(rows, False), snap["accounts"]):
+                        _set_tooltip(item, row_tooltip(entry[3]))
             elif all(view is None for view in views):
                 sources = [(entry[0], entry) for entry in snap["accounts"]]
                 if codex is not None:
@@ -2733,9 +2749,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 num, email, display, now, alias=alias, disabled=disabled, fetched_at=fetched_at,
                 holds=holds, login_expires_at=login_expires_at, quarantined=quarantined,
             ))
-            if isinstance(display, str) and display != menu_note(display):
-                # The row shows the state; the remedy is a hover away.
-                _set_tooltip(item, display)
+            # The row shows the state; the remedy is a hover away. A row
+            # labelled again in place drops a remedy its new reading lacks.
+            _set_tooltip(item, row_tooltip(display))
 
         def _account_items(self, snap, codex=None):
             """One row per account, then the Codex block when shown: text rows,
