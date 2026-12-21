@@ -3154,3 +3154,67 @@ def test_stale_item_decides_and_records_on_one_read(rotation, monkeypatch, press
     _close(app)
     app.on_sync_tick(None)
     assert _running(app) and app._engine is not first
+
+
+# --- Open dashboard: the item, its click, and a failure on the next tick -----------
+#
+# The launcher itself (script text, env, cwd, sweep, take_error) is pinned in
+# test_menubar.py. These pin the glue a merge can drop without failing any of
+# those: the top-level item, its click reaching the launcher, and the sync tick
+# turning a stored failure into one notification.
+
+_DASHBOARD = "Open dashboard…"
+
+
+def _root_item(app, title):
+    (item,) = [i for i in app.menu._menu.itemArray() if i.title() == title]
+    return item
+
+
+def _press_menu_item(item):
+    # What AppKit does on a click: the item's action on its target.
+    item.target().callback_(item)
+
+
+def _dashboard_settled(app, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while app._dashboard.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not app._dashboard.in_flight
+
+
+def test_open_dashboard_is_one_top_level_item(app):
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert _root_titles(app).count(_DASHBOARD) == 1
+    item = _root_item(app, _DASHBOARD)
+    assert item.submenu() is None  # a plain action, not a submenu
+    assert item.isEnabled()
+    assert item.target() is not None and item.action() is not None
+
+
+def test_clicking_open_dashboard_starts_the_launcher_in_the_backup_folder(app, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        menubar, "_open_dashboard_from_here", lambda folder: opened.append(folder) or (True, "")
+    )
+    app.rebuild_menu()
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    assert opened == [app.switcher.backup_dir]
+
+
+def test_a_failed_dashboard_open_is_one_notification_on_the_next_sync_tick(app, monkeypatch):
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    monkeypatch.setattr(
+        menubar, "_open_dashboard_from_here", lambda _folder: (False, "Terminal said no")
+    )
+    app.rebuild_menu()
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    assert notes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open dashboard", "Terminal said no")]
+    app.on_sync_tick(None)
+    assert len(notes) == 1  # taken once, not repeated on every tick
