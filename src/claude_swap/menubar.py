@@ -1716,16 +1716,17 @@ class DashboardLauncher:
 
 
 def _take_worker_snapshot(
-    snapshot_source, *, full: bool, has_engine: bool
+    snapshot_source, *, full: bool, has_engine: bool, fresh: bool = False
 ) -> tuple[dict, bool]:
     """Take and adapt one display snapshot; returns ``(snap, store_only)``.
 
     Routine ticks read store-only while the hosted auto-switch engine is
     running; an explicit Refresh now (``full=True``) still runs a store-governed
-    on-demand pass.
+    on-demand pass. ``fresh`` (a Refresh now press) re-measures every account
+    now, as ``cswap list --fresh`` does, engine or not.
     """
-    store_only = has_engine and not full
-    raw = snapshot_source.take(full=full, store_only=store_only)
+    store_only = has_engine and not (full or fresh)
+    raw = snapshot_source.take(full=full, store_only=store_only, fresh=fresh)
     return _adapt_snapshot(raw), store_only
 
 
@@ -2057,8 +2058,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
             # runs it already paces all fetching, so routine display ticks read
-            # store-only; an explicit Refresh now (full=True) still runs a
-            # store-governed pass.
+            # store-only; Refresh now (``fresh``) re-measures all the same, as
+            # ``cswap list --fresh`` may while ``cswap auto`` runs.
             log = self._snapshot_log
             try:
                 started = log.clock()
@@ -2067,6 +2068,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                         self._snapshot_source,
                         full=full,
                         has_engine=self._engine is not None,
+                        fresh=fresh,
                     )
                 except Exception as exc:
                     # Keep the last good snapshot rather than blanking the menu,

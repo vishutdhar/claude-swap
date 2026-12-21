@@ -798,7 +798,7 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     calls = []
 
     class _FakeSource:
-        def take(self, *, full=False, store_only=False):
+        def take(self, *, full=False, store_only=False, **_):
             calls.append((full, store_only))
             return _FakeSnap([])
 
@@ -820,6 +820,26 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     )
     assert store_only is False
     assert calls[-1] == (False, False)
+
+
+def test_take_worker_snapshot_carries_a_press_s_re_measure_past_the_engine():
+    # Refresh now re-measures every account (``fresh``), engine or not; the
+    # read is never store-only then. A routine read never asks for it.
+    calls = []
+
+    class _FakeSource:
+        def take(self, **kwargs):
+            calls.append(kwargs)
+            return _FakeSnap([])
+
+    _, store_only = menubar._take_worker_snapshot(
+        _FakeSource(), full=True, has_engine=True, fresh=True
+    )
+    assert store_only is False
+    assert calls[-1] == {"full": True, "store_only": False, "fresh": True}
+
+    menubar._take_worker_snapshot(_FakeSource(), full=False, has_engine=True)
+    assert calls[-1] == {"full": False, "store_only": True, "fresh": False}
 
 
 # --- a window whose recorded reset has passed (issue #376) ---------------------
