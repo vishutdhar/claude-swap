@@ -417,7 +417,10 @@ class TestListAccounts:
         _run_list(seeded)
         out = capsys.readouterr().out
         seven = next(line for line in out.splitlines() if "7d:" in line)
-        assert "38;2;215;95;95" in seven  # 93% is critical
+        # 93% is in the warn band, which runs up to the limit: amber fill and
+        # figure, no red.
+        assert "38;2;215;175;95m━" in seven and "38;2;215;175;95m 93%" in seven
+        assert "38;2;215;95;95" not in seven
         assert "38;2;135;175;135m" in seven  # resets within a day: relief colour
 
 
@@ -681,3 +684,32 @@ class TestInstanceAlignment:
             "  ● CLI      ~/a    (2 sessions)",
             "  ● Desktop  ~/bcd  (1 session)",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Colour bands
+# ---------------------------------------------------------------------------
+
+
+class TestTheBandsEverySurfaceShares:
+    """``cswap list`` and ``cswap status`` colour a bar and its figure by the
+    bands the menu bar and the dashboard use: green under 75%, yellow from
+    75% up to the limit, red at 100% and over."""
+
+    @pytest.mark.parametrize(
+        "pct, band",
+        [(74.0, "sev_ok"), (80.0, "sev_warn"), (95.0, "sev_warn"), (99.0, "sev_warn"), (100.0, "sev_crit")],
+    )
+    def test_a_list_bar_and_its_figure_take_the_band(self, pct, band):
+        row = UsageRow("7d", "window", pct, None)
+        text = list_view.usage_row_text(row, _layout())
+        colour = getattr(Palette.DARK, band)
+        fill = {
+            str(span.style) for span in text.spans
+            if BAR_FILLED in text.plain[span.start:span.end]
+        }
+        figure = {
+            str(span.style) for span in text.spans
+            if text.plain[span.start:span.end].strip() == f"{pct:.0f}%"
+        }
+        assert (fill, figure) == ({colour}, {colour})

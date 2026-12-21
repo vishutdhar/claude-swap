@@ -36,8 +36,8 @@ BACKGROUND = "#141414"
 SURFACE = "#1e1e1e"
 PANEL = "#262626"
 SEV_OK = "#87af87"  # calm green: plenty of headroom
-SEV_WARN = "#d7af5f"  # amber: climbing (>= 70%)
-SEV_CRIT = "#d75f5f"  # soft red: near the limit (>= 90%)
+SEV_WARN = "#d7af5f"  # amber: climbing, from WARN_PCT up to CRIT_PCT
+SEV_CRIT = "#d75f5f"  # soft red: from CRIT_PCT, which is the limit
 TRACK = "#3a3a3a"  # unfilled bar track
 INFO = "#87afd7"  # cool blue: Team/Enterprise plans, Desktop instances
 VIOLET = "#af87d7"  # IDE instances
@@ -62,10 +62,14 @@ VIOLET_LIGHT = "#6b4c9a"
 # colour bands say.
 LIMIT_PCT = 100.0
 
-# Severity band edges. WARN mirrors where a user starts caring; CRIT mirrors
-# the auto-switch default threshold so bar colour and switch behaviour agree.
-WARN_PCT = 70.0
-CRIT_PCT = 90.0
+# Severity band edges, a display rule only, on every surface (the TUI, the
+# CLI bars, the menu bar): green under WARN, yellow from WARN, red from CRIT.
+# Red starts at the limit, so red means a window has run out; moving CRIT
+# changes only the colour, never when an account counts as over its limit.
+# The auto-switch threshold is a separate setting, so at its default the
+# switch fires while the bar is still yellow.
+WARN_PCT = 75.0
+CRIT_PCT = LIMIT_PCT
 
 BAR_FILLED = "━"
 BAR_HALF = "╸"
