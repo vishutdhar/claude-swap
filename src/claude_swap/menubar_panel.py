@@ -79,6 +79,9 @@ RESET_DONE = "reset"  # a Codex window whose reset time has passed
 # never a red zero.
 BADGE_STATES = ("ok", "unknown")
 
+# The text row's lead for a confirmed quota rejection (``menubar.usage_summary``).
+REJECTED_NOTE = "rejected (!)"
+
 STATES = ("ok", "warn", "crit", "over", "unknown")
 
 
@@ -266,7 +269,8 @@ def window_rows(
     text row's note for an expired token and the like) becomes one ``unknown``
     row with its state half (``menubar.menu_note``, the text row's wording),
     ``urgent`` when the slot's login is dead; no usable window at all reads
-    "usage unavailable".
+    "usage unavailable". A confirmed quota rejection leads the rows as an
+    urgent note, "rejected (!) (1h 5m)", as it leads the text row.
     Weekly windows are rolled forward past a passed reset and paced against
     the rolled window, exactly as ``menubar.usage_summary`` does.
     """
@@ -275,6 +279,13 @@ def window_rows(
     if not isinstance(usage, dict):
         return [_unknown(UNAVAILABLE)]
     rows: list[WindowRow] = []
+    rejected = usage.get("rejected")
+    if isinstance(rejected, dict):
+        # A refused setup-token probe binds the account until the refusal
+        # ends, however low the bars below read. Red, so it never looks
+        # healthy.
+        countdown = _live_countdown(rejected, now)
+        rows.append(_unknown(f"{REJECTED_NOTE} ({countdown})" if countdown else REJECTED_NOTE, urgent=True))
     five = usage.get("five_hour")
     pct = _numeric_pct(five)
     if pct is not None:
@@ -320,8 +331,11 @@ def build_account_panel(
     """Panel model for one snapshot account row.
 
     ``entry`` is ``(num, email, is_active, display_usage, last_good, alias,
-    disabled, fetched_at)`` as ``menubar._adapt_snapshot`` builds it; the
-    panel reads the same display usage the text row reads. ``names_only``
+    disabled, fetched_at, login_expires_at, quarantined)`` as
+    ``menubar._adapt_snapshot`` builds it (the last two may be absent); the
+    panel reads the same display usage the text row reads. A login due within
+    a week ends the panel with a note row, "re-login in 5d 12h"
+    (``oauth.format_login_expiry``), as it ends the text row. ``names_only``
     is Settings → Show names only, applied exactly as the text row applies it:
     an aliased account's email is hidden, an account without an alias keeps it.
     ``holds`` is the snapshot's read of the rotation guard's marker
@@ -330,8 +344,14 @@ def build_account_panel(
     snapshot's set of slots whose login is dead (``snap["dead_logins"]``):
     such a slot's note row is urgent.
     """
-    # Fields past the eighth are for other readers; a wider row still builds.
-    num, email, is_active, display, _last_good, alias, disabled, fetched_at, *_extra = entry
+    # Fields past the tenth are for other readers; a wider row still builds.
+    num, email, is_active, display, _last_good, alias, disabled, fetched_at, *extra = entry
+    login_expires_at = extra[0] if len(extra) > 0 else None
+    quarantined = bool(extra[1]) if len(extra) > 1 else False
+    rows = window_rows(display, now, fetched_at, urgent=num in (dead_logins or ()))
+    login_note = oauth.format_login_expiry(login_expires_at, quarantined, now)
+    if login_note:
+        rows.append(_unknown(login_note))
     # The display usage, as the text row reads it: a sentinel shows no pill.
     badge = limit_resets_badge(display, now)
     words, spoken = [], []
@@ -354,10 +374,11 @@ def build_account_panel(
         state_words=tuple(words),
         spoken_states=tuple(spoken),
         age_text=age_text(fetched_at, now),
-        rows=tuple(window_rows(display, now, fetched_at, urgent=num in (dead_logins or ()))),
+        rows=tuple(rows),
         text_label=format_account_label(
             num, email, display, now, alias=alias, disabled=disabled,
             fetched_at=fetched_at, names_only=names_only, holds=holds,
+            login_expires_at=login_expires_at, quarantined=quarantined,
         ),
         alias=alias,
         show_email=not (names_only and alias),  # account_identity's names-only rule

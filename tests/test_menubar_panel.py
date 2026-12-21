@@ -292,6 +292,67 @@ def test_a_renewed_slot_does_not_keep_painting_its_dead_login(tmp_path):
     assert "re-login" not in after.text_label
 
 
+# --- upstream's two notes reach the panels: a rejection and a login that is due ---
+
+def test_a_confirmed_rejection_leads_the_panel_in_red_like_the_text_row():
+    # A refused setup-token probe binds the account until the refusal ends,
+    # however low its windows read: the panel leads with it, as the text row
+    # does, so a rejected account never looks healthy in the bars.
+    usage = {
+        "five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)},
+        "seven_day": {"pct": 10.0, "resets_at": _iso(86400)},
+        "rejected": {"resets_at": _iso(3600 + 5 * 60), "retry_after_s": 3900.0},
+    }
+    rows = mp.window_rows(usage, _NOW, fetched_at=None)
+    first = rows[0]
+    assert (first.state, first.urgent, first.note) == ("unknown", True, "rejected (!) (1h 5m)")
+    assert [r.label for r in rows[1:]] == ["5h", "7d"]  # the windows still show below
+    text = menubar.usage_summary(usage, _NOW)
+    assert text.startswith(first.note + " \u00b7 ")  # the same words as the text row
+    panel = mp.build_account_panel(_entry(usage, num=2), _NOW)
+    assert "rejected (!) (1h 5m)" in mp.accessibility_label(panel)
+
+
+def test_a_rejection_without_an_end_time_still_leads_the_panel():
+    usage = {"five_hour": {"pct": 5.0}, "rejected": {"resets_at": None, "retry_after_s": None}}
+    first = mp.window_rows(usage, _NOW, fetched_at=None)[0]
+    assert (first.state, first.urgent, first.note) == ("unknown", True, "rejected (!)")
+    assert menubar.usage_summary(usage, _NOW).startswith(first.note + " \u00b7 ")
+
+
+def _due(usage, expires_in_s, quarantined=False):
+    """A snapshot row with upstream's two login fields (9 and 10)."""
+    return _entry(usage, num=3) + (_NOW + expires_in_s, quarantined)
+
+
+def test_a_login_due_within_a_week_ends_the_panel_in_the_secondary_colour():
+    usage = {"five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)}}
+    panel = mp.build_account_panel(_due(usage, 5 * 86400 + 12 * 3600), _NOW)
+    last = panel.rows[-1]
+    assert (last.state, last.urgent, last.note) == ("unknown", False, "re-login in 5d 12h")
+    assert [r.label for r in panel.rows[:-1]] == ["5h"]
+    assert panel.text_label.endswith(" \u00b7 re-login in 5d 12h")  # as the text row
+    assert mp.accessibility_label(panel).endswith("re-login in 5d 12h.")
+
+
+def test_no_login_row_when_the_login_is_not_due_unknown_or_quarantined():
+    usage = {"five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)}}
+    for entry in (
+        _entry(usage, num=3),  # a row without the two fields
+        _entry(usage, num=3) + (None, False),  # no stamp
+        _due(usage, 30 * 86400),  # further out than a week
+        _due(usage, 3600, quarantined=True),  # the sentinel already says it
+    ):
+        panel = mp.build_account_panel(entry, _NOW)
+        assert [r.label for r in panel.rows] == ["5h"]
+        assert "re-login" not in mp.accessibility_label(panel)
+
+
+def test_no_rejected_row_without_a_rejection():
+    usage = {"five_hour": {"pct": 5.0}, "rejected": None}
+    assert [r.label for r in mp.window_rows(usage, _NOW, None)] == ["5h"]
+
+
 def test_none_and_empty_usage_read_usage_unavailable():
     expected = [mp.WindowRow("", 0.0, "", "", "unknown", None, "usage unavailable")]
     assert mp.window_rows(None, _NOW, None) == expected
