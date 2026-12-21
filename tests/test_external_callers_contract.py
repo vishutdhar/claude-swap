@@ -1,0 +1,655 @@
+"""What the three local callers of cswap depend on, pinned where cswap lives.
+
+Three programs on the owner's machine call cswap and are not changed when
+cswap is: the rotation job (runs ``cswap auto --once`` every minute, then
+``switch``, ``disable`` and ``enable``), the renew helper (``cswap run N --
+auth login`` and a short script that imports cswap's modules) and the usage
+widget (``cswap list --json``, ``--fresh`` on a press). Each test here names
+the caller that depends on it, so a sync that breaks one says which program
+it breaks. Rows C1 to C7, I1 and W1 are the specification's section 8.
+
+Every account is synthetic and lives in the test's own home, on the file
+backend (as the engine's own tests run). The CLI builds its own switcher, the
+one the caller gets, over the same files. No request leaves the process: the
+usage endpoint is a stand-in that answers per token, and anything else is
+refused as the network guard would.
+"""
+
+from __future__ import annotations
+
+import email.message
+import inspect
+import io
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+import urllib.response
+from datetime import datetime, timezone
+from pathlib import Path
+from types import MethodType
+from unittest.mock import patch
+
+import pytest
+
+from claude_swap import (
+    cli,
+    locking,
+    macos_keychain,
+    models,
+    oauth,
+    paths,
+    process_detection,
+    session,
+    usage_store,
+)
+from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+from claude_swap.models import Platform
+from claude_swap.settings import AutoSwitchSettings, parse_model_names, set_setting
+from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.usage_store import UsageEntry
+
+# Captured at import, before conftest's keychain guard swaps it for a fake in
+# every test: I1 checks the signature of the real function.
+_REAL_GET_PASSWORD = macos_keychain.get_password
+
+HOUR = 3600.0
+DAY = 24 * HOUR
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+# The rotation job's two command lines (phase 1, then phase 2 after a block).
+ROTATION_PHASE_1 = [
+    "auto", "--once", "--json", "--model", "Fable",
+    "--strategy", "consume-first", "--threshold", "99.9",
+]
+ROTATION_PHASE_2 = [
+    "auto", "--once", "--json", "--model", "",
+    "--strategy", "consume-first", "--threshold", "99.9",
+]
+
+
+def _iso(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _far_future_ms() -> int:
+    return int((time.time() + 30 * DAY) * 1000)
+
+
+# --- a synthetic fleet --------------------------------------------------------------
+
+
+class Fleet:
+    """Accounts in a throwaway home, written by cswap's own writers."""
+
+    def __init__(self, home: Path):
+        self.home = home
+        self.switcher = ClaudeAccountSwitcher()
+        self.switcher._setup_directories()
+        self.switcher._init_sequence_file()
+
+    @staticmethod
+    def credentials(num: int) -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": f"sk-{num}",
+                "refreshToken": f"rt-{num}",
+                "expiresAt": _far_future_ms(),
+            }
+        })
+
+    def add(self, num: int, email: str, credentials: str | None = None) -> None:
+        sw = self.switcher
+        sw._write_account_credentials(str(num), email, credentials or self.credentials(num))
+        sw._write_account_config(str(num), email, json.dumps({
+            "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
+        }))
+        data = sw._get_sequence_data()
+        data["accounts"][str(num)] = {
+            "email": email,
+            "uuid": f"uuid-{num}",
+            "organizationUuid": "",
+            "organizationName": "",
+            "added": "2026-01-01T00:00:00Z",
+        }
+        if num not in data["sequence"]:
+            data["sequence"].append(num)
+            data["sequence"].sort()
+        sw._write_json(sw.sequence_file, data)
+
+    def log_in(self, num: int, email: str) -> None:
+        """The live login, as Claude Code leaves it after a switch to ``num``."""
+        (self.home / ".claude" / ".credentials.json").write_text(self.credentials(num))
+        (self.home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
+        }))
+        data = self.switcher._get_sequence_data()
+        data["activeAccountNumber"] = num
+        self.switcher._write_json(self.switcher.sequence_file, data)
+
+    def sequence(self) -> dict:
+        return json.loads(self.switcher.sequence_file.read_text())
+
+
+@pytest.fixture
+def fleet(temp_home, monkeypatch):
+    # The file backend for every switcher built in the test, the CLI's too.
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+    return Fleet(temp_home)
+
+
+class UsageApi:
+    """The usage endpoint, per bearer token; every other request is refused."""
+
+    def __init__(self):
+        self.answers: dict[str, object] = {}  # token -> body dict or HTTP status
+        self.requests: list[str] = []  # tokens, in order
+
+    def urlopen(self, req, *args, **kwargs):
+        url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+        if not isinstance(req, urllib.request.Request) or url != USAGE_URL:
+            raise urllib.error.URLError("network blocked under test")
+        token = (req.get_header("Authorization") or "").removeprefix("Bearer ")
+        self.requests.append(token)
+        answer = self.answers.get(token)
+        if answer is None:
+            raise urllib.error.URLError("no answer for this token")
+        headers = email.message.Message()
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(url, answer, "synthetic failure", headers, io.BytesIO(b"{}"))
+        body = io.BytesIO(json.dumps(answer).encode())
+        return urllib.response.addinfourl(body, headers, url, 200)
+
+
+@pytest.fixture(autouse=True)
+def usage_api(monkeypatch):
+    api = UsageApi()
+    monkeypatch.setattr(urllib.request, "urlopen", api.urlopen)
+    return api
+
+
+def usage_body(h5: float, d7: float, fable: float) -> dict:
+    now = time.time()
+    return {
+        "five_hour": {"utilization": h5, "resets_at": _iso(now + 3 * HOUR)},
+        "seven_day": {"utilization": d7, "resets_at": _iso(now + 3 * DAY)},
+        "extra_usage": {
+            "is_enabled": True, "used_credits": 500, "monthly_limit": 10000,
+            "utilization": 5.0, "currency": "USD", "resets_at": _iso(now + 20 * DAY),
+        },
+        "limits": [{
+            "scope": {"model": {"display_name": "Fable"}},
+            "percent": fable, "resets_at": _iso(now + 3 * DAY),
+        }],
+    }
+
+
+def _cswap(argv: list[str]) -> int:
+    """Run ``cswap <argv>`` in this process; the exit code (0 when it returns)."""
+    with patch.object(sys, "argv", ["cswap", *argv]), \
+         patch("os.geteuid", return_value=1000, create=True), \
+         patch("claude_swap.update_check.check_for_update", return_value=None):
+        try:
+            cli.main()
+        except SystemExit as exc:
+            if exc.code is None:
+                return 0  # a bare exit, as the shell sees it
+            return exc.code if isinstance(exc.code, int) else 1
+    return 0
+
+
+def _json_lines(out: str) -> list[dict]:
+    """The rotation job's reader: one object per non-empty stdout line."""
+    lines = [line for line in out.splitlines() if line.strip()]
+    events = [json.loads(line) for line in lines]
+    assert all(isinstance(e, dict) for e in events)
+    return events
+
+
+# --- C1, C2: the rotation job's two auto command lines parse -------------------------
+
+
+@pytest.fixture
+def recording_engine(monkeypatch):
+    """Stands in for the engine: records what the CLI built it with."""
+    made: list = []
+
+    class Engine:
+        def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
+            self.settings, self.dry_run = settings, dry_run
+            made.append(self)
+
+        def tick(self):
+            return TickOutcome.NO_ACTION
+
+        def run_loop(self):
+            return 0
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", Engine)
+    return made
+
+
+class TestRotationJobAutoCommandLines:
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_rotation_job_auto_once_argv_parses(self, fleet, recording_engine, capsys, dry_run):
+        argv = ROTATION_PHASE_1 + (["--dry-run"] if dry_run else [])
+        assert _cswap(argv) == TickOutcome.NO_ACTION.value
+        assert "error:" not in capsys.readouterr().err  # argparse also exits 2
+        (engine,) = recording_engine
+        assert engine.settings.threshold == 99.9  # inside the range: not clamped
+        assert engine.settings.strategy == "consume-first"
+        assert parse_model_names(engine.settings.model) == ("Fable",)
+        assert engine.dry_run is dry_run
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_rotation_job_phase_2_empty_model_clears_the_configured_model(
+        self, fleet, recording_engine, capsys, dry_run
+    ):
+        set_setting(fleet.switcher.backup_dir, "autoswitch.model", "Fable")
+        assert _cswap(ROTATION_PHASE_2 + (["--dry-run"] if dry_run else [])) == 2
+        assert "error:" not in capsys.readouterr().err
+        assert _cswap(["auto", "--once", "--json"]) == 2  # without the flag it applies
+        phase_2, plain = recording_engine
+        assert parse_model_names(phase_2.settings.model) == ()
+        assert phase_2.settings.threshold == 99.9
+        assert phase_2.settings.strategy == "consume-first"
+        assert phase_2.dry_run is dry_run
+        assert parse_model_names(plain.settings.model) == ("Fable",)
+
+
+# --- C3, C4: exit codes and the JSON event stream, through the real engine ------------
+
+
+def _entries_for(readings: dict[str, dict | None]):
+    """``usage_entries_by_account`` answering ``readings``, read just now."""
+
+    def entries(self, fetch=None, *args, **kwargs):
+        now = time.time()
+        return {
+            num: (UsageEntry(last_good=value, fetched_at=now, age_s=0.0)
+                  if value is not None else UsageEntry())
+            for num, value in readings.items()
+        }
+
+    return entries
+
+
+def _reading(d7: float, d7_reset_in: float, fable: float, *, h5: float | None = None) -> dict:
+    now = time.time()
+    usage = {
+        "seven_day": {"pct": float(d7), "resets_at": _iso(now + d7_reset_in)},
+        "scoped": [{"name": "Fable", "pct": float(fable), "resets_at": _iso(now + d7_reset_in)}],
+    }
+    if h5 is not None:
+        usage["five_hour"] = {"pct": float(h5), "resets_at": _iso(now + 3 * HOUR)}
+    return usage
+
+
+@pytest.fixture
+def three_accounts(fleet):
+    fleet.add(1, "a@example.com")
+    fleet.add(2, "b@example.com")
+    fleet.add(3, "c@example.com")
+    fleet.log_in(1, "a@example.com")
+    return fleet
+
+
+def _serve(monkeypatch, readings):
+    monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", _entries_for(readings))
+
+
+class TestRotationJobExitCodes:
+    def test_rotation_job_exit_codes_are_the_tick_outcomes(self):
+        assert {o.name: o.value for o in TickOutcome} == {
+            "SWITCHED": 0, "ERROR": 1, "NO_ACTION": 2, "BLOCKED": 3,
+        }
+
+    def test_rotation_job_exit_0_when_it_switches(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 20),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 30),
+        })
+        assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
+        assert [e["event"] for e in _json_lines(capsys.readouterr().out)][-1] == "switch"
+
+    def test_rotation_job_exit_2_when_nothing_is_to_do(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {
+            "1": _reading(50, 1 * DAY, 40),  # already the soonest reset
+            "2": _reading(20, 4 * DAY, 20),
+            "3": _reading(30, 5 * DAY, 30),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 2
+        assert _json_lines(capsys.readouterr().out)[-1]["event"] == "no-switch"
+        assert three_accounts.switcher.current_account_number() == "1"
+
+    def test_rotation_job_exit_3_when_blocked(self, three_accounts, monkeypatch, capsys):
+        _serve(monkeypatch, {
+            "1": _reading(100, 2 * DAY, 100),
+            "2": _reading(100, 1 * DAY, 100),
+            "3": _reading(100, 3 * DAY, 100),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 3
+        _json_lines(capsys.readouterr().out)
+        assert three_accounts.switcher.current_account_number() == "1"
+
+    def test_rotation_job_exit_1_on_an_error(self, three_accounts, capsys):
+        three_accounts.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        assert _cswap(ROTATION_PHASE_1) == 1
+        _json_lines(capsys.readouterr().out)  # still one object per line
+
+
+class TestRotationJobEventStream:
+    def test_rotation_job_reads_poll_and_switch_events(self, three_accounts, monkeypatch, capsys):
+        three_accounts.add(4, "d@example.com")
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40, h5=10),
+            "2": _reading(20, 1 * DAY, 20, h5=5),
+            "3": _reading(30, 4 * DAY, 30, h5=0),
+            "4": None,  # unknown this tick
+        })
+        assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
+        events = _json_lines(capsys.readouterr().out)
+        (poll,) = [e for e in events if e["event"] == "poll"]
+        assert poll["active"]["number"] == 1
+        assert poll["active"]["email"] == "a@example.com"
+        assert set(poll["headroomPct"]) == {"1", "2", "3", "4"}  # every managed account
+        assert poll["headroomPct"]["4"] is None
+        assert isinstance(poll["headroomPct"]["2"], (int, float))
+        assert list(poll["windowsPct"]["1"]) == ["5h", "7d", "Fable"]
+        assert poll["windowsPct"]["2"] == {"5h": 5.0, "7d": 20.0, "Fable": 20.0}
+        (switch,) = [e for e in events if e["event"] == "switch"]
+        assert switch["from"]["number"] == 1
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["trigger"] == "consume-first"
+        assert switch["dryRun"] is True
+
+    def test_rotation_job_reads_the_no_switch_reason_and_detail(
+        self, three_accounts, monkeypatch, capsys
+    ):
+        _serve(monkeypatch, {
+            "1": _reading(50, 1 * DAY, 40),
+            "2": _reading(20, 4 * DAY, 20),
+            "3": _reading(30, 5 * DAY, 30),
+        })
+        _cswap(ROTATION_PHASE_1)
+        (no_switch,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "no-switch"]
+        assert isinstance(no_switch["reason"], str) and no_switch["reason"]
+        assert isinstance(no_switch["detail"], str)
+
+    def test_rotation_job_reads_the_quarantine_event(self, fleet, monkeypatch, capsys):
+        fleet.add(1, "a@example.com")
+        fleet.add(2, "b@example.com", credentials=json.dumps({"note": "no login in here"}))
+        fleet.log_in(1, "a@example.com")
+        _serve(monkeypatch, {"1": _reading(100, 2 * DAY, 100), "2": _reading(20, 1 * DAY, 20)})
+        assert _cswap(ROTATION_PHASE_1) == 3
+        events = _json_lines(capsys.readouterr().out)
+        (quarantined,) = [e for e in events if e["event"] == "account-quarantined"]
+        assert quarantined["number"] == "2"
+        assert quarantined["email"] == "b@example.com"
+        assert isinstance(quarantined["reason"], str) and quarantined["reason"]
+
+
+# --- C5: switch N --json --------------------------------------------------------------
+
+
+class TestRotationJobSwitchCommand:
+    @pytest.fixture
+    def two_accounts(self, fleet):
+        fleet.add(1, "a@example.com")
+        fleet.add(2, "b@example.com")
+        fleet.log_in(1, "a@example.com")
+        return fleet
+
+    def test_rotation_job_switch_json_payload(self, two_accounts, capsys):
+        assert _cswap(["switch", "2", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)  # one object
+        assert payload["switched"] is True
+        assert payload["from"]["number"] == 1
+        assert payload["to"] == {"number": 2, "email": "b@example.com"}
+        assert payload["warnings"] == []
+        assert two_accounts.switcher.current_account_number() == "2"
+
+    def test_rotation_job_sees_live_session_in_the_switch_warning(self, two_accounts, capsys):
+        records = two_accounts.switcher._session_dir("2", "b@example.com") / "sessions"
+        records.mkdir(parents=True)
+        (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
+        assert _cswap(["switch", "2", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["switched"] is True
+        assert any("live session" in w for w in payload["warnings"])
+
+
+# --- C6: disable N, enable N ------------------------------------------------------------
+
+
+def test_rotation_job_disable_and_enable_write_the_disabled_flag(fleet):
+    fleet.add(1, "a@example.com")
+    fleet.add(2, "b@example.com")
+    fleet.log_in(1, "a@example.com")
+    assert _cswap(["disable", "2"]) == 0
+    assert fleet.sequence()["accounts"]["2"].get("disabled") is True
+    assert not fleet.sequence()["accounts"]["1"].get("disabled")
+    assert _cswap(["enable", "2"]) == 0
+    assert not fleet.sequence()["accounts"]["2"].get("disabled")
+
+
+# --- C7: run N -- auth login --email X ------------------------------------------------------
+
+
+def test_renew_helper_run_login_splits_at_the_double_dash(temp_home, monkeypatch):
+    launched = []
+
+    class Manager:
+        def __init__(self, switcher, *args, **kwargs):
+            pass
+
+        def run(self, account, claude_args, *args, **kwargs):
+            launched.append((account, list(claude_args)))
+
+    monkeypatch.setattr("claude_swap.session.SessionManager", Manager)
+    _cswap(["run", "2", "--", "auth", "login", "--email", "a@example.com"])
+    assert launched == [("2", ["auth", "login", "--email", "a@example.com"])]
+
+
+# --- I1: the renew helper's imports -----------------------------------------------------
+
+
+def _accepts(fn, *args, **kwargs) -> None:
+    inspect.signature(fn).bind(*args, **kwargs)  # raises TypeError when it would not
+
+
+class TestRenewHelperImports:
+    def test_renew_helper_keychain_names(self):
+        _accepts(_REAL_GET_PASSWORD, "service", "account")
+        assert isinstance(macos_keychain.keychain_account_name(), str)
+        _accepts(macos_keychain.keychain_account_name)
+        assert isinstance(macos_keychain.KEYCHAIN_ERRORS, tuple)
+        assert all(issubclass(e, BaseException) for e in macos_keychain.KEYCHAIN_ERRORS)
+
+    def test_renew_helper_path_names(self, temp_home):
+        assert isinstance(paths.get_backup_root(), Path)
+        assert isinstance(paths.get_default_global_config_path(), Path)
+
+    def test_renew_helper_session_names(self, temp_home):
+        root = temp_home / "backup"
+        d = session.session_dir_for(root, "2", "b@example.com")
+        assert isinstance(d, Path)
+        assert isinstance(session.keychain_service_name(str(d)), str)
+        assert session.read_session_identity(d) is None
+        assert session.is_session_stale(d) in (True, False)
+        assert isinstance(session.stale_marker_for(d), Path)
+        assert session.STALE_MARKER == ".cswap-stale-credentials"
+        _accepts(session.read_session_credentials, d)
+        assert session.session_identity_drifted(d, "b@example.com", "") is False
+
+    def test_renew_helper_lock_names(self, tmp_path):
+        lock = locking.FileLock(tmp_path / ".lock", timeout=30.0)
+        assert lock.acquire() is True
+        lock.release()
+
+    def test_renew_helper_model_oauth_and_process_names(self):
+        assert isinstance(models.Platform.detect(), models.Platform)
+        assert isinstance(models.Platform.MACOS, models.Platform)
+        assert oauth.credential_fingerprint(Fleet.credentials(1)).startswith("sha256:")
+        assert process_detection.is_pid_alive(os.getpid()) is True
+
+    def test_renew_helper_usage_store_names(self):
+        assert usage_store.AUTH_DEAD_STRIKES == 1
+        assert usage_store.SCHEMA_VERSION == 2
+        row = {"email": "b@example.com", "organizationUuid": ""}
+        assert usage_store.UsageStore._matches(row, ("b@example.com", "")) is True
+        assert usage_store.UsageStore._matches(row, ("c@example.com", "")) is False
+
+    def test_renew_helper_switcher_names(self, temp_home):
+        sw = ClaudeAccountSwitcher()
+        _accepts(ClaudeAccountSwitcher)  # built with no arguments
+        assert isinstance(sw.backup_dir, Path)
+        assert isinstance(sw.lock_file, Path)
+        _accepts(sw._get_sequence_data)
+        assert isinstance(sw._usage_store.path, Path)
+        _accepts(sw._usage_store.entries, {"2": ("b@example.com", "")})
+        lock = sw._usage_store._lock()
+        assert lock.acquire() is True
+        lock.release()
+        _accepts(sw._store._backup_enc_path, "2", "b@example.com")
+        _accepts(sw._store._read_account_credentials, "2", "b@example.com", [])
+        _accepts(sw.write_account_credentials, "2", "b@example.com", "{}")
+        assert sw._usage_store.entries({"2": ("b@example.com", "")})["2"].auth_dead_strikes == 0
+
+
+# --- W1: the usage widget's list --json and list --json --fresh ------------------------------
+
+
+class TestUsageWidgetList:
+    @pytest.fixture
+    def widget_fleet(self, fleet, usage_api):
+        fleet.add(1, "a@example.com")
+        fleet.add(2, "b@example.com")
+        fleet.log_in(1, "a@example.com")
+        fleet.switcher.set_alias("1", "work")
+        usage_api.answers = {"sk-1": usage_body(12, 40, 30), "sk-2": usage_body(5, 10, 15)}
+        # Both read two days ago, as the store keeps them, then slot 2's
+        # token starts failing: its row carries last good usage and an error.
+        real_clock = fleet.switcher._usage_store.clock
+        fleet.switcher._usage_store.clock = lambda: real_clock() - 2 * DAY
+        fleet.switcher.list_accounts(json_output=True)
+        fleet.switcher._usage_store.clock = real_clock
+        usage_api.answers["sk-2"] = 500
+        return fleet
+
+    @staticmethod
+    def _list(argv, capsys) -> dict:
+        assert _cswap(argv) == 0
+        return json.loads(capsys.readouterr().out)
+
+    @pytest.mark.parametrize("fresh", [False, True])
+    def test_usage_widget_list_json_keys(self, widget_fleet, capsys, fresh):
+        argv = ["list", "--json"] + (["--fresh"] if fresh else [])
+        payload = self._list(argv, capsys)
+        assert payload["schemaVersion"] == 1
+        assert payload["activeAccountNumber"] == 1
+        one, two = sorted(payload["accounts"], key=lambda a: a["number"])
+
+        assert (one["number"], one["email"], one["alias"], one["active"]) == (
+            1, "a@example.com", "work", True,
+        )
+        assert one["usageStatus"] == "ok"
+        assert isinstance(one["usageFetchedAt"], str)
+        usage = one["usage"]
+        for window in ("fiveHour", "sevenDay", "spend"):
+            assert isinstance(usage[window]["pct"], (int, float))
+            assert isinstance(usage[window]["resetsAt"], str)
+        (fable,) = usage["scoped"]
+        assert (fable["name"], fable["pct"]) == ("Fable", 30.0)
+        assert isinstance(fable["resetsAt"], str)
+
+        assert (two["number"], two["email"], two["active"]) == (2, "b@example.com", False)
+        assert two["usage"] is None
+        assert two["usageStatus"] == "unavailable"
+        assert isinstance(two["usageError"], str) and two["usageError"]
+        assert isinstance(two["lastGoodFetchedAt"], str)
+        assert two["lastGoodUsage"]["sevenDay"]["pct"] == 10.0
+        assert isinstance(two["lastGoodUsage"]["sevenDay"]["resetsAt"], str)
+
+    def test_usage_widget_fresh_measures_again(self, widget_fleet, usage_api, capsys):
+        self._list(["list", "--json"], capsys)
+        before = usage_api.requests.count("sk-1")
+        self._list(["list", "--json"], capsys)  # a reading this new is served
+        assert usage_api.requests.count("sk-1") == before
+        self._list(["list", "--json", "--fresh"], capsys)  # the press measures now
+        assert usage_api.requests.count("sk-1") == before + 1
+
+
+# --- section 9: the rotation job's settings with the margin at 0 (E1 to E3) --------------
+#
+# The install writes autoswitch.hysteresisPct 0, so that at the rotation job's
+# line (99.9) and strategy (consume-first) every account is spent to its limit,
+# the soonest-expiring quota first. These run the engine's own candidate
+# ranking with those settings, whole-number percentages and no five-hour
+# window (the owner's accounts report none), and check where it lands. The
+# margin is set here, not read from a file, so the case says what it assumes.
+
+ROTATION_SETTINGS_MARGIN_0 = AutoSwitchSettings(
+    threshold=99.9, strategy="consume-first", model="Fable", hysteresis_pct=0.0,
+)
+
+
+class TestRotationJobEngineAtMarginZero:
+    @pytest.fixture
+    def tick(self, three_accounts, monkeypatch):
+        """One tick of a real engine over ``readings``; the outcome and the events."""
+
+        def run(readings):
+            sw = three_accounts.switcher
+            monkeypatch.setattr(sw, "usage_entries_by_account", MethodType(_entries_for(readings), sw))
+            events: list = []
+            engine = AutoSwitchEngine(sw, ROTATION_SETTINGS_MARGIN_0, events.append)
+            assert engine.settings.hysteresis_pct == 0.0
+            return engine.tick(), events
+
+        return run
+
+    @staticmethod
+    def _switches(events):
+        return [e for e in events if e.kind == "switch"]
+
+    def test_rotation_job_e1_moves_below_the_line_to_a_sooner_peer_at_99(self, three_accounts, tick):
+        outcome, events = tick({
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(99, 1 * DAY, 60),  # tightest window 99, resets sooner
+            "3": _reading(30, 6 * DAY, 30),  # resets later: never a consume-first target
+        })
+        assert outcome is TickOutcome.SWITCHED
+        (switch,) = self._switches(events)
+        assert switch.trigger == "consume-first"
+        assert switch.to_ref["number"] == 2
+        assert three_accounts.switcher.current_account_number() == "2"
+
+    def test_rotation_job_e2_escapes_a_full_account_to_the_soonest_reset(self, three_accounts, tick):
+        outcome, events = tick({
+            "1": _reading(100, 2 * DAY, 100),
+            "2": _reading(60, 1 * DAY, 95),  # A: 95 on Fable, resets tomorrow
+            "3": _reading(30, 5 * DAY, 20),  # B: plenty of room, resets in five days
+        })
+        assert outcome is TickOutcome.SWITCHED
+        (switch,) = self._switches(events)
+        assert switch.trigger == "at-limit"
+        assert switch.to_ref["number"] == 2
+        assert three_accounts.switcher.current_account_number() == "2"
+
+    def test_rotation_job_e3_is_blocked_when_every_account_is_full(self, three_accounts, tick):
+        outcome, events = tick({
+            "1": _reading(100, 2 * DAY, 100),
+            "2": _reading(100, 1 * DAY, 100),
+            "3": _reading(100, 5 * DAY, 100),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert outcome.value == 3  # the rotation job's "blocked" exit code
+        assert self._switches(events) == []
+        assert three_accounts.switcher.current_account_number() == "1"
