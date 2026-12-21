@@ -138,12 +138,24 @@ def login_due():
     ]
 
 
+class _NoHolds:
+    """The rotation guard's marker with no hold in it, held in memory.
+
+    The adapter's marker read (``menubar.read_hold_marker``) asks the path it
+    is given for its bytes and for nothing else. Given this in a path's
+    place, it reads an empty marker and no file.
+    """
+
+    def read_bytes(self) -> bytes:
+        return b""
+
+
 def login_dead():
     """A dead login, built as the menu builds it: through the snapshot
     adapter, so the note names the slot and ``dead_logins`` is the set the
     adapter derives from the sentinel. The red "re-login needed" row is
-    the result. The marker path leads nowhere, so the scene never reads the
-    rotation guard's real marker."""
+    the result. The holds are typed like the rest (none), so the scene
+    reads no marker file."""
     raw = AccountsSnapshot(
         active_number=None,
         accounts=(AccountSnapshot(
@@ -153,7 +165,7 @@ def login_dead():
         ),),
         taken_at=NOW,
     )
-    snap = menubar._adapt_snapshot(raw, marker_path=Path("/nonexistent/cswap-hold-marker"))
+    snap = menubar._adapt_snapshot(raw, marker_path=_NoHolds())
     return [
         mp.build_account_panel(entry, NOW, holds=snap["holds"], dead_logins=snap["dead_logins"])
         for entry in snap["accounts"]
