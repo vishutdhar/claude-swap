@@ -20,7 +20,7 @@ from claude_swap.exceptions import LockError
 class FileLock:
     """Cross-process file lock using platform-specific APIs."""
 
-    def __init__(self, lock_path: Path, timeout: float = 10.0, create_parent: bool = True):
+    def __init__(self, lock_path: Path, timeout: float = 10.0, *, create_parent: bool = True):
         self.lock_path = lock_path
         self.timeout = timeout
         # False: a missing parent folder is an error (FileNotFoundError from

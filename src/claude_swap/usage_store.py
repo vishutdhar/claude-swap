@@ -1065,6 +1065,7 @@ class UsageStore:
         self,
         cache_dir: Path,
         clock: Callable[[], float] = time.time,
+        *,
         roster: Callable[[], Iterable[str] | None] | None = None,
     ):
         self.path = cache_dir / "usage.json"
@@ -1319,6 +1320,7 @@ class UsageStore:
         identities: dict[str, Identity],
         claims: dict[str, str] | None = None,
         plans: dict[str, tuple[float | None, float | None]] | None = None,
+        *,
         post_429_floors: Iterable[str] = (),
     ) -> set[str]:
         """Merge outcomes fenced by the leases that produced them.

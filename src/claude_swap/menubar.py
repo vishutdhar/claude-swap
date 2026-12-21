@@ -840,9 +840,9 @@ def format_title(
     settings: MenuBarSettings,
     now: float | None = None,
     alias: str | None = None,
+    *,
     codex: CodexState | None = None,
     codex_alias: str | None = None,
-    *,
     attention: bool = False,
 ) -> str:
     """Build the menu-bar title from the active account, Codex and settings.
@@ -1295,7 +1295,7 @@ EMPTY_SNAPSHOT: dict = {
 }
 
 
-def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
+def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
     """Adapt an ``AccountsSnapshot`` to the menu bar's render dict.
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
@@ -2034,7 +2034,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._start_engine()
 
         # ---- display refresh plumbing ----------------------------------------
-        def refresh_async(self, full=False, fresh=False):
+        def refresh_async(self, full=False, *, fresh=False):
             if self._refreshing:
                 return  # in-flight guard: one worker at a time (SnapshotSource
                         # pacing state is only touched by this single worker)
@@ -2422,7 +2422,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 rumps.notification("claude-swap", "Could not open dashboard", dashboard_error)
             self._refresh_health_row()
 
-        def _health(self, snap=None):
+        def _health(self, *, snap=None):
             """The health row's ``(label, attention)``, dated from ``snap``
             (the rebuild's one read of the snapshot), else the current one.
 
@@ -2656,7 +2656,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # moment, and every part of this menu must describe one snapshot.
             snap = self.snapshot
             codex = self._codex_shown()  # likewise read once
-            health, attention = self._health(snap)
+            health, attention = self._health(snap=snap)
             self._health_attention = attention
             self._set_title(snap, codex)
             # Stop a rumps memory leak: rumps registers each menu item's callback
@@ -2697,9 +2697,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 rumps.MenuItem("Next available", callback=self._switch("next-available")),
                 None,
                 self._add_menu(rumps),
-                self._disable_menu(rumps, snap),
+                self._disable_menu(rumps, snap=snap),
                 self._rename_menu(rumps, snap, codex),
-                self._remove_menu(rumps, snap),
+                self._remove_menu(rumps, snap=snap),
                 rumps.MenuItem("Refresh current credentials", callback=self.on_refresh_creds),
                 self._history_menu(rumps),
                 None,
@@ -2877,7 +2877,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 menu.add(rumps.MenuItem("From setup-token…", callback=self.on_add_token))
             return menu
 
-        def _remove_menu(self, rumps, snap):
+        def _remove_menu(self, rumps, *, snap):
             menu = rumps.MenuItem("Remove account")
             accounts = snap["accounts"]
             if not accounts:
@@ -2887,7 +2887,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
             return menu
 
-        def _disable_menu(self, rumps, snap):
+        def _disable_menu(self, rumps, *, snap):
             # cswap's disable flag, named for what the owner does with it: a
             # pause is theirs, unlike a hold of the rotation guard.
             menu = rumps.MenuItem("Pause / resume account")

@@ -9528,6 +9528,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        *,
         proceed: Callable[[], bool] | None = None,
     ) -> dict | None:
         """Perform the actual account switch with transaction support.

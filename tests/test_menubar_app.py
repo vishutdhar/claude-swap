@@ -1772,15 +1772,28 @@ def test_the_timer_refresh_is_not_fresh(app, monkeypatch):
     assert source.takes == [{"full": False, "store_only": False, "fresh": False}]
 
 
-def test_the_workers_fork_parameters_are_keyword_only_after_upstreams(app):
-    # The rule test_switcher.py pins for the fork's other added parameters:
-    # upstream's worker takes full alone, and a parameter upstream adds later
-    # cannot slide into a fork slot.
+@pytest.mark.parametrize(
+    ("method", "upstream_positional", "fork_keyword_only"),
+    [
+        ("_worker", ["full"], {"generation", "fresh"}),
+        ("refresh_async", ["full"], {"fresh"}),
+        ("_health", [], {"snap"}),
+        ("_disable_menu", ["rumps"], {"snap"}),
+        ("_remove_menu", ["rumps"], {"snap"}),
+    ],
+)
+def test_the_workers_fork_parameters_are_keyword_only_after_upstreams(
+    app, method, upstream_positional, fork_keyword_only
+):
+    # The rule test_switcher.py pins for the fork's other added parameters, for
+    # the worker and the app's other widened methods: each takes upstream's own
+    # by position, and a parameter upstream adds later cannot slide into a fork
+    # slot.
     import inspect
 
-    params = inspect.signature(app._worker).parameters.values()
-    assert [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD] == ["full"]
-    assert {p.name for p in params if p.kind is p.KEYWORD_ONLY} == {"generation", "fresh"}
+    params = inspect.signature(getattr(app, method)).parameters.values()
+    assert [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD] == upstream_positional
+    assert {p.name for p in params if p.kind is p.KEYWORD_ONLY} == fork_keyword_only
 
 
 def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
@@ -1929,7 +1942,7 @@ def test_an_owed_read_that_cannot_start_gives_the_row_back(app, shown, on_screen
     assert _row(app).accessibilityPerformPress()
     real, starts = app.refresh_async, []
 
-    def cannot_start(full=False, fresh=False):
+    def cannot_start(full=False, *, fresh=False):
         starts.append(fresh)
         if len(starts) == 1:
             app._refreshing = True  # refresh_async sets it before starting its thread
@@ -1958,7 +1971,7 @@ def test_an_owed_read_that_finishes_at_once_is_still_drawn(app, shown, on_screen
     assert _row(app).accessibilityPerformPress()
     real = app.refresh_async
 
-    def and_let_it_finish(full=False, fresh=False):
+    def and_let_it_finish(full=False, *, fresh=False):
         real(full=full, fresh=fresh)
         deadline = time.monotonic() + 5
         while fresh and app._refreshing and time.monotonic() < deadline:

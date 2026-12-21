@@ -4098,8 +4098,26 @@ class TestListFresh:
             ["limit_resets"],
         ),
         ("menubar.format_usage_log", ["email", "usage"], ["now"]),
-        # The menu bar's _worker belongs to a class made inside create_app:
-        # its row is in test_menubar_app.py, read from a built app.
+        ("menubar._adapt_snapshot", ["snap"], ["marker_path"]),
+        (
+            "menubar.format_title",
+            ["active_email", "active_usage", "settings", "now", "alias"],
+            ["codex", "codex_alias"],
+        ),
+        ("locking.FileLock.__init__", ["self", "lock_path", "timeout"], ["create_parent"]),
+        (
+            "switcher.ClaudeAccountSwitcher._perform_switch",
+            ["self", "target_account", "emit_output", "force_activate", "provenance"],
+            ["proceed"],
+        ),
+        ("usage_store.UsageStore.__init__", ["self", "cache_dir", "clock"], ["roster"]),
+        (
+            "usage_store.UsageStore.record",
+            ["self", "outcomes", "identities", "claims", "plans"],
+            ["post_429_floors"],
+        ),
+        # The menu bar app's own methods belong to a class made inside
+        # create_app: their rows are in test_menubar_app.py, read from a built app.
     ],
 )
 def test_the_forks_parameters_are_keyword_only_after_upstreams(
