@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import importlib
+import inspect
 import json
 import os
 import sys
@@ -4015,6 +4017,68 @@ class TestListFresh:
         row2 = next(r for r in payload["accounts"] if r["number"] == 2)
         assert row2.get("disabled") is True
         assert row2["usageAgeSeconds"] < 5.0
+
+
+# The fork's own parameters come after upstream's, keyword-only, so a caller
+# written against upstream's positional order binds the same here, and an
+# upstream parameter added later cannot slide into a fork slot. Each row is
+# upstream 1.7.0's positional list, then the fork's names.
+@pytest.mark.parametrize(
+    ("qualname", "upstream_positional", "fork_keyword_only"),
+    [
+        (
+            "switcher.ClaudeAccountSwitcher.list_accounts",
+            ["self", "show_token_status", "json_output", "fetch", "usable_first"],
+            ["fresh"],
+        ),
+        ("switcher.ClaudeAccountSwitcher.accounts_snapshot", ["self", "fetch"], ["fresh"]),
+        (
+            "usage_store._row_eligible",
+            ["row", "now", "respect_plans", "repair_overslept"],
+            ["fresh"],
+        ),
+        (
+            "switcher.ClaudeAccountSwitcher._fetch_account_usage",
+            ["self", "account_info", "rejected_fp", "last_usage"],
+            ["limit_resets"],
+        ),
+        (
+            "switcher.ClaudeAccountSwitcher._fetch_active_usage",
+            ["self", "account_num", "email", "creds", "org_uuid", "last_usage"],
+            ["limit_resets"],
+        ),
+        (
+            "switcher.ClaudeAccountSwitcher._read_only_fetch",
+            ["self", "num", "email", "creds", "rejected_fp", "last_usage"],
+            ["limit_resets"],
+        ),
+        (
+            "switcher.ClaudeAccountSwitcher._run_usage_fetches",
+            ["self", "infos", "entries", "relogged", "session_relogged"],
+            ["limit_resets"],
+        ),
+        (
+            "oauth.try_fetch_usage_for_account",
+            [
+                "account_num", "email", "credentials", "is_active", "persist_credentials",
+                "refresh_via", "header_probe", "scoped_probe", "last_usage", "request_log",
+            ],
+            ["limit_resets"],
+        ),
+    ],
+)
+def test_the_forks_parameters_are_keyword_only_after_upstreams(
+    qualname, upstream_positional, fork_keyword_only
+):
+    module, *path = qualname.split(".")
+    target = importlib.import_module(f"claude_swap.{module}")
+    for name in path:
+        target = getattr(target, name)
+    params = inspect.signature(target).parameters.values()
+    positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    keyword_only = {p.name for p in params if p.kind is p.KEYWORD_ONLY}
+    assert positional == upstream_positional
+    assert set(fork_keyword_only) <= keyword_only
 
 
 class TestUsageFetchStamps:

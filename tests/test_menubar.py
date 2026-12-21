@@ -477,6 +477,25 @@ def test_format_account_label_quarantined_row_already_says_it():
     assert label == "2  loc@papaya.asia  re-login needed"
 
 
+def test_format_account_label_keeps_upstreams_positional_order():
+    # The fork's names_only and holds come after upstream's parameters,
+    # keyword-only: upstream's nine positional slots bind as upstream wrote
+    # them, so a positional login expiry is never taken for names_only.
+    import inspect
+
+    params = inspect.signature(menubar.format_account_label).parameters.values()
+    assert [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD] == [
+        "num", "email", "usage", "now", "alias", "disabled", "fetched_at",
+        "login_expires_at", "quarantined",
+    ]
+    assert {p.name for p in params if p.kind is p.KEYWORD_ONLY} == {"names_only", "holds"}
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "b@example.com", _USAGE, now, None, False, None, now + 5 * 86400 + 12 * 3600, False
+    )
+    assert label.endswith("· re-login in 5d 12h")
+
+
 def test_format_account_label_usage_unavailable_still_carries_the_note():
     now = 1_000_000.0
     label = menubar.format_account_label(

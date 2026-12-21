@@ -1997,6 +1997,7 @@ def try_fetch_usage_for_account(
     scoped_probe: bool = False,
     last_usage: dict | None = None,
     request_log: bool = False,
+    *,
     limit_resets: LimitResetsGate | None = None,
 ) -> UsageOutcome:
     """Fetch usage for an account, refreshing an inactive account's token

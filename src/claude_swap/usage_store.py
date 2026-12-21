@@ -1300,7 +1300,7 @@ class UsageStore:
                         now,
                         respect_plans,
                         repair_overslept,
-                        fresh,
+                        fresh=fresh,
                         struck_ok=num in struck_ok,
                     ):
                         continue
@@ -1709,8 +1709,8 @@ def _row_eligible(
     now: float,
     respect_plans: bool,
     repair_overslept: bool = False,
-    fresh: bool = False,
     *,
+    fresh: bool = False,
     struck_ok: bool = False,
 ) -> bool:
     """Fetch eligibility of a stored row, evaluated under the write lock

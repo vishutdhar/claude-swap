@@ -2372,7 +2372,7 @@ class ClaudeAccountSwitcher:
         return self._stored_subscription_plans(accounts_info)
 
     def accounts_snapshot(
-        self, fetch: set[str] | None = None, fresh: bool = False
+        self, fetch: set[str] | None = None, *, fresh: bool = False
     ) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
@@ -5894,6 +5894,7 @@ class ClaudeAccountSwitcher:
         creds: str,
         org_uuid: str = "",
         last_usage: dict | None = None,
+        *,
         limit_resets: oauth.LimitResetsGate | None = None,
     ) -> FetchRecord:
         """Usage fetch for the active/default account, refreshing an expired
@@ -6776,6 +6777,7 @@ class ClaudeAccountSwitcher:
         account_info: tuple[int, str, str, str, bool, str, str],
         rejected_fp: str | None = None,
         last_usage: dict | None = None,
+        *,
         limit_resets: oauth.LimitResetsGate | None = None,
     ) -> FetchRecord:
         """One network fetch for one account. Never raises. ``rejected_fp``
@@ -6795,7 +6797,8 @@ class ClaudeAccountSwitcher:
         # Claude Code's own lock protocol, owner or not).
         if is_active:
             return self._fetch_active_usage(
-                str(num), email, creds, org_uuid, last_usage, limit_resets=limit_resets
+                str(num), email, creds, org_uuid,
+                last_usage=last_usage, limit_resets=limit_resets,
             )
 
         from claude_swap.session import (
@@ -6872,8 +6875,8 @@ class ClaudeAccountSwitcher:
                 if oauth.is_oauth_token_expired(session_oauth.get("expiresAt")):
                     return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
                 return self._read_only_fetch(
-                    str(num), email, session_creds, rejected_fp, last_usage,
-                    limit_resets=limit_resets,
+                    str(num), email, session_creds, rejected_fp,
+                    last_usage=last_usage, limit_resets=limit_resets,
                 )
 
         if has_live_session or self._is_default_login_from_another_profile(
@@ -6894,8 +6897,8 @@ class ClaudeAccountSwitcher:
             if oauth.is_oauth_token_expired(backup_oauth.get("expiresAt")):
                 return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
             return self._read_only_fetch(
-                str(num), email, creds, rejected_fp, last_usage,
-                limit_resets=limit_resets,
+                str(num), email, creds, rejected_fp,
+                last_usage=last_usage, limit_resets=limit_resets,
             )
 
         outcome = oauth.try_fetch_usage_for_account(
@@ -6920,6 +6923,7 @@ class ClaudeAccountSwitcher:
         creds: str,
         rejected_fp: str | None,
         last_usage: dict | None = None,
+        *,
         limit_resets: oauth.LimitResetsGate | None = None,
     ) -> FetchRecord:
         """A fetch with a live session's credential, which cswap must never
@@ -6953,6 +6957,7 @@ class ClaudeAccountSwitcher:
         entries: dict[str, UsageEntry] | None = None,
         relogged: dict[str, str] | None = None,
         session_relogged: dict[str, str] | None = None,
+        *,
         limit_resets: Mapping[str, oauth.LimitResetsGate] | None = None,
     ) -> dict[str, FetchRecord]:
         """Fetch the given accounts in parallel, staggering request starts so
@@ -7179,8 +7184,10 @@ class ClaudeAccountSwitcher:
             records = self._run_usage_fetches(
                 [info_by_num[num] for num in claims],
                 pre,
-                {num: claims[num] for num in relogged if num in claims},
-                {num: claims[num] for num in session_relogged if num in claims},
+                relogged={num: claims[num] for num in relogged if num in claims},
+                session_relogged={
+                    num: claims[num] for num in session_relogged if num in claims
+                },
                 limit_resets=resets_gates,
             )
             records = self._attest_limit_resets(records)
@@ -7948,8 +7955,9 @@ class ClaudeAccountSwitcher:
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
-        fresh: bool = False,
         usable_first: bool = False,
+        *,
+        fresh: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 

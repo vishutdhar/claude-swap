@@ -561,10 +561,11 @@ def format_account_label(
     alias: str | None = None,
     disabled: bool = False,
     fetched_at: float | None = None,
-    names_only: bool = False,
-    holds=None,
     login_expires_at: float | None = None,
     quarantined: bool = False,
+    *,
+    names_only: bool = False,
+    holds=None,
 ) -> str:
     """Build one account row's menu label.
 
