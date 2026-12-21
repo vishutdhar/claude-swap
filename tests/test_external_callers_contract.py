@@ -344,6 +344,32 @@ class TestRotationJobExitCodes:
         _json_lines(capsys.readouterr().out)  # still one object per line
 
 
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _poll_event(events: list[dict]) -> dict:
+    """The stream's one ``poll`` event, every value of the shape row C4 states.
+
+    The rotation job uses the active number as an integer and every
+    percentage as a number, a headroom also as null. true, false and 1.0
+    compare equal to 1, 0 and 1, so the types are checked apart from the values.
+    """
+    (poll,) = [e for e in events if e["event"] == "poll"]
+    assert type(poll["active"]["number"]) is int
+    assert isinstance(poll["active"]["email"], str)
+    headroom, windows = poll["headroomPct"], poll["windowsPct"]
+    assert isinstance(headroom, dict)
+    for num, left in headroom.items():
+        assert isinstance(num, str) and (left is None or _is_number(left)), (num, left)
+    assert isinstance(windows, dict)
+    for num, window in windows.items():
+        assert isinstance(num, str) and isinstance(window, dict), (num, window)
+        for label, pct in window.items():
+            assert isinstance(label, str) and _is_number(pct), (num, label, pct)
+    return poll
+
+
 class TestRotationJobEventStream:
     def test_rotation_job_reads_poll_and_switch_events(self, three_accounts, monkeypatch, capsys):
         three_accounts.add(4, "d@example.com")
@@ -355,13 +381,13 @@ class TestRotationJobEventStream:
         })
         assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
         events = _json_lines(capsys.readouterr().out)
-        (poll,) = [e for e in events if e["event"] == "poll"]
+        poll = _poll_event(events)
         assert poll["active"]["number"] == 1
         assert poll["active"]["email"] == "a@example.com"
-        assert set(poll["headroomPct"]) == {"1", "2", "3", "4"}  # every managed account
-        assert poll["headroomPct"]["4"] is None
-        assert isinstance(poll["headroomPct"]["2"], (int, float))
-        assert set(poll["windowsPct"]["1"]) == {"5h", "7d", "Fable"}  # in any order
+        # Every managed account: 100 less its fullest window, Fable's among
+        # them (50, 20 and 30 used), and null for the one not known.
+        assert poll["headroomPct"] == {"1": 50.0, "2": 80.0, "3": 70.0, "4": None}
+        assert poll["windowsPct"]["1"] == {"5h": 10.0, "7d": 50.0, "Fable": 40.0}  # in any order
         assert poll["windowsPct"]["2"] == {"5h": 5.0, "7d": 20.0, "Fable": 20.0}
         (switch,) = [e for e in events if e["event"] == "switch"]
         assert switch["from"]["number"] == 1
@@ -397,25 +423,21 @@ class TestRotationJobEventStream:
     ):
         # The owner's accounts report no five-hour window: no "5h" key at
         # all, never a made-up 0. A reported window at 0 keeps its key and
-        # its 0. The active number is an integer, not true or 1.0, which
-        # both compare equal to 1; no percentage is false, which compares
-        # equal to 0. The order of the keys is not part of the contract.
+        # its 0. ``_poll_event`` refuses an active number of true or 1.0 and a
+        # percentage of false. The order of the keys is not part of the contract.
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40),  # no five-hour window
             "2": _reading(20, 1 * DAY, 20, h5=0),  # a five-hour window at 0
             "3": _reading(30, 4 * DAY, 30, h5=7),
         })
         assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
-        (poll,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "poll"]
-        assert type(poll["active"]["number"]) is int and poll["active"]["number"] == 1
+        poll = _poll_event(_json_lines(capsys.readouterr().out))
+        assert poll["active"]["number"] == 1
         windows = poll["windowsPct"]
         assert windows["1"] == {"7d": 50.0, "Fable": 40.0}
         assert "5h" not in windows["1"]
         assert windows["2"] == {"5h": 0.0, "7d": 20.0, "Fable": 20.0}
         assert windows["3"] == {"5h": 7.0, "7d": 30.0, "Fable": 30.0}
-        for num, window in windows.items():
-            for label, pct in window.items():
-                assert isinstance(pct, (int, float)) and not isinstance(pct, bool), (num, label, pct)
 
     def test_rotation_job_reads_the_no_switch_reason_and_detail(
         self, three_accounts, monkeypatch, capsys
