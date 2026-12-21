@@ -398,7 +398,8 @@ class TestRotationJobEventStream:
         # The owner's accounts report no five-hour window: no "5h" key at
         # all, never a made-up 0. A reported window at 0 keeps its key and
         # its 0. The active number is an integer, not true or 1.0, which
-        # both compare equal to 1.
+        # both compare equal to 1; no percentage is false, which compares
+        # equal to 0. The order of the keys is not part of the contract.
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40),  # no five-hour window
             "2": _reading(20, 1 * DAY, 20, h5=0),  # a five-hour window at 0
@@ -410,9 +411,11 @@ class TestRotationJobEventStream:
         windows = poll["windowsPct"]
         assert windows["1"] == {"7d": 50.0, "Fable": 40.0}
         assert "5h" not in windows["1"]
-        assert list(windows["2"]) == ["5h", "7d", "Fable"]
-        assert windows["2"]["5h"] == 0.0
+        assert windows["2"] == {"5h": 0.0, "7d": 20.0, "Fable": 20.0}
         assert windows["3"] == {"5h": 7.0, "7d": 30.0, "Fable": 30.0}
+        for num, window in windows.items():
+            for label, pct in window.items():
+                assert isinstance(pct, (int, float)) and not isinstance(pct, bool), (num, label, pct)
 
     def test_rotation_job_reads_the_no_switch_reason_and_detail(
         self, three_accounts, monkeypatch, capsys
