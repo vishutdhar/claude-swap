@@ -20,7 +20,7 @@ from claude_swap.exceptions import LockError
 class FileLock:
     """Cross-process file lock using platform-specific APIs."""
 
-    def __init__(self, lock_path: Path, timeout: float = 10.0, create_parent: bool = True):
+    def __init__(self, lock_path: Path, timeout: float = 10.0, *, create_parent: bool = True):
         self.lock_path = lock_path
         self.timeout = timeout
         # False: a missing parent folder is an error (FileNotFoundError from
@@ -47,6 +47,7 @@ class FileLock:
         self._lock_file = open(self.lock_path, "w")
 
         start = time.monotonic()
+        deadline = start + timeout
         while True:
             try:
                 if sys.platform == "win32":
@@ -62,7 +63,10 @@ class FileLock:
                     self._lock_file.close()
                     self._lock_file = None
                     return False
-                time.sleep(0.1)
+                # Clamped to the remaining budget, so `timeout` bounds the
+                # call: the deadline check above cannot fire while a full
+                # sleep is still running past it.
+                time.sleep(max(0.0, min(0.1, deadline - time.monotonic())))
 
     def holds_path(self) -> bool:
         """Whether the lock held is on the file at ``lock_path`` now.

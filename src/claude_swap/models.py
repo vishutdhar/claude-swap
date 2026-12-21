@@ -8,6 +8,7 @@ import os
 import re
 import unicodedata
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum, auto
@@ -95,7 +96,7 @@ def alias_key(alias: str) -> str:
 #: literals rather than imported: ``models`` is a leaf and must not import
 #: ``settings``. The two are asserted equal in
 #: ``tests/test_account_policy_values.py`` so they cannot drift apart.
-ACCOUNT_THRESHOLD_MIN = 50.0
+ACCOUNT_THRESHOLD_MIN = 40.0
 ACCOUNT_THRESHOLD_MAX = 99.9
 
 
@@ -261,6 +262,15 @@ class AccountInfo:
         }
 
 
+def org_tag_shown(mode: str, email: str, emails: Sequence[str]) -> bool:
+    """Whether a per-account listing draws ``email``'s org tag under ``ui.orgTag``.
+
+    ``on`` always, ``off`` never, ``auto`` only when another managed account
+    (``emails`` lists every one, ``email`` included) has the same email.
+    """
+    return mode == "on" or (mode == "auto" and emails.count(email) > 1)
+
+
 @dataclass(frozen=True)
 class AccountSnapshot:
     """One managed account as seen by interactive UIs (the TUI).
@@ -284,6 +294,14 @@ class AccountSnapshot:
     #: Per-account auto-switch overrides. Appended last and defaulted, so every
     #: pre-existing construction site keeps working and yields the default.
     policy: AccountPolicy = AccountPolicy()
+    #: Stored subscription plan record (``subscription.PlanStore`` shape), or
+    #: None for a slot whose plan has never been fetched. Defaulted for the
+    #: same reason as ``policy``.
+    subscription_plan: dict | None = None
+    # Stored refresh token's expiry (epoch seconds), or None when missing/
+    # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
+    # 5d 12h" note every account view shows while the login is due.
+    login_expires_at: float | None = None
     # The slot's stored account uuid and organization, taken together from
     # one read of the roster after the collection ("" for a token-only
     # account): what a limit-resets entry's attested ids must name. Kept

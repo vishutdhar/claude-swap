@@ -497,10 +497,24 @@ def test_a_disabled_account_keeps_its_dimmed_name(monkeypatch):
 
 
 def _sentinel_panel(sentinel, num="5"):
+    """Through the adapter, as the menu builds it: the note names the slot,
+    and the dead-login set comes from the sentinel."""
+    from pathlib import Path
+
+    from claude_swap.models import AccountSnapshot, AccountsSnapshot
     from claude_swap.usage_store import UsageEntry
 
-    display = menubar._account_display_usage(UsageEntry(sentinel=sentinel))
-    return mp.build_account_panel((num, "dead@example.com", False, display, None, None, False, None), _NOW)
+    raw = AccountsSnapshot(
+        active_number=None,
+        accounts=(AccountSnapshot(
+            number=num, email="dead@example.com", org_name="", org_uuid="", is_active=False,
+            kind="oauth", switchable=True, usage=UsageEntry(sentinel=sentinel),
+        ),),
+        taken_at=_NOW,
+    )
+    snap = menubar._adapt_snapshot(raw, marker_path=Path("/nonexistent/cswap-hold-marker"))
+    (entry,) = snap["accounts"]
+    return mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
 
 
 @pytest.mark.parametrize("sentinel", ["re-login needed", "no credentials"])

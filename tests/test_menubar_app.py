@@ -115,8 +115,14 @@ def _snap(*entries):
 
 
 def _account_items(app):
+    """The account block: the rows up to the next separator, after the
+    auto-switch health row and its separator when that row is drawn."""
+    items = list(app.menu._menu.itemArray())
+    health = app._health_item
+    if health is not None and items and items[0] is health._menuitem:
+        items = items[2:]
     out = []
-    for item in app.menu._menu.itemArray():
+    for item in items:
         if item.isSeparatorItem():
             break
         out.append(item)
@@ -760,6 +766,41 @@ def test_the_in_place_redraw_takes_the_new_hold(app, on_screen):
     _close(app)
 
 
+def _sentinel_entry(num, email, note):
+    """A row whose display usage is a sentinel's full note, as ``_adapt_snapshot`` builds it."""
+    return (num, email, False, note, None, None, False, None)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_the_in_place_redraw_carries_the_rows_remedy_as_its_tooltip(app, on_screen, bars):
+    # The row shows a sentinel's state; its remedy is the native item's
+    # tooltip. Refresh now redraws the open menu in place, so the tooltip
+    # must follow the new reading: the new remedy, or none once it recovers.
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, sentinel_note
+
+    expired = sentinel_note(USAGE_TOKEN_EXPIRED, "2")
+    relogin = sentinel_note(USAGE_RELOGIN_REQUIRED, "2")
+    assert "cswap login 2" in relogin and "cswap login" not in expired  # premise: two remedies
+    app.settings.show_usage_bars = bars
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", expired))
+    app.rebuild_menu()
+    _open(app)
+    first, second = _account_items(app)
+    assert (second.view() is not None) is bars
+    assert second.toolTip() == expired  # premise: the rebuild attaches the remedy
+    assert first.toolTip() is None
+    assert app.apply_snapshot_in_place(
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    )
+    assert _account_items(app) == [first, second]  # the same items, redrawn in place
+    assert second.toolTip() == relogin
+    assert app.apply_snapshot_in_place(_snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com")))
+    assert _account_items(app) == [first, second]
+    assert second.toolTip() is None  # recovered: no remedy left to hover
+    assert first.toolTip() is None
+    _close(app)
+
+
 def test_a_refresh_reads_the_guards_marker_into_the_snapshot(app, monkeypatch):
     # The real adaptation path, under this test's own home (conftest).
     from pathlib import Path
@@ -777,6 +818,7 @@ def test_a_refresh_reads_the_guards_marker_into_the_snapshot(app, monkeypatch):
         def __init__(self, number, email, is_active, disabled):
             self.number, self.email, self.is_active, self.disabled = number, email, is_active, disabled
             self.alias, self.org_uuid, self.usage = None, "", _Usage()
+            self.login_expires_at = None
 
     class _Raw:
         accounts = [_Acct("1", "a@x.com", True, False), _Acct("2", "b@x.com", False, True)]
@@ -1530,6 +1572,7 @@ class _Source:
     def __init__(self, *answers, gate=None):
         self.answers = list(answers)
         self.takes = []
+        self.plan_refreshes = 0
         self.gate = gate  # held by the first take, as a slow read would be
 
     def take(self, **kw):
@@ -1540,6 +1583,10 @@ class _Source:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def refresh_plans(self):
+        # The worker calls it after a store-only read, as SnapshotSource has it.
+        self.plan_refreshes += 1
 
 
 def _wait_idle(app, timeout=5.0):
@@ -1725,6 +1772,30 @@ def test_the_timer_refresh_is_not_fresh(app, monkeypatch):
     assert source.takes == [{"full": False, "store_only": False, "fresh": False}]
 
 
+@pytest.mark.parametrize(
+    ("method", "upstream_positional", "fork_keyword_only"),
+    [
+        ("_worker", ["full"], {"generation", "fresh"}),
+        ("refresh_async", ["full"], {"fresh"}),
+        ("_health", [], {"snap"}),
+        ("_disable_menu", ["rumps"], {"snap"}),
+        ("_remove_menu", ["rumps"], {"snap"}),
+    ],
+)
+def test_the_workers_fork_parameters_are_keyword_only_after_upstreams(
+    app, method, upstream_positional, fork_keyword_only
+):
+    # The rule test_switcher.py pins for the fork's other added parameters, for
+    # the worker and the app's other widened methods: each takes upstream's own
+    # by position, and a parameter upstream adds later cannot slide into a fork
+    # slot.
+    import inspect
+
+    params = inspect.signature(getattr(app, method)).parameters.values()
+    assert [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD] == upstream_positional
+    assert {p.name for p in params if p.kind is p.KEYWORD_ONLY} == fork_keyword_only
+
+
 def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
     # The hosted engine paces its own reads, so the display reads the store
     # alone; an explicit Refresh now still re-measures.
@@ -1734,12 +1805,14 @@ def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
     monkeypatch.setattr(app, "_engine", object())
     app.on_refresh_tick(None)
     _wait_idle(app)
+    assert source.plan_refreshes == 1  # the store-only read refreshed them
     app.on_refresh_pressed()
     _wait_idle(app)
     assert source.takes == [
         {"full": False, "store_only": True, "fresh": False},
         {"full": True, "store_only": False, "fresh": True},
     ]
+    assert source.plan_refreshes == 1  # and the fresh read did not
 
 
 def test_a_second_press_while_refreshing_reads_once(app, monkeypatch):
@@ -1869,7 +1942,7 @@ def test_an_owed_read_that_cannot_start_gives_the_row_back(app, shown, on_screen
     assert _row(app).accessibilityPerformPress()
     real, starts = app.refresh_async, []
 
-    def cannot_start(full=False, fresh=False):
+    def cannot_start(full=False, *, fresh=False):
         starts.append(fresh)
         if len(starts) == 1:
             app._refreshing = True  # refresh_async sets it before starting its thread
@@ -1898,7 +1971,7 @@ def test_an_owed_read_that_finishes_at_once_is_still_drawn(app, shown, on_screen
     assert _row(app).accessibilityPerformPress()
     real = app.refresh_async
 
-    def and_let_it_finish(full=False, fresh=False):
+    def and_let_it_finish(full=False, *, fresh=False):
         real(full=full, fresh=fresh)
         deadline = time.monotonic() + 5
         while fresh and app._refreshing and time.monotonic() < deadline:
@@ -1953,9 +2026,10 @@ def test_a_failed_read_reaches_the_log_once_without_its_message(app, caplog):
         _wait_idle(app)
     (line,) = _warnings(caplog)
     # The innermost frame inside the package: this fake source lives outside
-    # it, so that is the worker's own call; the frames go all the way down.
+    # it, so that is the worker's snapshot step (``_take_worker_snapshot``,
+    # which makes the call); the frames go all the way down.
     assert line.startswith("menubar snapshot failed: RuntimeError at menubar.py:")
-    assert line.endswith(" in _worker")
+    assert line.endswith(" in _take_worker_snapshot")
     (frames,) = [
         r.getMessage() for r in caplog.records
         if r.name == "claude-swap" and r.levelno == logging.DEBUG
@@ -2394,6 +2468,85 @@ def test_codex_row_leaving_preserves_the_in_place_text_refresh(capp, codex, csho
     assert capp._rebuild_pending
 
 
+@pytest.mark.parametrize("bars", [True, False])
+def test_a_short_note_redrawn_in_place_drops_the_rows_remedy(capp, on_screen, bars):
+    # "API key (no quota)" is shown whole and names no remedy: a row redrawn
+    # to it from a state that had one is left with no tooltip. The Codex row
+    # never carries an account's remedy.
+    from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, sentinel_note
+
+    relogin, short = sentinel_note(USAGE_RELOGIN_REQUIRED, "2"), sentinel_note(USAGE_API_KEY, "2")
+    assert menubar.menu_note(relogin) != relogin and menubar.menu_note(short) == short  # premise
+    capp.settings.show_usage_bars = bars
+    capp.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    capp.rebuild_menu()
+    _open(capp)
+    items = _account_items(capp)
+    assert [item.view() is not None for item in items] == [bars, bars, bars]
+    assert [item.toolTip() for item in items] == [None, relogin, None]
+    assert capp.apply_snapshot_in_place(
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", short))
+    )
+    assert _account_items(capp) == items  # the same items, redrawn in place
+    assert [item.toolTip() for item in items] == [None, None, None]
+    _close(capp)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_a_new_remedy_reaches_its_row_while_the_codex_block_waits(capp, codex, on_screen, bars):
+    # Only the accounts fit in place: the Codex panel needs a second row, or
+    # its text row (which has no height to change) is gone. The account still
+    # gets its new remedy, and the waiting Codex row gets none.
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, sentinel_note
+
+    expired, relogin = sentinel_note(USAGE_TOKEN_EXPIRED, "2"), sentinel_note(USAGE_RELOGIN_REQUIRED, "2")
+    capp.settings.show_usage_bars = bars
+    capp.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", expired))
+    capp.rebuild_menu()
+    _open(capp)
+    items = _account_items(capp)
+    assert [item.view() is not None for item in items] == [bars, bars, bars]
+    assert [item.toolTip() for item in items] == [None, expired, None]
+    two = (cu.CodexWindow("5h", 10.0, 300, time.time() + 3600), cu.CodexWindow("7d", 56.0, 10080, time.time() + 86400))
+    codex.state = _codex_state(windows=two) if bars else cu.ABSENT
+    assert not capp.apply_snapshot_in_place(  # the Codex part owes a rebuild
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    )
+    assert _account_items(capp) == items
+    assert [item.toolTip() for item in items] == [None, relogin, None]
+    _close(capp)
+
+
+@pytest.mark.parametrize("bars", [True, False])
+def test_a_new_remedy_stays_on_its_row_when_the_codex_block_is_redrawn_too(capp, codex, on_screen, bars):
+    # Both blocks fit in place, so both take the new reading. The account goes
+    # from one remedy to another, and the Codex row redrawn beside it still
+    # carries none.
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, sentinel_note
+
+    expired, relogin = sentinel_note(USAGE_TOKEN_EXPIRED, "2"), sentinel_note(USAGE_RELOGIN_REQUIRED, "2")
+    capp.settings.show_usage_bars = bars
+    capp.snapshot = _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", expired))
+    capp.rebuild_menu()
+    _open(capp)
+    items = _account_items(capp)
+    assert [item.view() is not None for item in items] == [bars, bars, bars]
+    assert [item.toolTip() for item in items] == [None, expired, None]
+
+    def codex_shows():
+        return items[-1].view().panel.rows[0].pct_text if bars else items[-1].title()
+
+    assert "56%" in codex_shows()
+    codex.state = _codex_state(pct=57.0)  # one window as before: the same height
+    assert capp.apply_snapshot_in_place(  # nothing is owed: both parts were redrawn
+        _snap(_entry("1", "a@x.com", active=True), _sentinel_entry("2", "b@x.com", relogin))
+    )
+    assert _account_items(capp) == items
+    assert "57%" in codex_shows()
+    assert [item.toolTip() for item in items] == [None, relogin, None]
+    _close(capp)
+
+
 def test_show_codex_toggle_switches_the_monitor(capp, codex, monkeypatch):
     monkeypatch.setattr(capp.settings, "save", lambda _p: None)
     assert codex.enabled is True
@@ -2716,6 +2869,7 @@ _NORMAL_SETTINGS = [
     "Show account name in menu bar", "Title percentage", "Show model limits in title",
     "Show usage bars", "Show names only", "Show Codex", "Codex in title", "Refresh interval",
     "Auto-switch accounts", "Auto-switch threshold",
+    "", "Start at login",  # upstream's separator and login item
 ]
 
 
@@ -2777,6 +2931,12 @@ def _settings_item(app, title):
     return next(i for i in _submenu(app, "Settings").itemArray() if i.title() == title)
 
 
+def _rotation_line(app):
+    """The Settings line where the auto-switch items stand in normal mode."""
+    titles = _settings_titles(app)
+    return titles[titles.index("Refresh interval") + 1]
+
+
 def _running(app):
     return app._engine is not None and not app._engine.stopped.is_set()
 
@@ -2806,7 +2966,14 @@ def test_settings_menu_names_the_daemon_instead_of_the_auto_switch_items(rotatio
     rotation.plist.write_text("x", encoding="utf-8")
     app = rotation(external_rotation_label=_LABEL, external_rotation_summary="cswap auto at 99.9%")
     app.rebuild_menu()
-    assert _settings_titles(app) == [*_NORMAL_SETTINGS[:-2], "Rotation: cswap auto at 99.9%"]
+    # Written out, not derived from the normal list: the Rotation line takes
+    # the two auto-switch items' place, and Start at login stays.
+    assert _settings_titles(app) == [
+        "Show account name in menu bar", "Title percentage", "Show model limits in title",
+        "Show usage bars", "Show names only", "Show Codex", "Codex in title", "Refresh interval",
+        "Rotation: cswap auto at 99.9%",
+        "", "Start at login",
+    ]
     item = _settings_item(app, "Rotation: cswap auto at 99.9%")
     assert item.action() is None  # a statement, not a control
     assert item.submenu() is None
@@ -2816,7 +2983,7 @@ def test_settings_menu_names_an_unnamed_daemon(rotation):
     rotation.plist.write_text("x", encoding="utf-8")
     app = rotation(external_rotation_label=_LABEL, external_rotation_summary="  \n ")
     app.rebuild_menu()
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_engine_never_starts_at_launch_under_the_daemon(rotation):
@@ -2841,7 +3008,7 @@ def test_engine_stops_when_the_daemon_appears_and_returns_when_it_goes(rotation)
     rotation.plist.write_text("x", encoding="utf-8")
     app.rebuild_menu()
     assert first.stopped.is_set() and app._engine is None
-    assert _settings_titles(app)[-1] == "Rotation: d"
+    assert _rotation_line(app) == "Rotation: d"
     app.rebuild_menu()  # still there: nothing starts
     assert len(_FakeEngine.made) == 1
     assert rotation.settings_file.read_bytes() == before  # the file is never rewritten
@@ -2879,7 +3046,7 @@ def test_restart_paths_never_start_the_engine_under_the_daemon(rotation, monkeyp
     assert load_settings(app.switcher.backup_dir).threshold == threshold_before
     assert app.settings.auto_switch_enabled is True
     assert rotation.settings_file.read_bytes() == file_before
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_rebuild_under_the_daemon_runs_no_process(rotation, monkeypatch):
@@ -2894,7 +3061,7 @@ def test_rebuild_under_the_daemon_runs_no_process(rotation, monkeypatch):
     for name in ("run", "Popen", "check_output", "call", "check_call"):
         monkeypatch.setattr(subprocess, name, refuse)
     app.rebuild_menu()
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_engine_stops_on_the_sync_tick_while_the_menu_is_open(rotation):
@@ -2908,7 +3075,7 @@ def test_engine_stops_on_the_sync_tick_while_the_menu_is_open(rotation):
     assert _settings_titles(app) == _NORMAL_SETTINGS  # the redraw waits for the close
     _close(app)
     app.on_sync_tick(None)
-    assert _settings_titles(app)[-1] == "Rotation: d"
+    assert _rotation_line(app) == "Rotation: d"
 
 
 def test_sync_tick_brings_the_engine_back_when_the_daemon_goes(rotation):
@@ -2999,6 +3166,34 @@ def test_engine_gets_no_gate_without_a_label(rotation, monkeypatch):
     monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", Gated)
     rotation(auto_switch_enabled=True)
     assert seen["gate"] is None  # the engine runs exactly as it does today
+
+
+def test_the_menu_bars_own_service_label_is_no_rotation_daemon(rotation, monkeypatch):
+    # A label set by hand to the menu bar's own launchd job, whose plist sits
+    # in the same folder whenever Start at login is on: no daemon rotates, so
+    # the mode stays off, the engine starts with no gate, and Settings keeps
+    # the auto-switch items.
+    from claude_swap import launch_agent
+
+    seen = {}
+
+    class Gated(_FakeEngine):
+        def __init__(self, *a, may_act="unset", **k):
+            super().__init__(*a, **k)
+            seen["gate"] = may_act
+
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", Gated)
+    (rotation.agents / f"{launch_agent.LABEL}.plist").write_text("x", encoding="utf-8")
+    app = rotation(
+        auto_switch_enabled=True, external_rotation_label=launch_agent.LABEL, external_rotation_summary="d",
+    )
+    app.rebuild_menu()
+    assert app._external_rotation is False
+    assert len(_FakeEngine.made) == 1 and _running(app)
+    assert seen["gate"] is None
+    assert _settings_titles(app) == _NORMAL_SETTINGS
+    app.on_sync_tick(None)
+    assert _running(app) and app._external_rotation is False
 
 
 
@@ -3131,6 +3326,9 @@ def test_sync_tick_leaving_the_mode_starts_exactly_one_engine(rotation):
 
 def test_the_mode_is_read_once_per_decision(rotation, monkeypatch):
     app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    # The launch menu is drawn before the engine starts, so the first tick
+    # redraws the health row once (a decision of its own); count after it.
+    app.on_sync_tick(None)
     calls = _mode_reads(monkeypatch)
     app.on_sync_tick(None)
     assert len(calls) == 1
@@ -3154,3 +3352,197 @@ def test_stale_item_decides_and_records_on_one_read(rotation, monkeypatch, press
     _close(app)
     app.on_sync_tick(None)
     assert _running(app) and app._engine is not first
+
+
+# --- Open dashboard: the item, its click, and a failure on the next tick -----------
+#
+# The launcher itself (script text, env, cwd, sweep, take_error) is pinned in
+# test_menubar.py. These pin the glue a merge can drop without failing any of
+# those: the top-level item, its click reaching the launcher, and the sync tick
+# turning a stored failure into one notification.
+
+_DASHBOARD = "Open dashboard…"
+
+
+def _root_item(app, title):
+    (item,) = [i for i in app.menu._menu.itemArray() if i.title() == title]
+    return item
+
+
+def _press_menu_item(item):
+    # What AppKit does on a click: the item's action on its target.
+    item.target().callback_(item)
+
+
+def _dashboard_settled(app, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while app._dashboard.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not app._dashboard.in_flight
+
+
+def test_open_dashboard_is_one_top_level_item(app):
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert _root_titles(app).count(_DASHBOARD) == 1
+    item = _root_item(app, _DASHBOARD)
+    assert item.submenu() is None  # a plain action, not a submenu
+    assert item.isEnabled()
+    assert item.target() is not None and item.action() is not None
+
+
+def test_clicking_open_dashboard_starts_the_launcher_in_the_backup_folder(app, monkeypatch):
+    opened = []
+    monkeypatch.setattr(
+        menubar, "_open_dashboard_from_here", lambda folder: opened.append(folder) or (True, "")
+    )
+    app.rebuild_menu()
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    assert opened == [app.switcher.backup_dir]
+
+
+def test_a_failed_dashboard_open_is_one_notification_on_the_next_sync_tick(app, monkeypatch):
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    monkeypatch.setattr(
+        menubar, "_open_dashboard_from_here", lambda _folder: (False, "Terminal said no")
+    )
+    app.rebuild_menu()
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    assert notes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open dashboard", "Terminal said no")]
+    app.on_sync_tick(None)
+    assert len(notes) == 1  # taken once, not repeated on every tick
+
+
+# --- a dead login's panel row is urgent by its sentinel (upstream's numbered note) ----
+
+def _adapted_with(sentinel, tmp_path):
+    """The menu's own adapter over one slot (number 3) in ``sentinel``."""
+    from claude_swap.models import AccountSnapshot, AccountsSnapshot
+    from claude_swap.usage_store import UsageEntry
+
+    raw = AccountsSnapshot(
+        active_number=None,
+        accounts=(AccountSnapshot(
+            number="3", email="c@x.com", org_name="", org_uuid="", is_active=False,
+            kind="oauth", switchable=True, usage=UsageEntry(sentinel=sentinel),
+        ),),
+        taken_at=time.time(),
+    )
+    return menubar._adapt_snapshot(raw, marker_path=tmp_path / "no-marker")
+
+
+@pytest.mark.parametrize("sentinel, urgent", [
+    ("re-login needed", True),
+    ("no credentials", True),
+    ("token expired", False),
+])
+def test_a_dead_login_row_is_urgent_by_its_sentinel_with_the_slot_number(app, tmp_path, sentinel, urgent):
+    snap = _adapted_with(sentinel, tmp_path)
+    (display,) = [entry[3] for entry in snap["accounts"]]
+    if sentinel == "re-login needed":
+        assert display.endswith(" 3")  # premise: the note names the slot
+    ((_num, panel),) = app._panels_for(snap, None, time.time())
+    (row,) = panel.rows
+    assert (row.note, row.urgent) == (menubar.menu_note(display), urgent)
+
+
+# --- the health row under external rotation (upstream's row, the fork's daemon) ----
+
+def _top_titles(app):
+    return [i.title() for i in app.menu._menu.itemArray()]
+
+
+def test_under_external_rotation_there_is_no_health_row_no_mark_and_no_restart(rotation, monkeypatch):
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    rotation.plist.write_text("x", encoding="utf-8")
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert app._health_item is None
+    assert not any(t.startswith(("Auto-switch", "\u26a0")) for t in _top_titles(app))
+    assert _top_titles(app)[0].startswith("1  a@x.com")  # the accounts lead
+    assert app._health_attention is False and not app.title.startswith("\u26a0")
+    app.on_sync_tick(None)  # the row's own refresh finds nothing to keep current
+    assert app._health_item is None and not app.title.startswith("\u26a0")
+    app.on_restart_engine(None)  # a click on a row drawn before the daemon came
+    assert _FakeEngine.made == [] and app._engine is None
+    assert notes == []
+
+
+def test_a_hosted_engines_queued_exit_raises_no_notification_once_the_daemon_appears(rotation, monkeypatch):
+    # The hosted engine has queued its own exit (a failure) when the agent's
+    # plist appears. One sync tick lets the engine go under the mode before it
+    # reads the queue, so the exit belongs to an engine the app no longer
+    # hosts: no "Auto-switch stopped" notification, and nothing to restart.
+    notes = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: notes.append(a))
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    hosted = app._engine
+    assert _running(app)
+    app._on_engine_event(menubar.EngineStoppedEvent(hosted, "RuntimeError: synthetic failure"))
+    rotation.plist.write_text("x", encoding="utf-8")
+    app.on_sync_tick(None)
+    assert notes == []
+    assert hosted.stopped.is_set() and app._engine is None  # let go by the mode
+    assert app._engine_failure is None
+    assert _FakeEngine.made == [hosted]
+
+
+def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotation, monkeypatch):
+    # The label names a daemon whose plist is absent: the mode is off.
+    app = rotation(auto_switch_enabled=False, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True))
+    app.rebuild_menu()
+    assert _top_titles(app)[0].startswith("Auto-switch off")
+    assert app._health_item is not None and not app.title.startswith("\u26a0")
+
+    app.settings.auto_switch_enabled = True
+    app._start_engine()
+    app.rebuild_menu()
+    assert _running(app) and _top_titles(app)[0].startswith("Auto-switch running")
+
+    app._stop_engine()  # enabled, and no engine: stopped, click to restart
+    app.rebuild_menu()
+    assert _top_titles(app)[0].startswith("\u26a0 Auto-switch stopped")
+    assert app._health_attention is True and app.title.startswith("\u26a0")
+    app.on_restart_engine(None)
+    assert _running(app) and _top_titles(app)[0].startswith("Auto-switch running")
+
+
+# --- the whole top-level menu, in both modes ------------------------------------------
+
+_TOP_TAIL = [
+    "", "Open dashboard\u2026",
+    "", "Rotate to next", "Switch to best", "Next available",
+    "", "Add account", "Pause / resume account", "Rename account", "Remove account",
+    "Refresh current credentials", "Switch history",
+    "", "Refresh now", "Settings", "Quit",
+]
+
+
+def test_the_top_level_order_in_normal_mode(rotation):
+    app = rotation(external_rotation_label=_LABEL)  # named, but its plist is absent
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com"))
+    app.rebuild_menu()
+    titles = _top_titles(app)
+    # The health row first, then the accounts; Refresh now kept off Quit.
+    assert titles[0].startswith("Auto-switch off")
+    assert [t.split("  ", 1)[0] for t in titles[2:4]] == ["1", "2"]
+    assert titles[1:2] + titles[4:] == [""] + _TOP_TAIL
+
+
+def test_the_top_level_order_under_external_rotation(rotation):
+    rotation.plist.write_text("x", encoding="utf-8")
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com"))
+    app.rebuild_menu()
+    titles = _top_titles(app)
+    # No health row: the accounts lead.
+    assert [t.split("  ", 1)[0] for t in titles[:2]] == ["1", "2"]
+    assert titles[2:] == _TOP_TAIL

@@ -7,10 +7,13 @@ does the layout arithmetic. It imports neither rumps nor AppKit, so it is
 unit-tested on any platform; ``menubar_panel_view`` draws the model with
 AppKit.
 
-Every number comes from the helpers the text row already uses (the live reset
-countdown, the weekly roll-forward, ``pace.compute_pace``), and the colour
-bands and the limit are the TUI's own ``WARN_PCT``/``CRIT_PCT``/``LIMIT_PCT``,
-so the bars, the text row and the terminal dashboard always agree.
+Every number comes from the helpers the text row uses (the live reset
+countdown, ``pace.compute_pace``), and the colour bands and the limit are the
+TUI's own ``WARN_PCT``/``CRIT_PCT``/``LIMIT_PCT``, so the bars, the text row
+and the terminal dashboard agree, with one difference on purpose: a weekly
+window whose reset has passed draws here as 0% with no pace (the panels' own
+roll-forward, ``_rolled_weekly_window``), while the text row prints ``?`` for
+it until the next reading.
 """
 
 from __future__ import annotations
@@ -21,20 +24,19 @@ from datetime import datetime, timezone
 
 from claude_swap import oauth, pace
 from claude_swap.codex_usage import CodexState, CodexWindow, ur_badge
-from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.menubar import (
     CODEX_NAME,
     GuardHold,
     _countdown_until,
     _live_countdown,
-    _rolled_weekly_window,
+    _resets_at_ts,
     account_identity,
     format_account_label,
     guard_hold,
     limit_resets_badge,
     limit_resets_spoken,
+    menu_note,
     out_of_rotation_word,
-    sentinel_note,
 )
 from claude_swap.tui.data import format_duration
 from claude_swap.tui.theme import CRIT_PCT, LIMIT_PCT, WARN_PCT
@@ -80,11 +82,8 @@ RESET_DONE = "reset"  # a Codex window whose reset time has passed
 # never a red zero.
 BADGE_STATES = ("ok", "unknown")
 
-# A dead login (``json_output.DEAD_LOGIN_SENTINELS``): only the user can fix
-# it, so its row is urgent. The panel is handed the sentinel's display text,
-# not the sentinel, so these are that text, made by the same helper the
-# snapshot uses.
-DEAD_LOGIN_NOTES = frozenset(sentinel_note(s) for s in DEAD_LOGIN_SENTINELS)
+# The text row's lead for a confirmed quota rejection (``menubar.usage_summary``).
+REJECTED_NOTE = "rejected (!)"
 
 STATES = ("ok", "warn", "crit", "over", "unknown")
 
@@ -103,7 +102,12 @@ class WindowRow:
     ``unknown`` row has no bar; its ``note`` carries the text to show instead.
     Every other row's ``note`` is empty: an over-limit window shows as a red
     percent, and its spoken label says "over limit". ``urgent`` marks an
-    unknown row whose note is a dead login (``DEAD_LOGIN_NOTES``).
+    unknown row that is drawn in red, for one of two states: a dead login,
+    which only the user can fix, or a confirmed quota rejection, which holds
+    the account until it ends. The first is decided by the slot's sentinel
+    (``json_output.DEAD_LOGIN_SENTINELS``, read into the snapshot's
+    ``dead_logins``) and the second by the reading's ``rejected`` entry,
+    never by the note's wording.
     """
 
     label: str
@@ -215,6 +219,37 @@ def _row(label: str, window: dict, pct: float, now: float, pace_result=None) -> 
     )
 
 
+WEEKLY_PERIOD_S = 7 * 86400  # weekly limits reset on a fixed 7-day cadence
+
+
+def _rolled_weekly_window(window: dict | None, now: float) -> dict | None:
+    """A weekly window with a passed reset advanced to its next 7-day boundary.
+
+    The panels' rule, not the text rows': the title, the text rows and the
+    command line views print "?" for a window whose reset has passed
+    (``oauth.window_reset_passed``), while a panel draws it as the reset it
+    is. Weekly limits reset on a fixed cadence, so once the stored
+    ``resets_at`` is in the past the window has rolled over and the stored
+    pct belongs to a window that no longer exists. The copy says so (``pct``
+    0, ``resets_at`` advanced to the next future boundary) from the schedule
+    alone, without waiting for a fresh read. Missing, future and unparseable
+    windows are returned unchanged.
+    """
+    if not isinstance(window, dict):
+        return window
+    ts = _resets_at_ts(window)
+    if ts == float("inf") or ts > now:
+        return window
+    missed = int((now - ts) // WEEKLY_PERIOD_S) + 1
+    new_ts = ts + missed * WEEKLY_PERIOD_S
+    rolled = dict(window)
+    rolled["pct"] = 0.0
+    rolled["resets_at"] = datetime.fromtimestamp(new_ts, tz=timezone.utc).isoformat()
+    rolled.pop("countdown", None)  # recomputed live from the rolled resets_at
+    rolled.pop("clock", None)
+    return rolled
+
+
 def _weekly(window, now: float, fetched_at: float | None):
     """A weekly window rolled past a passed reset, and its pace (or None).
 
@@ -231,20 +266,33 @@ def _unknown(note: str, urgent: bool = False) -> WindowRow:
     return WindowRow("", 0.0, "", "", "unknown", None, note, urgent=urgent)
 
 
-def window_rows(usage, now: float, fetched_at: float | None) -> list[WindowRow]:
+def window_rows(
+    usage, now: float, fetched_at: float | None, urgent: bool = False
+) -> list[WindowRow]:
     """Bar rows for one account's display usage, in the text row's order.
 
     5h, 7d, each named per-model window, then spend. A sentinel string (the
     text row's note for an expired token and the like) becomes one ``unknown``
-    row with that wording; no usable window at all reads "usage unavailable".
-    Weekly windows are rolled forward past a passed reset and paced against
-    the rolled window, exactly as ``menubar.usage_summary`` does.
+    row with its state half (``menubar.menu_note``, the text row's wording),
+    ``urgent`` when the slot's login is dead; no usable window at all reads
+    "usage unavailable". A confirmed quota rejection leads the rows as an
+    urgent note, "rejected (!) (1h 5m)", as it leads the text row.
+    A weekly window past its reset is rolled forward and drawn as 0% with no
+    pace, where ``menubar.usage_summary`` prints ``?`` for the same window;
+    any other weekly window is paced as the text row paces it.
     """
     if isinstance(usage, str):
-        return [_unknown(usage, urgent=usage in DEAD_LOGIN_NOTES)]
+        return [_unknown(menu_note(usage), urgent=urgent)]
     if not isinstance(usage, dict):
         return [_unknown(UNAVAILABLE)]
     rows: list[WindowRow] = []
+    rejected = usage.get("rejected")
+    if isinstance(rejected, dict):
+        # A refused setup-token probe binds the account until the refusal
+        # ends, however low the bars below read. Red, so it never looks
+        # healthy.
+        countdown = _live_countdown(rejected, now)
+        rows.append(_unknown(f"{REJECTED_NOTE} ({countdown})" if countdown else REJECTED_NOTE, urgent=True))
     five = usage.get("five_hour")
     pct = _numeric_pct(five)
     if pct is not None:
@@ -284,20 +332,33 @@ def _spoken_out_of_rotation(hold: GuardHold | None, now: float) -> str:
     return f"held by the rotation guard until {clock}"
 
 
-def build_account_panel(entry: tuple, now: float, names_only: bool = False, holds=None) -> AccountPanel:
+def build_account_panel(
+    entry: tuple, now: float, names_only: bool = False, holds=None, dead_logins=None
+) -> AccountPanel:
     """Panel model for one snapshot account row.
 
     ``entry`` is ``(num, email, is_active, display_usage, last_good, alias,
-    disabled, fetched_at)`` as ``menubar._adapt_snapshot`` builds it; the
-    panel reads the same display usage the text row reads. ``names_only``
+    disabled, fetched_at, login_expires_at, quarantined)`` as
+    ``menubar._adapt_snapshot`` builds it (the last two may be absent); the
+    panel reads the same display usage the text row reads. A login due within
+    a week ends the panel with a note row, "re-login in 5d 12h"
+    (``oauth.format_login_expiry``), as it ends the text row. ``names_only``
     is Settings → Show names only, applied exactly as the text row applies it:
     an aliased account's email is hidden, an account without an alias keeps it.
     ``holds`` is the snapshot's read of the rotation guard's marker
     (``snap["holds"]``): a disabled account it holds is "held", any other
-    disabled account "paused", as in the text row.
+    disabled account "paused", as in the text row. ``dead_logins`` is the
+    snapshot's set of slots whose login is dead (``snap["dead_logins"]``):
+    such a slot's note row is urgent.
     """
-    # Fields past the eighth are for other readers; a wider row still builds.
-    num, email, is_active, display, _last_good, alias, disabled, fetched_at, *_extra = entry
+    # Fields past the tenth are for other readers; a wider row still builds.
+    num, email, is_active, display, _last_good, alias, disabled, fetched_at, *extra = entry
+    login_expires_at = extra[0] if len(extra) > 0 else None
+    quarantined = bool(extra[1]) if len(extra) > 1 else False
+    rows = window_rows(display, now, fetched_at, urgent=num in (dead_logins or ()))
+    login_note = oauth.format_login_expiry(login_expires_at, quarantined, now)
+    if login_note:
+        rows.append(_unknown(login_note))
     # The display usage, as the text row reads it: a sentinel shows no pill.
     badge = limit_resets_badge(display, now)
     words, spoken = [], []
@@ -320,10 +381,11 @@ def build_account_panel(entry: tuple, now: float, names_only: bool = False, hold
         state_words=tuple(words),
         spoken_states=tuple(spoken),
         age_text=age_text(fetched_at, now),
-        rows=tuple(window_rows(display, now, fetched_at)),
+        rows=tuple(rows),
         text_label=format_account_label(
             num, email, display, now, alias=alias, disabled=disabled,
             fetched_at=fetched_at, names_only=names_only, holds=holds,
+            login_expires_at=login_expires_at, quarantined=quarantined,
         ),
         alias=alias,
         show_email=not (names_only and alias),  # account_identity's names-only rule

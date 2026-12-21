@@ -31,8 +31,9 @@ import time
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import ClassVar
 
-from claude_swap import oauth, pace
+from claude_swap import launch_agent, oauth, pace
 from claude_swap.codex_usage import CodexState, ur_text
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -40,16 +41,22 @@ from claude_swap.exceptions import (
     CredentialReadError,
     LockError,
 )
+from claude_swap.fsutil import atomic_write_text
 from claude_swap.locking import FileLock
 from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
-from claude_swap.switcher import SENTINEL_NOTES
+from claude_swap.json_output import DEAD_LOGIN_SENTINELS
+from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
 
 ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
 AUTO_THRESHOLD_CHOICES: tuple[int, ...] = (80, 90, 95, 98)
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
 SWITCH_HISTORY_LIMIT = 10
+# How long an identical engine error stays quiet after being surfaced. The
+# engine retries every tick, so an unconditional notification is a storm; an
+# unconditional drop is how a broken auto-switch looked healthy for two days.
+ENGINE_ERROR_REPEAT_S = 3600.0
 NOTIFICATION_BUNDLE_ID = "com.claude-swap.menubar"
 
 
@@ -145,9 +152,14 @@ class MenuBarSettings:
         return cls(**kwargs)
 
     def save(self, path: Path) -> None:
-        """Write settings as pretty JSON, creating parent directories."""
+        """Write settings as pretty JSON, creating parent directories.
+
+        Atomic, because the CLI and the running menu bar both write this file
+        and :meth:`load` reads a torn write as all-defaults, which would turn
+        auto-switch off without anyone touching the menu.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        atomic_write_text(path, json.dumps(asdict(self), indent=2), mode=0o600)
 
 
 # ---- pure display helpers (operate on the usage-window dict shape produced by
@@ -222,33 +234,150 @@ def _countdown_until(ts: float, now: float) -> str | None:
     return f"{minutes}m"
 
 
-_WEEKLY_PERIOD_S = 7 * 86400  # weekly limits reset on a fixed 7-day cadence
-
-
-def _rolled_weekly_window(window: dict | None, now: float) -> dict | None:
-    """A weekly window with a passed reset advanced to its next 7-day boundary.
-
-    Weekly limits reset on a fixed weekly cadence, so once the stored
-    ``resets_at`` is in the past we know the window rolled over — the stored pct
-    belongs to a window that no longer exists. Return a copy reflecting the reset
-    state (``pct`` 0, ``resets_at`` advanced to the next future boundary) so the
-    menu bar shows the reset from the static schedule alone, without waiting to
-    spend tokens on a fresh fetch. Missing/future/unparseable windows are
-    returned unchanged.
+def _title_figure(window: dict | None, now: float) -> str | None:
+    """A window's figure for the title: ``"47%"``, or ``"?"`` once its
+    recorded reset has passed (``oauth.window_reset_passed``: the stored
+    figure describes the window that ended). The placeholder keeps the other
+    figures in place, since the title tells 5h from 7d by position alone.
+    None for a window the account lacks or one reported without a figure.
     """
-    if not isinstance(window, dict):
-        return window
-    ts = _resets_at_ts(window)
-    if ts == float("inf") or ts > now:
-        return window
-    missed = int((now - ts) // _WEEKLY_PERIOD_S) + 1
-    new_ts = ts + missed * _WEEKLY_PERIOD_S
-    rolled = dict(window)
-    rolled["pct"] = 0.0
-    rolled["resets_at"] = datetime.fromtimestamp(new_ts, tz=timezone.utc).isoformat()
-    rolled.pop("countdown", None)  # recomputed live from the rolled resets_at
-    rolled.pop("clock", None)
-    return rolled
+    if oauth.window_reset_passed(window, now):
+        return "?"
+    if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
+        return f"{window['pct']:.0f}%"
+    return None
+
+
+MENU_NOTE_LIMIT = 40
+
+# A reading older than this many display intervals is called stale in the
+# health row, but never sooner than STALE_USAGE_FLOOR_S: while the engine
+# runs, the display reads store-only and the engine polls the active account
+# on its own cadence, so three short display intervals would be too strict.
+STALE_REFRESH_INTERVALS = 3
+STALE_USAGE_FLOOR_S = 15 * 60
+
+
+@dataclass(frozen=True)
+class EngineStoppedEvent:
+    """Queued by the menu bar's engine thread when its ``run_loop`` ends.
+
+    Carries the engine object, not just a flag: a restart starts the
+    replacement before the old thread has finished, so the old thread's exit
+    must be matched against the engine the app hosts *now* before anything is
+    cleared (see :func:`engine_exit_applies`). ``error`` is the exception that
+    ended the loop, or None when it returned on its own.
+    """
+
+    kind: ClassVar[str] = "engine-stopped"
+    engine: object
+    error: str | None = None
+
+    def human(self) -> str:
+        return self.error or "the engine loop ended on its own"
+
+
+def engine_exit_applies(current, stopped) -> bool:
+    """Whether a stopped engine is the one the menu bar currently hosts.
+
+    False for a predecessor that finished after a restart, and for an engine
+    the app already let go of through its own stop.
+    """
+    return current is not None and current is stopped
+
+
+def _age_text(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "just now"
+    minutes, hours, days = seconds // 60, seconds // 3600, seconds // 86400
+    if hours < 1:
+        return f"{minutes}m ago"
+    if days < 1:
+        return f"{hours}h {minutes % 60}m ago"
+    return f"{days}d {hours % 24}h ago"
+
+
+def active_usage_age(snapshot: dict, now: float | None = None) -> float | None:
+    """Seconds since the active account's usage was last read, or None.
+
+    The health row dates the measurement, not the display's last look at the
+    store: a store-only refresh (the engine paces all fetching while it runs)
+    would otherwise call a two-hour-old reading "just now".
+    """
+    now = time.time() if now is None else now
+    for row in snapshot.get("accounts") or []:
+        if row[2]:  # is_active
+            fetched_at = row[7]
+            return max(0.0, now - fetched_at) if fetched_at else None
+    return None
+
+
+def health_label(
+    *,
+    auto_enabled: bool,
+    engine_running: bool,
+    usage_age: float | None,
+    refresh_interval: int,
+) -> tuple[str, bool]:
+    """The menu's first row: ``(label, attention)``.
+
+    Four states hide behind "the icon is there": auto-switch off in settings,
+    enabled with the engine running, enabled with no engine (it failed to
+    start or its thread died), and usage that stopped being read. The row
+    names the first three and dates the fourth from the active account's last
+    reading (:func:`active_usage_age`); ``attention`` is True for the state
+    that needs a click, so the caller can wire a restart to the row and flag
+    the title.
+    """
+    if not auto_enabled:
+        status, attention = "Auto-switch off", False
+    elif engine_running:
+        status, attention = "Auto-switch running", False
+    else:
+        status, attention = "⚠ Auto-switch stopped, click to restart", True
+    stale_after = max(STALE_REFRESH_INTERVALS * refresh_interval, STALE_USAGE_FLOOR_S)
+    if usage_age is None:
+        usage = "no usage reading yet"
+    elif usage_age > stale_after:
+        usage = f"usage stale, read {_age_text(usage_age)}"
+    else:
+        usage = f"usage read {_age_text(usage_age)}"
+    return f"{status} · {usage}", attention
+
+
+def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
+    """The state half of a sentinel note, sized for a menu row.
+
+    ``SENTINEL_NOTES`` carry a remedy after an em dash ("re-login needed —
+    refresh token dead; run: cswap login"), which
+    ``cswap list`` has the width for. A menu is as wide as its widest row, so
+    one expired account otherwise doubles the menu and pushes every other
+    row's numbers to the far edge. The row keeps the state; the full note
+    travels as the row's tooltip (see ``rebuild_menu``).
+    """
+    state = note.split(" — ", 1)[0].strip()
+    if len(state) > limit:
+        state = state[: limit - 1].rstrip() + "…"
+    return state
+
+
+def _set_tooltip(item, text: str | None) -> None:
+    """Attach ``text`` as the row's hover tooltip, or clear it with None; NSMenuItem carries one natively."""
+    ns_item = getattr(item, "_menuitem", None)
+    if ns_item is not None and hasattr(ns_item, "setToolTip_"):
+        ns_item.setToolTip_(text)
+
+
+def row_tooltip(display) -> str | None:
+    """An account row's tooltip: a sentinel's full note when the row shows only its state half.
+
+    None when the row carries no remedy (a reading, or a note short enough to
+    show whole), so a row redrawn in place drops a remedy that no longer holds.
+    """
+    if isinstance(display, str) and display != menu_note(display):
+        return display
+    return None
 
 
 def usage_summary(
@@ -261,22 +390,30 @@ def usage_summary(
     window that's meaningfully ahead of pace (issue #125), never the 5h one.
     """
     if isinstance(usage, str):
-        return usage
+        return menu_note(usage)
     if usage is None:
         return "usage unavailable"
     if now is None:
         now = time.time()
     parts: list[str] = []
+    rejected = usage.get("rejected")
+    if isinstance(rejected, dict):
+        # A refused setup-token probe leads the row: the account is at its
+        # limit until the refusal ends, however low the windows below read.
+        seg = "rejected (!)"
+        countdown = _live_countdown(rejected, now)
+        if countdown:
+            seg += f" ({countdown})"
+        parts.append(seg)
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         window = usage.get(key)
+        if oauth.window_reset_passed(window, now):
+            # The stored figure describes the window that ended: no figure,
+            # and nothing to measure against pace.
+            parts.append(f"{label} ?")
+            continue
         pace_result = None
         if key == "seven_day":
-            window = _rolled_weekly_window(window, now)  # reflect a passed weekly reset
-            # Pace against the rolled window, not the raw one: a stale window
-            # rolled to 0% has no current-cycle data to compare against, so
-            # its (correctly zeroed) pct naturally never reads as "ahead" —
-            # computing pace pre-roll would otherwise pair last cycle's high
-            # pct with this cycle's freshly-reset 0% display.
             pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
             seg = f"{label} {window['pct']:.0f}%"
@@ -288,8 +425,11 @@ def usage_summary(
             parts.append(seg)
     # Per-model weekly limits (e.g. Fable), from the usage API's ``limits`` array.
     for window in usage.get("scoped") or []:
-        window = _rolled_weekly_window(window, now)  # weekly cadence, same roll-forward
-        pace_result = pace.compute_pace(window, fetched_at=fetched_at)  # against the rolled window, see above
+        if oauth.window_reset_passed(window, now):
+            if window.get("name"):
+                parts.append(f"{window['name']} ?")  # as the 5h/7d rows above
+            continue
+        pace_result = pace.compute_pace(window, fetched_at=fetched_at)
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
             seg = f"{window['name']} {window['pct']:.0f}%"
             if window["pct"] >= 100:
@@ -421,6 +561,9 @@ def format_account_label(
     alias: str | None = None,
     disabled: bool = False,
     fetched_at: float | None = None,
+    login_expires_at: float | None = None,
+    quarantined: bool = False,
+    *,
     names_only: bool = False,
     holds=None,
 ) -> str:
@@ -428,15 +571,22 @@ def format_account_label(
 
     A disabled account says why, from ``holds`` (the snapshot's read of the
     rotation guard's marker): "(held · 28m)" or "(paused)". An account
-    holding a limit reset ends with its tag: "... · UR 1".
+    holding a limit reset carries its tag: "... · UR 1". The row ends with
+    ``· re-login in 5d 12h`` while the slot's stored login is due
+    (:func:`oauth.format_login_expiry`, the same judgement the CLI/TUI views
+    use), last so its position is what stays constant in a proportional-font
+    NSMenu row.
     """
     if now is None:
         now = time.time()
     marker = f"  ({out_of_rotation_word(guard_hold(holds, num, email), now)})" if disabled else ""
     identity = account_identity(email, alias, names_only=names_only)
-    label = f"{num}  {identity}{marker}  {usage_summary(usage, now, fetched_at)}"
+    row = f"{num}  {identity}{marker}  {usage_summary(usage, now, fetched_at)}"
     badge = limit_resets_badge(usage, now)
-    return f"{label} · {badge[0]}" if badge else label
+    if badge:
+        row = f"{row} · {badge[0]}"
+    note = oauth.format_login_expiry(login_expires_at, quarantined, now)
+    return f"{row} · {note}" if note else row
 
 
 def account_identity(email: str, alias: str | None = None, names_only: bool = False) -> str:
@@ -598,14 +748,27 @@ def safe_launchd_label(label: object) -> bool:
     return _LAUNCHD_LABEL_RE.fullmatch(label) is not None  # a "$" anchor would pass a final newline
 
 
+def rotation_label_usable(label: object) -> bool:
+    """Whether ``label`` can name an external rotation daemon.
+
+    A safe launchd label that is not the menu bar's own service
+    (``launch_agent.LABEL``): that job's plist sits in the same folder
+    whenever Start at login is on, so naming it would turn rotation mode on
+    with no daemon installed. Compared without case, since the default
+    macOS volume ignores case in file names.
+    """
+    return safe_launchd_label(label) and label.casefold() != launch_agent.LABEL.casefold()
+
+
 def external_rotation_active(label: str, launch_agents_dir: Path) -> bool:
-    """Whether an external daemon rotates accounts: a safe label whose plist exists.
+    """Whether an external daemon rotates accounts: a usable label whose plist exists.
 
     A single stat, cheap enough for every menu rebuild. An empty or unsafe
-    label is off without touching the disk; a folder that cannot be read is
-    off too.
+    label, or the menu bar's own service label (``rotation_label_usable``),
+    is off without touching the disk; a folder that cannot be read is off
+    too.
     """
-    if not safe_launchd_label(label):
+    if not rotation_label_usable(label):
         return False
     try:
         return (launch_agents_dir / f"{label}.plist").is_file()
@@ -650,16 +813,44 @@ def codex_title_segments(
     return [f"{_title_name(alias or CODEX_NAME)} {window.pct:.0f}%"]
 
 
+def _scoped_weekly_stand_in(usage: dict, now: float) -> str | None:
+    """The 7d slot's figure for an account with no overall weekly window.
+
+    Team and Enterprise seats report ``seven_day`` as null; their only weekly
+    limit is a per-model ``scoped`` window (#476). The fullest one whose reset
+    lies ahead stands in, named so it is not read as an overall weekly cap:
+    ``"Fable 12%"``. Only when the usage has no ``seven_day`` window at all.
+    """
+    if isinstance(usage.get("seven_day"), dict):
+        return None
+    scoped = [
+        w for w in usage.get("scoped") or []
+        if isinstance(w, dict) and w.get("name") and isinstance(w.get("pct"), (int, float))
+    ]
+    if not scoped:
+        return None
+    window = max(scoped, key=lambda w: (not oauth.window_reset_passed(w, now), w["pct"]))
+    figure = _title_figure(window, now)
+    return f"{window['name']} {figure}" if figure is not None else None
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
     settings: MenuBarSettings,
     now: float | None = None,
     alias: str | None = None,
+    *,
     codex: CodexState | None = None,
     codex_alias: str | None = None,
+    attention: bool = False,
 ) -> str:
-    """Build the menu-bar title from the active account, Codex and settings."""
+    """Build the menu-bar title from the active account, Codex and settings.
+
+    ``attention`` prefixes a warning sign: auto-switch is enabled but not
+    running, which the closed menu would otherwise never show.
+    """
+    icon = f"⚠ {ICON}" if attention else ICON
     if now is None:
         now = time.time()
     segments: list[str] = []
@@ -667,8 +858,8 @@ def format_title(
         segments.extend(_account_title_segments(active_email, active_usage, settings, now, alias))
     segments.extend(codex_title_segments(settings, codex, codex_alias, now))
     if not segments:
-        return ICON
-    return f"{ICON} " + " · ".join(segments)
+        return icon
+    return f"{icon} " + " · ".join(segments)
 
 
 def _account_title_segments(active_email, active_usage, settings, now, alias) -> list[str]:
@@ -679,23 +870,25 @@ def _account_title_segments(active_email, active_usage, settings, now, alias) ->
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
-    if settings.title_pct in ("5h", "both"):
-        p = _window_pct(active_usage, "five_hour")
-        if p is not None:
-            segments.append(f"{p:.0f}%")
-    if settings.title_pct in ("7d", "both"):
-        seven = active_usage.get("seven_day") if isinstance(active_usage, dict) else None
-        seven = _rolled_weekly_window(seven, now)  # reflect a passed weekly reset
-        p = seven["pct"] if isinstance(seven, dict) and isinstance(seven.get("pct"), (int, float)) else None
-        if p is not None:
-            segments.append(f"{p:.0f}%")
-    if settings.title_scoped and isinstance(active_usage, dict):
-        # Per-model weekly limits (e.g. Fable), same shape/roll-forward as the
-        # dropdown rows; named so multiple scoped models stay distinguishable.
-        for window in active_usage.get("scoped") or []:
-            window = _rolled_weekly_window(window, now)
-            if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
-                segments.append(f"{window['name']} {window['pct']:.0f}%")
+    if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
+        segments.append("rejected (!)")
+    windows = active_usage if isinstance(active_usage, dict) else {}
+    for key, shown_in in (("five_hour", ("5h", "both")), ("seven_day", ("7d", "both"))):
+        if settings.title_pct in shown_in:
+            figure = _title_figure(windows.get(key), now)
+            if figure is not None:
+                segments.append(figure)
+            elif key == "seven_day" and not settings.title_scoped:
+                fallback = _scoped_weekly_stand_in(windows, now)
+                if fallback is not None:
+                    segments.append(fallback)
+    if settings.title_scoped:
+        # Per-model weekly limits (e.g. Fable), same shape as the dropdown
+        # rows; named so multiple scoped models stay distinguishable.
+        for window in windows.get("scoped") or []:
+            figure = _title_figure(window, now)
+            if figure is not None and window.get("name"):
+                segments.append(f"{window['name']} {figure}")
     return segments
 
 
@@ -751,7 +944,7 @@ def format_codex_usage_log(state: CodexState | None, now: float) -> str | None:
     return "usage codex: " + " · ".join(parts)
 
 
-def format_usage_log(email: str, usage: dict | str | None, now: float | None = None) -> str | None:
+def format_usage_log(email: str, usage: dict | str | None, *, now: float | None = None) -> str | None:
     """A log line of an account's session (5h) and weekly (7d) limits.
 
     Uses each window's absolute reset ``clock`` rather than a live countdown,
@@ -790,6 +983,28 @@ def _usage_log_key(usage: dict | str | None) -> tuple[float | None, float | None
 
 
 _SWITCH_LOG_RE = re.compile(r"Switched from account (\d+) to (\d+)")
+
+
+def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
+    """Whether a hosted engine's error event should reach the log and the user.
+
+    ``surfaced`` maps each message to when it was last surfaced (monotonic
+    seconds) and is updated when this returns True. A message not seen within
+    ``ENGINE_ERROR_REPEAT_S`` is surfaced; otherwise it stays quiet — per
+    message, so two errors alternating tick by tick can't defeat the limit.
+    """
+    message = getattr(event, "message", None)
+    if not message:
+        return False
+    # Digits stripped so a message carrying a changing id, count or time is
+    # still one error, and stale entries pruned so the table stays bounded.
+    key = re.sub(r"\d+", "#", message)
+    for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
+        del surfaced[k]
+    if key in surfaced:
+        return False
+    surfaced[key] = now
+    return True
 
 
 def parse_switch_history(log_text: str, limit: int = SWITCH_HISTORY_LIMIT) -> list[str]:
@@ -1019,12 +1234,24 @@ class SnapshotLog:
         return held_back, ", ".join(names) + (f" (+{unnamed} others)" if unnamed else "")
 
 
-def sentinel_note(sentinel: str) -> str:
-    """What the menu shows for a usage sentinel: its note, else the sentinel itself."""
-    return SENTINEL_NOTES.get(sentinel, sentinel)
+LOGIN_COMMAND_NAME = "login.command"
 
 
-def _account_display_usage(entry) -> dict | str | None:
+def write_login_command(backup_dir: Path, program: list[str]) -> Path:
+    """Write the script that runs ``cswap login`` in a terminal window.
+
+    Claude Code's sign-in is a terminal prompt and the menu bar has no
+    terminal. macOS opens a ``.command`` file in the user's terminal app, so
+    the menu item hands the sign-in over through one. The file holds the
+    command line and nothing else.
+    """
+    path = backup_dir / LOGIN_COMMAND_NAME
+    atomic_write_text(path, f"#!/bin/sh\nexec {shlex.join([*program, 'login'])}\n")
+    path.chmod(0o700)
+    return path
+
+
+def _account_display_usage(entry, account_num: str | int | None = None) -> dict | str | None:
     """Menu-display usage for a ``UsageEntry``.
 
     A human-readable note for a sentinel state (token expired / API key /
@@ -1032,7 +1259,7 @@ def _account_display_usage(entry) -> dict | str | None:
     ``None``.
     """
     if entry.sentinel:
-        return sentinel_note(entry.sentinel)
+        return sentinel_note(entry.sentinel, account_num)
     return entry.last_good
 
 
@@ -1064,15 +1291,16 @@ EMPTY_SNAPSHOT: dict = {
     "active_alias": None,
     "orgs": {},  # account number -> organization uuid ("" = personal)
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
+    "dead_logins": frozenset(),  # numbers of the slots whose login is dead
 }
 
 
-def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
+def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
     """Adapt an ``AccountsSnapshot`` to the menu bar's render dict.
 
-    Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at), ...],
+    Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
     "active_email": str | None, "active_usage": dict | str | None,
-    "active_alias": str | None, "holds": ...}``. The snapshot itself is
+    "active_alias": str | None, "holds": ..., "dead_logins": ...}``. The snapshot itself is
     produced by ``SnapshotSource`` (the paced read path), so this fetches
     nothing; its one read is the rotation guard's small hold marker
     (``read_hold_marker``, at ``marker_path``), taken here once per snapshot
@@ -1080,6 +1308,9 @@ def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
     snapshot agrees on which accounts are held, and no menu draw touches the
     disk. Per-account ``fetched_at`` is the underlying measurement's fetch
     time, used only for the pace marker (issue #125).
+    ``login_expires_at``/``quarantined`` are the same fields the TUI's re-login
+    note reads (``AccountSnapshot.login_expires_at``, sentinel ==
+    ``USAGE_RELOGIN_REQUIRED``) — no extra credential read.
     """
     accounts = []
     orgs = {}
@@ -1094,12 +1325,15 @@ def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
         # together after the collection.
         account_uuid = getattr(acc, "account_uuid", "") or ""
         account_org = getattr(acc, "account_org_uuid", "") or ""
-        display = _attested_for_slot(_account_display_usage(acc.usage), account_uuid, account_org)
+        display = _attested_for_slot(
+            _account_display_usage(acc.usage, acc.number), account_uuid, account_org
+        )
         last_good = _attested_for_slot(acc.usage.last_good, account_uuid, account_org)
         accounts.append(
             (
                 acc.number, acc.email, acc.is_active, display, last_good,
                 acc.alias, acc.disabled, acc.usage.fetched_at,
+                acc.login_expires_at, acc.usage.sentinel == USAGE_RELOGIN_REQUIRED,
             )
         )
         if acc.is_active:
@@ -1111,6 +1345,11 @@ def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
         "active_alias": active_alias,
         "orgs": orgs,
         "holds": read_hold_marker(marker_path),
+        # Slots only the user can fix, by their sentinel: the note names the
+        # slot ("re-login needed ... cswap login 3"), so its text is no key.
+        "dead_logins": frozenset(
+            acc.number for acc in snap.accounts if acc.usage.sentinel in DEAD_LOGIN_SENTINELS
+        ),
     }
 
 
@@ -1155,6 +1394,9 @@ def dashboard_executable(
     (the same interpreter, before PATH can pick another install); PATH; and
     finally the current interpreter. Every result is absolute, because
     Terminal starts the command in the user's home directory, not our cwd.
+    A module launch runs with ``-P``, as every Python child of the tool does
+    (``launch_agent.resolve_program``): the folder it starts in is not put on
+    ``sys.path``, so nothing there can stand in for the package.
     """
     arg = sys.argv[0] if argv0 is None else argv0
     if arg and os.path.basename(arg) in DASHBOARD_NAMES:
@@ -1164,12 +1406,12 @@ def dashboard_executable(
         if found:
             return [os.path.abspath(found), "watch"]
     if arg and _is_package_main(arg):
-        return [python, "-m", "claude_swap", "watch"]
+        return [python, "-P", "-m", "claude_swap", "watch"]
     for name in DASHBOARD_NAMES:
         found = which(name)
         if found:
             return [os.path.abspath(found), "watch"]
-    return [python, "-m", "claude_swap", "watch"]
+    return [python, "-P", "-m", "claude_swap", "watch"]
 
 
 # Environment variables that decide which profile, data directory, and copy of
@@ -1501,6 +1743,21 @@ class DashboardLauncher:
         return error
 
 
+def _take_worker_snapshot(
+    snapshot_source, *, full: bool, has_engine: bool, fresh: bool = False
+) -> tuple[dict, bool]:
+    """Take and adapt one display snapshot; returns ``(snap, store_only)``.
+
+    Routine ticks read store-only while the hosted auto-switch engine is
+    running; an explicit Refresh now (``full=True``) still runs a store-governed
+    on-demand pass. ``fresh`` (a Refresh now press) re-measures every account
+    now, as ``cswap list --fresh`` does, engine or not.
+    """
+    store_only = has_engine and not (full or fresh)
+    raw = snapshot_source.take(full=full, store_only=store_only, fresh=fresh)
+    return _adapt_snapshot(raw), store_only
+
+
 # macOS 26 stopped drawing status items for processes launched through an
 # exec trampoline, and a CPython *framework* build is exactly that: its
 # ``bin/python3.x`` is a stub that posix_spawns into ``Python.app``
@@ -1601,6 +1858,13 @@ def run(switcher) -> int:
     app_bundle.maybe_reexec(switcher.backup_dir)
     if not app_bundle.in_bundle():
         ensure_notification_identity()
+    try:
+        # Pid and build of this worker, so a later `cswap menubar` or
+        # `cswap upgrade` can tell an instance of an old build from the
+        # installed one. Never worth failing the start over.
+        launch_agent.write_worker_stamp(switcher.backup_dir)
+    except OSError:
+        switcher._logger.debug("could not write the menu bar worker stamp", exc_info=True)
     _warn = framework_build_warning()
     if _warn:
         # stderr, not stdout: launchd sends stdout to the .log file where it
@@ -1695,6 +1959,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._refreshing = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
+            self._config_email: str | None = None  # the account the config last named
             self._last_usage_log: dict = {}  # account num -> last-logged ((5h, 7d), UR tag) key
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
@@ -1703,8 +1968,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # (``external_rotation_active``): the engine stays off and Settings
             # names the daemon. Read again on every rebuild.
             self._external_rotation = False
+            # Why the engine is not running although auto-switch is enabled:
+            # a failed start or a thread that died. Shown in the health row.
+            self._engine_failure: str | None = None
             self._engine_events: list = []
             self._event_lock = threading.Lock()
+            self._engine_errors_surfaced: dict[str, float] = {}
+            self._health_item = None
+            self._health_attention = False
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
@@ -1763,14 +2034,15 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._start_engine()
 
         # ---- display refresh plumbing ----------------------------------------
-        def refresh_async(self, full=False, fresh=False):
+        def refresh_async(self, full=False, *, fresh=False):
             if self._refreshing:
                 return  # in-flight guard: one worker at a time (SnapshotSource
                         # pacing state is only touched by this single worker)
             self._refreshing = True
             try:
                 threading.Thread(
-                    target=self._worker, args=(full, self._snapshot_gen, fresh), daemon=True
+                    target=self._worker, args=(full,),
+                    kwargs={"generation": self._snapshot_gen, "fresh": fresh}, daemon=True,
                 ).start()
             except BaseException:
                 self._refreshing = False  # no worker started; do not block the next read
@@ -1811,19 +2083,20 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._fresh_again = self._fresh_again or fresh
                 return False
 
-        def _worker(self, full, generation=0, fresh=False):
+        def _worker(self, full, *, generation=0, fresh=False):
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
-            # runs it already paces all fetching, so the display reads store-only;
-            # Refresh now (``fresh``) re-measures all the same, as
+            # runs it already paces all fetching, so routine display ticks read
+            # store-only; Refresh now (``fresh``) re-measures all the same, as
             # ``cswap list --fresh`` may while ``cswap auto`` runs.
             log = self._snapshot_log
             try:
                 started = log.clock()
                 try:
-                    raw = self._snapshot_source.take(
+                    snap, store_only = _take_worker_snapshot(
+                        self._snapshot_source,
                         full=full,
-                        store_only=self._engine is not None and not fresh,
+                        has_engine=self._engine is not None,
                         fresh=fresh,
                     )
                 except Exception as exc:
@@ -1834,7 +2107,6 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     return
                 log.took(log.clock() - started)
                 log.succeeded()
-                snap = _adapt_snapshot(raw)
                 self._log_usage(snap)
                 with self._snapshot_lock:  # one step: nothing lands between check and publish
                     if generation != self._snapshot_gen:
@@ -1846,6 +2118,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     self.snapshot = snap
                     self._snapshot_at = time.time()
                     self._dirty = True  # picked up by on_sync_tick on the main thread
+                if store_only:
+                    self._snapshot_source.refresh_plans()
             finally:
                 self._refreshing = False
                 if self._press_pending:
@@ -1979,6 +2253,11 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 layout = pv.PanelLayout([panel for _view, panel in drawn])
                 for view, panel in drawn:
                     pv.update_panel_view(view, panel, layout)
+                if applied[False]:
+                    # The native item's tooltip is the remedy of the row it
+                    # draws: it follows the new reading with the panel.
+                    for (_num, item), entry in zip(part(rows, False), snap["accounts"]):
+                        _set_tooltip(item, row_tooltip(entry[3]))
             elif all(view is None for view in views):
                 sources = [(entry[0], entry) for entry in snap["accounts"]]
                 if codex is not None:
@@ -2014,7 +2293,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 key = (pcts, limit_resets_text(last_good, now))  # a used reset is logged too
                 if pcts == (None, None) or self._last_usage_log.get(num) == key:
                     continue
-                line = format_usage_log(email, last_good, now)
+                line = format_usage_log(email, last_good, now=now)
                 if line:
                     self.switcher._logger.info(line)
                     self._last_usage_log[num] = key
@@ -2097,8 +2376,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
             names_only = self.settings.show_names_only
             holds = snap.get("holds")
+            dead_logins = snap.get("dead_logins")
             keyed = [
-                (entry[0], build_account_panel(entry, now, names_only=names_only, holds=holds))
+                (
+                    entry[0],
+                    build_account_panel(
+                        entry, now, names_only=names_only, holds=holds, dead_logins=dead_logins
+                    ),
+                )
                 for entry in snap["accounts"]
             ]
             if codex is not None:
@@ -2135,15 +2420,54 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             dashboard_error = self._dashboard.take_error()
             if dashboard_error:
                 rumps.notification("claude-swap", "Could not open dashboard", dashboard_error)
+            self._refresh_health_row()
+
+        def _health(self, *, snap=None):
+            """The health row's ``(label, attention)``, dated from ``snap``
+            (the rebuild's one read of the snapshot), else the current one.
+
+            ``(None, False)`` while an external daemon rotates accounts: the
+            in-process engine is meant to be off then, so there is no row to
+            draw, no warning mark and nothing to restart.
+            """
+            if self._external_rotation:
+                return None, False
+            return health_label(
+                auto_enabled=self.settings.auto_switch_enabled,
+                engine_running=self._engine is not None,
+                usage_age=active_usage_age(self.snapshot if snap is None else snap),
+                refresh_interval=self.settings.refresh_interval,
+            )
+
+        def _refresh_health_row(self):
+            """Keep the first row current between rebuilds.
+
+            Rebuilds follow successful refreshes; a refresh that keeps failing
+            never triggers one, so the row would say "read 2m ago" for hours,
+            which is the very state it exists to show. Text changes go in
+            place; a change of state (attention on or off) rebuilds, since the
+            row's action and the title change with it.
+            """
+            if self._health_item is None:
+                return
+            label, attention = self._health()
+            if label is None or attention != self._health_attention:
+                self.rebuild_menu()
+            elif label != self._health_item.title:
+                self._health_item.title = label
 
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
-            # within ~1s. Detecting *which* account is active is a cheap local
-            # read of ~/.claude.json -- no Keychain or usage API -- so we can do
-            # it on every tick. We gate the read on the file's mtime (a cheap
+            # within ~1s. A switch rewrites the account ~/.claude.json names,
+            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
-            # refresh when the active email actually changed (Claude Code rewrites
-            # this file often for unrelated reasons).
+            # refresh when the named email actually changed (Claude Code rewrites
+            # this file often for unrelated reasons). The refresh then reads
+            # which account is active from the login. The name is compared
+            # with the last name seen, not with the active account: the two
+            # can differ for as long as another host's relabel stands, and
+            # every rewrite of the file would start a refresh.
             if self._refreshing:
                 return  # a worker is already in-flight; it refreshes the marker
             try:
@@ -2155,7 +2479,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._config_mtime = mtime
             current = self.switcher._get_current_account()
             email = current[0] if current else None
-            if email and email != self.snapshot.get("active_email"):
+            if email and email != self._config_email:
+                self._config_email = email
                 self.refresh_async()
 
         # ---- auto-switch engine ----------------------------------------------
@@ -2184,6 +2509,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             except Exception as e:  # never let a bad start crash the menu bar
                 self.switcher._logger.warning("auto-switch engine failed to start: %s", e)
                 rumps.notification("claude-swap", "Auto-switch failed to start", str(e))
+                self._engine_failure = str(e)
+                self._dirty = True  # the health row picks it up on the next tick
                 return
             if self._follow_external_rotation(start_on_leave=False):
                 # Installed while the engine was built (settings and policy
@@ -2191,18 +2518,26 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 engine.stop()
                 return
             self._engine = engine
+            self._engine_failure = None
             threading.Thread(target=self._run_engine, args=(engine,), daemon=True).start()
 
         def _run_engine(self, engine):
+            # Engine thread. Whatever ends the loop, tell the main thread which
+            # engine ended; it decides whether that is still the hosted one.
+            error = None
             try:
                 engine.run_loop()
-            except Exception:
+            except Exception as e:
+                error = f"{type(e).__name__}: {e}"
                 self.switcher._logger.debug("auto-switch engine crashed", exc_info=True)
+            finally:
+                self._on_engine_event(EngineStoppedEvent(engine, error))
 
         def _stop_engine(self):
             if self._engine is not None:
                 self._engine.stop()
                 self._engine = None
+            self._engine_failure = None
 
         def _engine_gate(self):
             """The engine's ``may_act``: open unless the rotation daemon is installed.
@@ -2213,7 +2548,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             gets no gate at all: it runs exactly as it always has.
             """
             label = self.settings.external_rotation_label
-            if not safe_launchd_label(label):
+            if not rotation_label_usable(label):
                 return None
             return lambda: not external_rotation_active(label, agents_dir)
 
@@ -2271,6 +2606,35 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
                     rumps.notification("claude-swap", "Configuration warning", ev.human())
+                elif ev.kind == "error":
+                    # A failed tick. The engine retries by itself, so dropping
+                    # this hid a switch that could never succeed; say it once
+                    # per distinct message, then stay quiet for a while.
+                    if should_surface_engine_error(
+                        ev, self._engine_errors_surfaced, time.monotonic()
+                    ):
+                        self.switcher._logger.warning("auto-switch %s", ev.human())
+                        rumps.notification("claude-swap", "Auto-switch error", ev.human())
+                elif ev.kind == "engine-stopped":
+                    # The thread behind the hosted engine ended without us
+                    # stopping it. Before this the reference stayed set: the
+                    # display kept reading store-only for an engine that no
+                    # longer fetched, and the menu kept looking enabled.
+                    if engine_exit_applies(self._engine, ev.engine):
+                        self._engine = None
+                        self._engine_failure = ev.human()
+                        self.switcher._logger.warning(
+                            "auto-switch stopped (%s); the menu bar keeps showing "
+                            "usage but will not switch until it is restarted",
+                            self._engine_failure,
+                        )
+                        rumps.notification(
+                            "claude-swap",
+                            "Auto-switch stopped",
+                            f"{self._engine_failure}. Open the menu to restart it.",
+                        )
+                        self.rebuild_menu()
+                        self.refresh_async()  # display fetching resumes on its own
 
         def _threshold(self) -> int:
             """Current auto-switch threshold from core settings (for the menu)."""
@@ -2292,6 +2656,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # moment, and every part of this menu must describe one snapshot.
             snap = self.snapshot
             codex = self._codex_shown()  # likewise read once
+            health, attention = self._health(snap=snap)
+            self._health_attention = attention
             self._set_title(snap, codex)
             # Stop a rumps memory leak: rumps registers each menu item's callback
             # in the process-global NSApp._ns_to_py_and_callback, but Menu.clear()
@@ -2311,7 +2677,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             refresh_item = rumps.MenuItem("Refresh now", callback=self.on_refresh_now)
             self._attach_refresh_row(refresh_item)
 
+            health_item = None
+            if health is not None:  # no row under external rotation
+                health_item = rumps.MenuItem(
+                    health, callback=self.on_restart_engine if attention else None
+                )
+                if attention and self._engine_failure:
+                    _set_tooltip(health_item, self._engine_failure)
+            self._health_item = health_item
+
             self.menu = [
+                *([health_item, None] if health_item is not None else []),
                 *account_items,
                 None,
                 rumps.MenuItem("Open dashboard…", callback=self.on_open_dashboard),
@@ -2321,9 +2697,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 rumps.MenuItem("Next available", callback=self._switch("next-available")),
                 None,
                 self._add_menu(rumps),
-                self._disable_menu(rumps, snap),
+                self._disable_menu(rumps, snap=snap),
                 self._rename_menu(rumps, snap, codex),
-                self._remove_menu(rumps, snap),
+                self._remove_menu(rumps, snap=snap),
                 rumps.MenuItem("Refresh current credentials", callback=self.on_refresh_creds),
                 self._history_menu(rumps),
                 None,
@@ -2334,6 +2710,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             ]
 
         def _set_title(self, snap, codex=None):
+            # The warning mark follows the health row as the last rebuild
+            # drew it; an in-place redraw keeps it.
             self.title = format_title(
                 snap["active_email"],
                 snap["active_usage"],
@@ -2341,6 +2719,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 alias=snap.get("active_alias"),
                 codex=codex,
                 codex_alias=self._codex_alias(),
+                attention=self._health_attention,
             )
 
         def _attach_refresh_row(self, item):
@@ -2366,20 +2745,28 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             """An account text row's title, checkmark and accessible name.
 
             ``holds`` is the snapshot's read of the rotation guard's marker.
+            A row ends with the re-login note while its login is due, and a
+            sentinel's full note (state and remedy) is the row's tooltip.
             """
-            num, email, is_active, display, _last_good, alias, disabled, fetched_at, *_extra = entry
+            num, email, is_active, display, _last_good, alias, disabled, fetched_at, *extra = entry
+            login_expires_at = extra[0] if len(extra) > 0 else None
+            quarantined = bool(extra[1]) if len(extra) > 1 else False
             now = time.time()  # one clock: the two labels' countdowns agree
             item.title = format_account_label(
                 num, email, display, now, alias=alias, disabled=disabled,
                 fetched_at=fetched_at, names_only=self.settings.show_names_only, holds=holds,
+                login_expires_at=login_expires_at, quarantined=quarantined,
             )
             item.state = 1 if is_active else 0
             # The accessible name (AXTitle, what VoiceOver reads) is always the
             # full row: with names only the visible row hides an alias's email.
             item._menuitem.setAccessibilityTitle_(format_account_label(
                 num, email, display, now, alias=alias, disabled=disabled, fetched_at=fetched_at,
-                holds=holds,
+                holds=holds, login_expires_at=login_expires_at, quarantined=quarantined,
             ))
+            # The row shows the state; the remedy is a hover away. A row
+            # labelled again in place drops a remedy its new reading lacks.
+            _set_tooltip(item, row_tooltip(display))
 
         def _account_items(self, snap, codex=None):
             """One row per account, then the Codex block when shown: text rows,
@@ -2482,12 +2869,15 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
         def _add_menu(self, rumps):
             menu = rumps.MenuItem("Add account")
+            menu.add(rumps.MenuItem(
+                "Sign in to another account…", callback=self.on_add_signin
+            ))
             menu.add(rumps.MenuItem("From current login", callback=self.on_add_login))
             if hasattr(self.switcher, "add_account_from_token"):
                 menu.add(rumps.MenuItem("From setup-token…", callback=self.on_add_token))
             return menu
 
-        def _remove_menu(self, rumps, snap):
+        def _remove_menu(self, rumps, *, snap):
             menu = rumps.MenuItem("Remove account")
             accounts = snap["accounts"]
             if not accounts:
@@ -2497,7 +2887,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
             return menu
 
-        def _disable_menu(self, rumps, snap):
+        def _disable_menu(self, rumps, *, snap):
             # cswap's disable flag, named for what the owner does with it: a
             # pause is theirs, unlike a hold of the rotation guard.
             menu = rumps.MenuItem("Pause / resume account")
@@ -2637,23 +3027,31 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
             if self._external_rotation:
                 # The daemon does the switching; a toggle or a threshold here
-                # would describe nothing that runs. A statement, not a control.
+                # would describe nothing that runs. A statement, not a control,
+                # in their place; the rest of Settings stays.
                 menu.add(rumps.MenuItem(
                     external_rotation_text(self.settings.external_rotation_summary), callback=None
                 ))
-                return menu
+            else:
+                auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
+                auto_item.state = 1 if self.settings.auto_switch_enabled else 0
+                menu.add(auto_item)
 
-            auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
-            auto_item.state = 1 if self.settings.auto_switch_enabled else 0
-            menu.add(auto_item)
+                threshold_menu = rumps.MenuItem("Auto-switch threshold")
+                current = self._threshold()
+                for pct in AUTO_THRESHOLD_CHOICES:
+                    ch = rumps.MenuItem(f"{pct}%", callback=self._make_threshold(pct))
+                    ch.state = 1 if current == pct else 0
+                    threshold_menu.add(ch)
+                menu.add(threshold_menu)
 
-            threshold_menu = rumps.MenuItem("Auto-switch threshold")
-            current = self._threshold()
-            for pct in AUTO_THRESHOLD_CHOICES:
-                ch = rumps.MenuItem(f"{pct}%", callback=self._make_threshold(pct))
-                ch.state = 1 if current == pct else 0
-                threshold_menu.add(ch)
-            menu.add(threshold_menu)
+            menu.add(None)
+            # Checked = the plist sits in ~/Library/LaunchAgents, where launchd
+            # scans at login. The state is read from disk on every rebuild so a
+            # change made from the CLI shows up here too.
+            login_item = rumps.MenuItem("Start at login", callback=self.on_toggle_login)
+            login_item.state = 1 if launch_agent.start_at_login_enabled() else 0
+            menu.add(login_item)
 
             return menu
 
@@ -2694,9 +3092,11 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
         def _make_remove(self, num):
             def cb(_sender):
+                desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?",
+                    message=f"Remove account {num}?"
+                    + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
@@ -2761,6 +3161,20 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                         failure = ("failed", reason)  # shown as "Could not rename: ..."
                     self._rename_outcomes.append(failure)
 
+        def on_add_signin(self, _sender):
+            import subprocess
+            try:
+                script = write_login_command(
+                    self.switcher.backup_dir, launch_agent.resolve_program()
+                )
+                subprocess.run(["open", str(script)], check=True)
+            except (OSError, subprocess.CalledProcessError) as e:
+                rumps.alert(
+                    title="claude-swap",
+                    message=f"Couldn't open a terminal for the sign-in ({e}). "
+                            "Run `cswap login` in a terminal instead.",
+                )
+
         def on_add_login(self, _sender):
             if self._guard(self.switcher.add_account):
                 self.refresh_async()
@@ -2810,14 +3224,16 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             try:
                 self.switcher.add_account(slot=None)
             except CredentialReadError:
-                # Almost always a launchd/login-agent Keychain block: the active
-                # credential lives in the macOS Keychain, which a background agent
-                # can't read (the security call times out). Point at the fix.
+                # The Keychain did not answer (locked, or `security` timed out).
+                # A launchd agent reads the Keychain like any other process of
+                # the user's session, so relaunching from a Terminal is not a
+                # fix; an earlier version of this alert claimed it was.
                 rumps.alert(
                     title="claude-swap",
-                    message="Couldn't read the active credential. If the menu bar is running "
-                            "as a background/login agent, macOS blocks its Keychain access — "
-                            "quit and relaunch it from a Terminal with: cswap --menubar",
+                    message="Couldn't read the active credential: the Keychain didn't "
+                            "answer (locked, or the security call timed out). Unlock it "
+                            "or try again in a moment; `cswap add` in a Terminal shows "
+                            "the full error.",
                 )
                 return
             except ClaudeSwitchError as e:
@@ -3113,6 +3529,21 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._save_and_rebuild()
             return cb
 
+        def on_toggle_login(self, _sender):
+            # Moves the plist between its two homes; launchd is not touched, so
+            # the app whose menu was just clicked keeps running either way.
+            enabled = not launch_agent.start_at_login_enabled()
+            try:
+                launch_agent.set_start_at_login(
+                    enabled, backup_dir=self.switcher.backup_dir
+                )
+            except (ClaudeSwitchError, OSError) as e:
+                rumps.alert(
+                    title="claude-swap", message=f"Couldn't change Start at login: {e}"
+                )
+                return
+            self.rebuild_menu()
+
         def on_toggle_autoswitch(self, _sender):
             if self._follow_external_rotation():
                 # An item left from before the daemon: stopped above, redrawn when it can.
@@ -3124,6 +3555,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._start_engine()
             else:
                 self._stop_engine()
+            self.rebuild_menu()
+
+        def on_restart_engine(self, _sender):
+            # The health row's click while auto-switch is enabled but not running.
+            # Under external rotation there is no row and nothing to restart: a
+            # click on a row drawn before the daemon appeared changes nothing
+            # (a flip of the mode marks the menu for its redraw).
+            if self._follow_external_rotation():
+                return
+            self._engine_failure = None
+            self._start_engine()
             self.rebuild_menu()
 
         def _make_threshold(self, pct):

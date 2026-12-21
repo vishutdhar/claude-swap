@@ -190,10 +190,24 @@ _SENTINELS = sorted(
 _DEAD_LOGIN = {json_output.USAGE_RELOGIN_REQUIRED, json_output.USAGE_NO_CREDENTIALS}
 
 
-def _sentinel_panel(sentinel, **kw):
-    """A panel for a sentinel entry, through the snapshot's real display-usage path."""
-    display = menubar._account_display_usage(UsageEntry(sentinel=sentinel))
-    return mp.build_account_panel(_entry(display, **kw), _NOW)
+def _sentinel_panel(sentinel, num=1):
+    """A panel for a sentinel entry, through the snapshot's real path: the
+    adapter's display usage (the note names the slot) and its dead-login set."""
+    from pathlib import Path
+
+    from claude_swap.models import AccountSnapshot, AccountsSnapshot
+
+    raw = AccountsSnapshot(
+        active_number=None,
+        accounts=(AccountSnapshot(
+            number=str(num), email="a@x.com", org_name="", org_uuid="", is_active=False,
+            kind="oauth", switchable=True, usage=UsageEntry(sentinel=sentinel),
+        ),),
+        taken_at=_NOW,
+    )
+    snap = menubar._adapt_snapshot(raw, marker_path=Path("/nonexistent/cswap-hold-marker"))
+    (entry,) = snap["accounts"]
+    return mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
 
 
 def test_every_sentinel_is_classified():
@@ -217,8 +231,10 @@ def test_measured_and_unavailable_rows_are_never_urgent():
 
 
 def test_dead_login_accessibility_label_is_unchanged():
+    # The row's state half, as the text row says it; the remedy is the
+    # menu item's tooltip.
     panel = _sentinel_panel(json_output.USAGE_RELOGIN_REQUIRED, num=2)
-    note = menubar.SENTINEL_NOTES[json_output.USAGE_RELOGIN_REQUIRED]
+    note = menubar.menu_note(menubar.SENTINEL_NOTES[json_output.USAGE_RELOGIN_REQUIRED])
     assert mp.accessibility_label(panel) == f"Account 2, a@x.com. {note}."
 
 
@@ -264,7 +280,7 @@ def test_a_renewed_slot_does_not_keep_painting_its_dead_login(tmp_path):
     def panel():
         snap = menubar._adapt_snapshot(source.take(), marker_path=marker)
         (entry,) = snap["accounts"]
-        return mp.build_account_panel(entry, _NOW)
+        return mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
 
     before = panel()
     assert [r.urgent for r in before.rows] == [True]  # premise: the dead login
@@ -274,6 +290,67 @@ def test_a_renewed_slot_does_not_keep_painting_its_dead_login(tmp_path):
     assert [(r.note, r.urgent) for r in after.rows] == [("usage unavailable", False)]
     assert after.age_text is None
     assert "re-login" not in after.text_label
+
+
+# --- upstream's two notes reach the panels: a rejection and a login that is due ---
+
+def test_a_confirmed_rejection_leads_the_panel_in_red_like_the_text_row():
+    # A refused setup-token probe binds the account until the refusal ends,
+    # however low its windows read: the panel leads with it, as the text row
+    # does, so a rejected account never looks healthy in the bars.
+    usage = {
+        "five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)},
+        "seven_day": {"pct": 10.0, "resets_at": _iso(86400)},
+        "rejected": {"resets_at": _iso(3600 + 5 * 60), "retry_after_s": 3900.0},
+    }
+    rows = mp.window_rows(usage, _NOW, fetched_at=None)
+    first = rows[0]
+    assert (first.state, first.urgent, first.note) == ("unknown", True, "rejected (!) (1h 5m)")
+    assert [r.label for r in rows[1:]] == ["5h", "7d"]  # the windows still show below
+    text = menubar.usage_summary(usage, _NOW)
+    assert text.startswith(first.note + " \u00b7 ")  # the same words as the text row
+    panel = mp.build_account_panel(_entry(usage, num=2), _NOW)
+    assert "rejected (!) (1h 5m)" in mp.accessibility_label(panel)
+
+
+def test_a_rejection_without_an_end_time_still_leads_the_panel():
+    usage = {"five_hour": {"pct": 5.0}, "rejected": {"resets_at": None, "retry_after_s": None}}
+    first = mp.window_rows(usage, _NOW, fetched_at=None)[0]
+    assert (first.state, first.urgent, first.note) == ("unknown", True, "rejected (!)")
+    assert menubar.usage_summary(usage, _NOW).startswith(first.note + " \u00b7 ")
+
+
+def _due(usage, expires_in_s, quarantined=False):
+    """A snapshot row with upstream's two login fields (9 and 10)."""
+    return _entry(usage, num=3) + (_NOW + expires_in_s, quarantined)
+
+
+def test_a_login_due_within_a_week_ends_the_panel_in_the_secondary_colour():
+    usage = {"five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)}}
+    panel = mp.build_account_panel(_due(usage, 5 * 86400 + 12 * 3600), _NOW)
+    last = panel.rows[-1]
+    assert (last.state, last.urgent, last.note) == ("unknown", False, "re-login in 5d 12h")
+    assert [r.label for r in panel.rows[:-1]] == ["5h"]
+    assert panel.text_label.endswith(" \u00b7 re-login in 5d 12h")  # as the text row
+    assert mp.accessibility_label(panel).endswith("re-login in 5d 12h.")
+
+
+def test_no_login_row_when_the_login_is_not_due_unknown_or_quarantined():
+    usage = {"five_hour": {"pct": 5.0, "resets_at": _iso(2 * 3600)}}
+    for entry in (
+        _entry(usage, num=3),  # a row without the two fields
+        _entry(usage, num=3) + (None, False),  # no stamp
+        _due(usage, 30 * 86400),  # further out than a week
+        _due(usage, 3600, quarantined=True),  # the sentinel already says it
+    ):
+        panel = mp.build_account_panel(entry, _NOW)
+        assert [r.label for r in panel.rows] == ["5h"]
+        assert "re-login" not in mp.accessibility_label(panel)
+
+
+def test_no_rejected_row_without_a_rejection():
+    usage = {"five_hour": {"pct": 5.0}, "rejected": None}
+    assert [r.label for r in mp.window_rows(usage, _NOW, None)] == ["5h"]
 
 
 def test_none_and_empty_usage_read_usage_unavailable():
@@ -329,6 +406,56 @@ def test_window_rolled_to_zero_shows_zero_and_no_stale_tick():
         # nothing about the new one, so there is no tick at all.
         assert row.pace_fraction is None
         assert row.ahead is False
+
+
+# --- a passed weekly window: the panels roll it forward, every other view says "?" ---
+#
+# The roll-forward helper is the panels' own (``menubar_panel``): the text
+# rows, the title and the command line views print "?" for a window whose
+# reset has passed. The two rules differ only between a reset and the next
+# reading.
+
+def test_rolled_weekly_window_advances_passed_reset():
+    w = {"pct": 95.0, "resets_at": _iso(-3 * 86400), "countdown": "stale", "clock": "old"}
+    rolled = mp._rolled_weekly_window(w, _NOW)
+    assert rolled["pct"] == 0.0  # the window objectively rolled over
+    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
+    assert "countdown" not in rolled and "clock" not in rolled  # stale strings dropped
+
+
+def test_rolled_weekly_window_advances_multiple_missed_weeks():
+    w = {"pct": 80.0, "resets_at": _iso(-10 * 86400)}  # two boundaries crossed
+    rolled = mp._rolled_weekly_window(w, _NOW)
+    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
+
+
+def test_rolled_weekly_window_leaves_future_or_unknown_untouched():
+    future = {"pct": 42.0, "resets_at": _iso(2 * 86400)}
+    assert mp._rolled_weekly_window(future, _NOW) is future
+    no_reset = {"pct": 42.0}
+    assert mp._rolled_weekly_window(no_reset, _NOW) is no_reset
+    assert mp._rolled_weekly_window(None, _NOW) is None
+
+
+def test_the_roll_forward_lives_in_the_panel_module_only():
+    # An upstream edit of menubar.py cannot delete what the panels use.
+    assert not hasattr(menubar, "_rolled_weekly_window")
+    assert mp.WEEKLY_PERIOD_S == 7 * 86400
+
+
+def test_a_passed_weekly_window_is_zero_in_the_panel_and_unknown_in_the_text_row_and_title():
+    usage = {
+        "five_hour": {"pct": 10.0, "resets_at": _iso(3600)},
+        "seven_day": {"pct": 95.0, "resets_at": _iso(-3 * 86400)},
+    }
+    fetched_at = _NOW - 4 * 86400
+    panel = mp.build_account_panel(_entry(usage, active=True, fetched_at=fetched_at), _NOW)
+    (seven,) = [r for r in panel.rows if r.label == "7d"]
+    assert (seven.pct_text, seven.state, seven.pace_fraction) == ("0%", "ok", None)
+    row = menubar.format_account_label(1, "a@x.com", usage, _NOW, fetched_at=fetched_at)
+    assert "7d ?" in row and "95%" not in row
+    settings = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
+    assert menubar.format_title("a@x.com", usage, settings, _NOW) == "\u21c4 10% \u00b7 ?"
 
 
 def test_unrolled_window_keeps_its_tick_and_ahead_flag():

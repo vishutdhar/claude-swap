@@ -1,15 +1,23 @@
 """The capture script writes only into the Codex captures folder.
 
 ``render_codex_captures`` is a helper, not a test, so pytest does not
-collect it; these tests import it and pin where it may write. Every case
-runs against a stand-in captures folder under ``tmp_path``, and every
-refusal happens before anything is drawn.
+collect it; these tests import it and pin where it may write and what its
+scenes show. Every write case runs against a stand-in captures folder under
+``tmp_path``, and every refusal happens before anything is drawn. The scene
+cases read the panels a scene builds and draw nothing.
 """
 
 from __future__ import annotations
 
+import builtins
+import io
+import os
+import re
+import threading
+
 import pytest
 
+from claude_swap import menubar
 from tests import render_codex_captures as captures
 
 
@@ -99,3 +107,164 @@ def test_codex_states_scene_shows_nothing_left_as_no_pill():
     badges = [(p.badge_text, p.badge_state) for p in states()]
     assert badges[:3] == [("UR 2", "ok"), (None, "ok"), ("UR ?", "unknown")]
     assert all(state != "over" for _text, state in badges)  # no red pill in any scene
+
+
+# --- the four account states ---------------------------------------------------------
+
+
+REFUSED = (
+    (builtins, "open"), (io, "open"), (os, "open"), (os, "stat"),
+    (os, "lstat"), (os, "scandir"), (os, "listdir"), (os, "readlink"),
+)
+
+
+@pytest.fixture
+def scene(monkeypatch):
+    """Builds a registered scene's panels with these calls refused:
+    ``builtins.open``, ``io.open``, ``os.open``, ``os.stat``, ``os.lstat``,
+    ``os.scandir``, ``os.listdir`` and ``os.readlink``.
+
+    A scene is made of typed values. One that goes to a file shows whatever
+    the machine it runs on holds: it fails here, at the call and before
+    anything is read. This is a tripwire for the calls by which Python code
+    opens or looks at a file, not a proof against every system call.
+    """
+    here = threading.get_ident()
+
+    def refusing(name, real):
+        def call(*args, **kwargs):
+            if threading.get_ident() != here:  # a thread some other test left running
+                return real(*args, **kwargs)
+            # For the message alone: open names it file, the os calls path.
+            path = args[0] if args else kwargs.get("file", kwargs.get("path"))
+            pytest.fail(f"the scene went to the file system: {name}({str(path)!r})")
+
+        return call
+
+    def build(name):
+        assert name in captures.SCENES, f"{name} is not registered"
+        panels, highlighted = captures.SCENES[name]
+        assert highlighted is False
+        with monkeypatch.context() as patched:
+            for module, function in REFUSED:
+                patched.setattr(
+                    module, function, refusing(f"{module.__name__}.{function}", getattr(module, function))
+                )
+            return panels()
+
+    return build
+
+
+def _rows(panel):
+    return [(row.label, row.pct_text, row.note, row.urgent) for row in panel.rows]
+
+
+# A scene for each refused call, making that call and no other. Typed here, not
+# taken from REFUSED: a call that leaves the list fails its control. Each looks
+# its function up when it runs, so it meets the refusal and not the real one.
+CONTROLS = {
+    "builtins.open": lambda at: open(at["file"], "rb"),
+    "io.open": lambda at: io.open(at["file"], "rb"),
+    "os.open": lambda at: os.open(at["file"], os.O_RDONLY),
+    "os.stat": lambda at: os.stat(at["file"]),
+    "os.lstat": lambda at: os.lstat(at["file"]),
+    "os.scandir": lambda at: os.scandir(at["folder"]),
+    "os.listdir": lambda at: os.listdir(at["folder"]),
+    "os.readlink": lambda at: os.readlink(at["link"]),
+}
+
+
+@pytest.mark.parametrize("call", CONTROLS)
+def test_a_scene_that_makes_a_refused_call_fails(scene, monkeypatch, tmp_path, call):
+    # The control for the four tests below. What the call asks for is there,
+    # so without the refusal it would answer and the scene would build.
+    at = {"folder": tmp_path, "file": tmp_path / "file", "link": tmp_path / "link"}
+    at["file"].write_text("typed")
+    at["link"].symlink_to(at["file"])
+    monkeypatch.setitem(captures.SCENES, "control", (lambda: CONTROLS[call](at), False))
+    with pytest.raises(pytest.fail.Exception, match=re.escape(f"went to the file system: {call}(")):
+        scene("control")
+
+
+def test_every_refused_call_has_a_control():
+    assert {f"{module.__name__}.{function}" for module, function in REFUSED} == set(CONTROLS)
+
+
+def test_a_scene_that_reads_the_hold_marker_fails(scene, monkeypatch, tmp_path):
+    # The marker read the four tests below must not make is refused, whether
+    # the marker is there or not.
+    marker = tmp_path / "marker"
+    monkeypatch.setitem(captures.SCENES, "reads", (lambda: menubar.read_hold_marker(marker), False))
+    for present in (False, True):
+        if present:
+            marker.write_text("2:second@example.com")
+        with pytest.raises(pytest.fail.Exception, match="went to the file system"):
+            scene("reads")
+
+
+def test_a_scene_that_names_its_file_by_keyword_fails_too(scene, monkeypatch, tmp_path):
+    monkeypatch.setitem(captures.SCENES, "opens", (lambda: open(file=tmp_path / "typed"), False))
+    monkeypatch.setitem(captures.SCENES, "stats", (lambda: os.stat(path=tmp_path / "typed"), False))
+    for name in ("opens", "stats"):
+        with pytest.raises(pytest.fail.Exception, match="went to the file system: .*typed"):
+            scene(name)
+
+
+def test_another_threads_file_call_reaches_the_real_function_while_a_scene_builds(
+    scene, monkeypatch, tmp_path
+):
+    # The replacements are seen by the whole process. A thread that is not
+    # building the scene gets the real function, its arguments untouched:
+    # open's own keyword for the file included.
+    there = tmp_path / "there"
+    there.write_bytes(b"typed")
+    got = []
+
+    def reads():
+        for opener in (open, io.open):  # looked up here, while they are replaced
+            try:
+                with opener(file=there, mode="rb") as file:
+                    got.append(file.read())
+            except BaseException as error:
+                got.append(error)
+
+    def builds():
+        other = threading.Thread(target=reads, daemon=True)
+        other.start()
+        other.join(10)
+        return []
+
+    monkeypatch.setitem(captures.SCENES, "beside", (builds, False))
+    assert scene("beside") == []
+    assert got == [b"typed", b"typed"]
+
+
+def test_held_and_paused_scene_shows_the_guards_hold_beside_the_owners_pause(scene):
+    held, paused = scene("claude-held-paused")
+    assert (held.num, held.disabled, held.state_words) == ("2", True, ("held · 28m",))
+    (spoken,) = held.spoken_states
+    assert spoken.startswith("held by the rotation guard until ")  # then a clock time, in local time
+    assert (paused.num, paused.disabled, paused.state_words) == ("3", True, ("paused",))
+    assert paused.spoken_states == ("paused",)
+
+
+def test_rejected_scene_leads_with_the_red_rejection(scene):
+    (panel,) = scene("claude-rejected")
+    assert (panel.num, panel.state_words) == ("1", ("active",))
+    assert _rows(panel) == [
+        ("", "", "rejected (!) (1h 5m)", True), ("5h", "5%", "", False), ("7d", "10%", "", False),
+    ]
+
+
+def test_login_due_scene_ends_with_the_time_left(scene):
+    (panel,) = scene("claude-login-due")
+    assert (panel.num, panel.state_words) == ("4", ())
+    assert _rows(panel) == [
+        ("5h", "20%", "", False), ("7d", "35%", "", False), ("", "", "re-login in 5d 12h", False),
+    ]
+
+
+def test_login_dead_scene_is_the_red_note_alone(scene):
+    (panel,) = scene("claude-login-dead")
+    assert (panel.num, panel.state_words) == ("5", ())
+    assert _rows(panel) == [("", "", "re-login needed", True)]
