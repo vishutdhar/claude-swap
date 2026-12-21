@@ -1358,15 +1358,17 @@ def request_limit_resets(access_token: str) -> dict | None:
     ``"surface"`` refusal: then the server did not judge this client's
     grants at all, which says nothing about whether the account has one.
     Failures are logged at debug level, without the token. Never raises.
+    The token goes out as every token request's does (:func:`bearer_request`,
+    :func:`open_no_redirect`): a redirect is a failed read, and the address
+    it names is never asked.
     """
     try:
         headers = {
-            "Authorization": f"Bearer {access_token}",
             "anthropic-beta": OAUTH_BETA_HEADER,
             "User-Agent": claude_code_user_agent(),
         }
-        req = urllib.request.Request(LIMIT_RESETS_URL, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        req = bearer_request(LIMIT_RESETS_URL, access_token, headers)
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except Exception as e:
         kind, _retry_after = _classify_usage_error(e)

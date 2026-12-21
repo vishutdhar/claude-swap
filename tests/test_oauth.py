@@ -3126,6 +3126,29 @@ class TestClaudeCodeVersion:
 
 
 @pytest.mark.no_limit_resets_fake
+class TestLimitResetsReadFollowsNoRedirect:
+    """The resets read carries the token; like every token request of the
+    tool it goes to the address asked for and nowhere else."""
+
+    @pytest.mark.parametrize("status", [301, 302, 307, 308])
+    def test_a_redirect_is_a_failed_read_and_nothing_reaches_its_target(
+        self, real_open_no_redirect, monkeypatch, status
+    ):
+        import urllib.request
+
+        monkeypatch.setattr(oauth, "claude_code_user_agent", lambda: "claude-cli/2.1.316 (external, cli)")
+        # urllib's own opener, as a plain urlopen would use it outside tests
+        # (the suite stands a guard in for urlopen), minus any proxy.
+        stock = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: stock.open(req, timeout=timeout))
+        elsewhere = (200, json.dumps({"cedar_ember": _cedar([_grant()])}).encode())
+        with _redirecting_pair(status, elsewhere) as (url, received):
+            monkeypatch.setattr(oauth, "LIMIT_RESETS_URL", url)
+            assert oauth.request_limit_resets("tok-123") is None
+        assert received == {"first": ["Bearer tok-123"], "elsewhere": []}
+
+
+@pytest.mark.no_limit_resets_fake
 class TestRequestLimitResets:
     """``request_limit_resets``: the one call that carries Claude Code's User-Agent."""
 
