@@ -47,6 +47,7 @@ class FileLock:
         self._lock_file = open(self.lock_path, "w")
 
         start = time.monotonic()
+        deadline = start + timeout
         while True:
             try:
                 if sys.platform == "win32":
@@ -62,7 +63,10 @@ class FileLock:
                     self._lock_file.close()
                     self._lock_file = None
                     return False
-                time.sleep(0.1)
+                # Clamped to the remaining budget, so `timeout` bounds the
+                # call: the deadline check above cannot fire while a full
+                # sleep is still running past it.
+                time.sleep(max(0.0, min(0.1, deadline - time.monotonic())))
 
     def holds_path(self) -> bool:
         """Whether the lock held is on the file at ``lock_path`` now.

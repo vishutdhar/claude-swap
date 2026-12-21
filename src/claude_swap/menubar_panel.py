@@ -27,7 +27,7 @@ from claude_swap.menubar import (
     GuardHold,
     _countdown_until,
     _live_countdown,
-    _rolled_weekly_window,
+    _resets_at_ts,
     account_identity,
     format_account_label,
     guard_hold,
@@ -213,6 +213,37 @@ def _row(label: str, window: dict, pct: float, now: float, pace_result=None) -> 
         note="",
         ahead=bool(pace_result is not None and pace_result.ahead and state != "over"),
     )
+
+
+WEEKLY_PERIOD_S = 7 * 86400  # weekly limits reset on a fixed 7-day cadence
+
+
+def _rolled_weekly_window(window: dict | None, now: float) -> dict | None:
+    """A weekly window with a passed reset advanced to its next 7-day boundary.
+
+    The panels' rule, not the text rows': the title, the text rows and the
+    command line views print "?" for a window whose reset has passed
+    (``oauth.window_reset_passed``), while a panel draws it as the reset it
+    is. Weekly limits reset on a fixed cadence, so once the stored
+    ``resets_at`` is in the past the window has rolled over and the stored
+    pct belongs to a window that no longer exists. The copy says so (``pct``
+    0, ``resets_at`` advanced to the next future boundary) from the schedule
+    alone, without waiting for a fresh read. Missing, future and unparseable
+    windows are returned unchanged.
+    """
+    if not isinstance(window, dict):
+        return window
+    ts = _resets_at_ts(window)
+    if ts == float("inf") or ts > now:
+        return window
+    missed = int((now - ts) // WEEKLY_PERIOD_S) + 1
+    new_ts = ts + missed * WEEKLY_PERIOD_S
+    rolled = dict(window)
+    rolled["pct"] = 0.0
+    rolled["resets_at"] = datetime.fromtimestamp(new_ts, tz=timezone.utc).isoformat()
+    rolled.pop("countdown", None)  # recomputed live from the rolled resets_at
+    rolled.pop("clock", None)
+    return rolled
 
 
 def _weekly(window, now: float, fetched_at: float | None):
