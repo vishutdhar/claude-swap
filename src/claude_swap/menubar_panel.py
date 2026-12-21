@@ -102,9 +102,12 @@ class WindowRow:
     ``unknown`` row has no bar; its ``note`` carries the text to show instead.
     Every other row's ``note`` is empty: an over-limit window shows as a red
     percent, and its spoken label says "over limit". ``urgent`` marks an
-    unknown row for a dead login, which only the user can fix: decided by
-    the slot's sentinel (``json_output.DEAD_LOGIN_SENTINELS``, read into the
-    snapshot's ``dead_logins``), never by the note's wording.
+    unknown row that is drawn in red, for one of two states: a dead login,
+    which only the user can fix, or a confirmed quota rejection, which holds
+    the account until it ends. The first is decided by the slot's sentinel
+    (``json_output.DEAD_LOGIN_SENTINELS``, read into the snapshot's
+    ``dead_logins``) and the second by the reading's ``rejected`` entry,
+    never by the note's wording.
     """
 
     label: str
