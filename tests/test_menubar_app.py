@@ -3226,3 +3226,36 @@ def test_a_failed_dashboard_open_is_one_notification_on_the_next_sync_tick(app, 
     assert notes == [("claude-swap", "Could not open dashboard", "Terminal said no")]
     app.on_sync_tick(None)
     assert len(notes) == 1  # taken once, not repeated on every tick
+
+
+# --- a dead login's panel row is urgent by its sentinel (upstream's numbered note) ----
+
+def _adapted_with(sentinel, tmp_path):
+    """The menu's own adapter over one slot (number 3) in ``sentinel``."""
+    from claude_swap.models import AccountSnapshot, AccountsSnapshot
+    from claude_swap.usage_store import UsageEntry
+
+    raw = AccountsSnapshot(
+        active_number=None,
+        accounts=(AccountSnapshot(
+            number="3", email="c@x.com", org_name="", org_uuid="", is_active=False,
+            kind="oauth", switchable=True, usage=UsageEntry(sentinel=sentinel),
+        ),),
+        taken_at=time.time(),
+    )
+    return menubar._adapt_snapshot(raw, marker_path=tmp_path / "no-marker")
+
+
+@pytest.mark.parametrize("sentinel, urgent", [
+    ("re-login needed", True),
+    ("no credentials", True),
+    ("token expired", False),
+])
+def test_a_dead_login_row_is_urgent_by_its_sentinel_with_the_slot_number(app, tmp_path, sentinel, urgent):
+    snap = _adapted_with(sentinel, tmp_path)
+    (display,) = [entry[3] for entry in snap["accounts"]]
+    if sentinel == "re-login needed":
+        assert display.endswith(" 3")  # premise: the note names the slot
+    ((_num, panel),) = app._panels_for(snap, None, time.time())
+    (row,) = panel.rows
+    assert (row.note, row.urgent) == (menubar.menu_note(display), urgent)

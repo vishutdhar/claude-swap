@@ -21,7 +21,6 @@ from datetime import datetime, timezone
 
 from claude_swap import oauth, pace
 from claude_swap.codex_usage import CodexState, CodexWindow, ur_badge
-from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.menubar import (
     CODEX_NAME,
     GuardHold,
@@ -33,8 +32,8 @@ from claude_swap.menubar import (
     guard_hold,
     limit_resets_badge,
     limit_resets_spoken,
+    menu_note,
     out_of_rotation_word,
-    sentinel_note,
 )
 from claude_swap.tui.data import format_duration
 from claude_swap.tui.theme import CRIT_PCT, LIMIT_PCT, WARN_PCT
@@ -80,12 +79,6 @@ RESET_DONE = "reset"  # a Codex window whose reset time has passed
 # never a red zero.
 BADGE_STATES = ("ok", "unknown")
 
-# A dead login (``json_output.DEAD_LOGIN_SENTINELS``): only the user can fix
-# it, so its row is urgent. The panel is handed the sentinel's display text,
-# not the sentinel, so these are that text, made by the same helper the
-# snapshot uses.
-DEAD_LOGIN_NOTES = frozenset(sentinel_note(s) for s in DEAD_LOGIN_SENTINELS)
-
 STATES = ("ok", "warn", "crit", "over", "unknown")
 
 
@@ -103,7 +96,9 @@ class WindowRow:
     ``unknown`` row has no bar; its ``note`` carries the text to show instead.
     Every other row's ``note`` is empty: an over-limit window shows as a red
     percent, and its spoken label says "over limit". ``urgent`` marks an
-    unknown row whose note is a dead login (``DEAD_LOGIN_NOTES``).
+    unknown row for a dead login, which only the user can fix: decided by
+    the slot's sentinel (``json_output.DEAD_LOGIN_SENTINELS``, read into the
+    snapshot's ``dead_logins``), never by the note's wording.
     """
 
     label: str
@@ -262,17 +257,21 @@ def _unknown(note: str, urgent: bool = False) -> WindowRow:
     return WindowRow("", 0.0, "", "", "unknown", None, note, urgent=urgent)
 
 
-def window_rows(usage, now: float, fetched_at: float | None) -> list[WindowRow]:
+def window_rows(
+    usage, now: float, fetched_at: float | None, urgent: bool = False
+) -> list[WindowRow]:
     """Bar rows for one account's display usage, in the text row's order.
 
     5h, 7d, each named per-model window, then spend. A sentinel string (the
     text row's note for an expired token and the like) becomes one ``unknown``
-    row with that wording; no usable window at all reads "usage unavailable".
+    row with its state half (``menubar.menu_note``, the text row's wording),
+    ``urgent`` when the slot's login is dead; no usable window at all reads
+    "usage unavailable".
     Weekly windows are rolled forward past a passed reset and paced against
     the rolled window, exactly as ``menubar.usage_summary`` does.
     """
     if isinstance(usage, str):
-        return [_unknown(usage, urgent=usage in DEAD_LOGIN_NOTES)]
+        return [_unknown(menu_note(usage), urgent=urgent)]
     if not isinstance(usage, dict):
         return [_unknown(UNAVAILABLE)]
     rows: list[WindowRow] = []
@@ -315,7 +314,9 @@ def _spoken_out_of_rotation(hold: GuardHold | None, now: float) -> str:
     return f"held by the rotation guard until {clock}"
 
 
-def build_account_panel(entry: tuple, now: float, names_only: bool = False, holds=None) -> AccountPanel:
+def build_account_panel(
+    entry: tuple, now: float, names_only: bool = False, holds=None, dead_logins=None
+) -> AccountPanel:
     """Panel model for one snapshot account row.
 
     ``entry`` is ``(num, email, is_active, display_usage, last_good, alias,
@@ -325,7 +326,9 @@ def build_account_panel(entry: tuple, now: float, names_only: bool = False, hold
     an aliased account's email is hidden, an account without an alias keeps it.
     ``holds`` is the snapshot's read of the rotation guard's marker
     (``snap["holds"]``): a disabled account it holds is "held", any other
-    disabled account "paused", as in the text row.
+    disabled account "paused", as in the text row. ``dead_logins`` is the
+    snapshot's set of slots whose login is dead (``snap["dead_logins"]``):
+    such a slot's note row is urgent.
     """
     # Fields past the eighth are for other readers; a wider row still builds.
     num, email, is_active, display, _last_good, alias, disabled, fetched_at, *_extra = entry
@@ -351,7 +354,7 @@ def build_account_panel(entry: tuple, now: float, names_only: bool = False, hold
         state_words=tuple(words),
         spoken_states=tuple(spoken),
         age_text=age_text(fetched_at, now),
-        rows=tuple(window_rows(display, now, fetched_at)),
+        rows=tuple(window_rows(display, now, fetched_at, urgent=num in (dead_logins or ()))),
         text_label=format_account_label(
             num, email, display, now, alias=alias, disabled=disabled,
             fetched_at=fetched_at, names_only=names_only, holds=holds,

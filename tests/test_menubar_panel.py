@@ -190,10 +190,24 @@ _SENTINELS = sorted(
 _DEAD_LOGIN = {json_output.USAGE_RELOGIN_REQUIRED, json_output.USAGE_NO_CREDENTIALS}
 
 
-def _sentinel_panel(sentinel, **kw):
-    """A panel for a sentinel entry, through the snapshot's real display-usage path."""
-    display = menubar._account_display_usage(UsageEntry(sentinel=sentinel))
-    return mp.build_account_panel(_entry(display, **kw), _NOW)
+def _sentinel_panel(sentinel, num=1):
+    """A panel for a sentinel entry, through the snapshot's real path: the
+    adapter's display usage (the note names the slot) and its dead-login set."""
+    from pathlib import Path
+
+    from claude_swap.models import AccountSnapshot, AccountsSnapshot
+
+    raw = AccountsSnapshot(
+        active_number=None,
+        accounts=(AccountSnapshot(
+            number=str(num), email="a@x.com", org_name="", org_uuid="", is_active=False,
+            kind="oauth", switchable=True, usage=UsageEntry(sentinel=sentinel),
+        ),),
+        taken_at=_NOW,
+    )
+    snap = menubar._adapt_snapshot(raw, marker_path=Path("/nonexistent/cswap-hold-marker"))
+    (entry,) = snap["accounts"]
+    return mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
 
 
 def test_every_sentinel_is_classified():
@@ -217,8 +231,10 @@ def test_measured_and_unavailable_rows_are_never_urgent():
 
 
 def test_dead_login_accessibility_label_is_unchanged():
+    # The row's state half, as the text row says it; the remedy is the
+    # menu item's tooltip.
     panel = _sentinel_panel(json_output.USAGE_RELOGIN_REQUIRED, num=2)
-    note = menubar.SENTINEL_NOTES[json_output.USAGE_RELOGIN_REQUIRED]
+    note = menubar.menu_note(menubar.SENTINEL_NOTES[json_output.USAGE_RELOGIN_REQUIRED])
     assert mp.accessibility_label(panel) == f"Account 2, a@x.com. {note}."
 
 
@@ -264,7 +280,7 @@ def test_a_renewed_slot_does_not_keep_painting_its_dead_login(tmp_path):
     def panel():
         snap = menubar._adapt_snapshot(source.take(), marker_path=marker)
         (entry,) = snap["accounts"]
-        return mp.build_account_panel(entry, _NOW)
+        return mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
 
     before = panel()
     assert [r.urgent for r in before.rows] == [True]  # premise: the dead login

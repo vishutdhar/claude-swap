@@ -45,6 +45,7 @@ from claude_swap.fsutil import atomic_write_text
 from claude_swap.locking import FileLock
 from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
+from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
 
 ICON = "⇄"
@@ -1265,6 +1266,7 @@ EMPTY_SNAPSHOT: dict = {
     "active_alias": None,
     "orgs": {},  # account number -> organization uuid ("" = personal)
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
+    "dead_logins": frozenset(),  # numbers of the slots whose login is dead
 }
 
 
@@ -1273,7 +1275,7 @@ def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
     "active_email": str | None, "active_usage": dict | str | None,
-    "active_alias": str | None, "holds": ...}``. The snapshot itself is
+    "active_alias": str | None, "holds": ..., "dead_logins": ...}``. The snapshot itself is
     produced by ``SnapshotSource`` (the paced read path), so this fetches
     nothing; its one read is the rotation guard's small hold marker
     (``read_hold_marker``, at ``marker_path``), taken here once per snapshot
@@ -1318,6 +1320,11 @@ def _adapt_snapshot(snap, marker_path: Path | None = None) -> dict:
         "active_alias": active_alias,
         "orgs": orgs,
         "holds": read_hold_marker(marker_path),
+        # Slots only the user can fix, by their sentinel: the note names the
+        # slot ("re-login needed ... cswap login 3"), so its text is no key.
+        "dead_logins": frozenset(
+            acc.number for acc in snap.accounts if acc.usage.sentinel in DEAD_LOGIN_SENTINELS
+        ),
     }
 
 
@@ -2333,8 +2340,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
             names_only = self.settings.show_names_only
             holds = snap.get("holds")
+            dead_logins = snap.get("dead_logins")
             keyed = [
-                (entry[0], build_account_panel(entry, now, names_only=names_only, holds=holds))
+                (
+                    entry[0],
+                    build_account_panel(
+                        entry, now, names_only=names_only, holds=holds, dead_logins=dead_logins
+                    ),
+                )
                 for entry in snap["accounts"]
             ]
             if codex is not None:
