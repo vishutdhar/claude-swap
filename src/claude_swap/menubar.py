@@ -2993,23 +2993,23 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
             if self._external_rotation:
                 # The daemon does the switching; a toggle or a threshold here
-                # would describe nothing that runs. A statement, not a control.
+                # would describe nothing that runs. A statement, not a control,
+                # in their place; the rest of Settings stays.
                 menu.add(rumps.MenuItem(
                     external_rotation_text(self.settings.external_rotation_summary), callback=None
                 ))
-                return menu
+            else:
+                auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
+                auto_item.state = 1 if self.settings.auto_switch_enabled else 0
+                menu.add(auto_item)
 
-            auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
-            auto_item.state = 1 if self.settings.auto_switch_enabled else 0
-            menu.add(auto_item)
-
-            threshold_menu = rumps.MenuItem("Auto-switch threshold")
-            current = self._threshold()
-            for pct in AUTO_THRESHOLD_CHOICES:
-                ch = rumps.MenuItem(f"{pct}%", callback=self._make_threshold(pct))
-                ch.state = 1 if current == pct else 0
-                threshold_menu.add(ch)
-            menu.add(threshold_menu)
+                threshold_menu = rumps.MenuItem("Auto-switch threshold")
+                current = self._threshold()
+                for pct in AUTO_THRESHOLD_CHOICES:
+                    ch = rumps.MenuItem(f"{pct}%", callback=self._make_threshold(pct))
+                    ch.state = 1 if current == pct else 0
+                    threshold_menu.add(ch)
+                menu.add(threshold_menu)
 
             menu.add(None)
             # Checked = the plist sits in ~/Library/LaunchAgents, where launchd

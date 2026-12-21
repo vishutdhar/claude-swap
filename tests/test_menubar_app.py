@@ -2724,6 +2724,7 @@ _NORMAL_SETTINGS = [
     "Show account name in menu bar", "Title percentage", "Show model limits in title",
     "Show usage bars", "Show names only", "Show Codex", "Codex in title", "Refresh interval",
     "Auto-switch accounts", "Auto-switch threshold",
+    "", "Start at login",  # upstream's separator and login item
 ]
 
 
@@ -2785,6 +2786,12 @@ def _settings_item(app, title):
     return next(i for i in _submenu(app, "Settings").itemArray() if i.title() == title)
 
 
+def _rotation_line(app):
+    """The Settings line where the auto-switch items stand in normal mode."""
+    titles = _settings_titles(app)
+    return titles[titles.index("Refresh interval") + 1]
+
+
 def _running(app):
     return app._engine is not None and not app._engine.stopped.is_set()
 
@@ -2814,7 +2821,14 @@ def test_settings_menu_names_the_daemon_instead_of_the_auto_switch_items(rotatio
     rotation.plist.write_text("x", encoding="utf-8")
     app = rotation(external_rotation_label=_LABEL, external_rotation_summary="cswap auto at 99.9%")
     app.rebuild_menu()
-    assert _settings_titles(app) == [*_NORMAL_SETTINGS[:-2], "Rotation: cswap auto at 99.9%"]
+    # Written out, not derived from the normal list: the Rotation line takes
+    # the two auto-switch items' place, and Start at login stays.
+    assert _settings_titles(app) == [
+        "Show account name in menu bar", "Title percentage", "Show model limits in title",
+        "Show usage bars", "Show names only", "Show Codex", "Codex in title", "Refresh interval",
+        "Rotation: cswap auto at 99.9%",
+        "", "Start at login",
+    ]
     item = _settings_item(app, "Rotation: cswap auto at 99.9%")
     assert item.action() is None  # a statement, not a control
     assert item.submenu() is None
@@ -2824,7 +2838,7 @@ def test_settings_menu_names_an_unnamed_daemon(rotation):
     rotation.plist.write_text("x", encoding="utf-8")
     app = rotation(external_rotation_label=_LABEL, external_rotation_summary="  \n ")
     app.rebuild_menu()
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_engine_never_starts_at_launch_under_the_daemon(rotation):
@@ -2849,7 +2863,7 @@ def test_engine_stops_when_the_daemon_appears_and_returns_when_it_goes(rotation)
     rotation.plist.write_text("x", encoding="utf-8")
     app.rebuild_menu()
     assert first.stopped.is_set() and app._engine is None
-    assert _settings_titles(app)[-1] == "Rotation: d"
+    assert _rotation_line(app) == "Rotation: d"
     app.rebuild_menu()  # still there: nothing starts
     assert len(_FakeEngine.made) == 1
     assert rotation.settings_file.read_bytes() == before  # the file is never rewritten
@@ -2887,7 +2901,7 @@ def test_restart_paths_never_start_the_engine_under_the_daemon(rotation, monkeyp
     assert load_settings(app.switcher.backup_dir).threshold == threshold_before
     assert app.settings.auto_switch_enabled is True
     assert rotation.settings_file.read_bytes() == file_before
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_rebuild_under_the_daemon_runs_no_process(rotation, monkeypatch):
@@ -2902,7 +2916,7 @@ def test_rebuild_under_the_daemon_runs_no_process(rotation, monkeypatch):
     for name in ("run", "Popen", "check_output", "call", "check_call"):
         monkeypatch.setattr(subprocess, name, refuse)
     app.rebuild_menu()
-    assert _settings_titles(app)[-1] == "Rotation: external daemon"
+    assert _rotation_line(app) == "Rotation: external daemon"
 
 
 def test_engine_stops_on_the_sync_tick_while_the_menu_is_open(rotation):
@@ -2916,7 +2930,7 @@ def test_engine_stops_on_the_sync_tick_while_the_menu_is_open(rotation):
     assert _settings_titles(app) == _NORMAL_SETTINGS  # the redraw waits for the close
     _close(app)
     app.on_sync_tick(None)
-    assert _settings_titles(app)[-1] == "Rotation: d"
+    assert _rotation_line(app) == "Rotation: d"
 
 
 def test_sync_tick_brings_the_engine_back_when_the_daemon_goes(rotation):
