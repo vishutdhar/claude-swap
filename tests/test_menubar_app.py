@@ -3321,3 +3321,36 @@ def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotatio
     assert app._health_attention is True and app.title.startswith("\u26a0")
     app.on_restart_engine(None)
     assert _running(app) and _top_titles(app)[0].startswith("Auto-switch running")
+
+
+# --- the whole top-level menu, in both modes ------------------------------------------
+
+_TOP_TAIL = [
+    "", "Open dashboard\u2026",
+    "", "Rotate to next", "Switch to best", "Next available",
+    "", "Add account", "Pause / resume account", "Rename account", "Remove account",
+    "Refresh current credentials", "Switch history",
+    "", "Refresh now", "Settings", "Quit",
+]
+
+
+def test_the_top_level_order_in_normal_mode(rotation):
+    app = rotation(external_rotation_label=_LABEL)  # named, but its plist is absent
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com"))
+    app.rebuild_menu()
+    titles = _top_titles(app)
+    # The health row first, then the accounts; Refresh now kept off Quit.
+    assert titles[0].startswith("Auto-switch off")
+    assert [t.split("  ", 1)[0] for t in titles[2:4]] == ["1", "2"]
+    assert titles[1:2] + titles[4:] == [""] + _TOP_TAIL
+
+
+def test_the_top_level_order_under_external_rotation(rotation):
+    rotation.plist.write_text("x", encoding="utf-8")
+    app = rotation(auto_switch_enabled=True, external_rotation_label=_LABEL)
+    app.snapshot = _snap(_entry("1", "a@x.com", active=True), _entry("2", "b@x.com"))
+    app.rebuild_menu()
+    titles = _top_titles(app)
+    # No health row: the accounts lead.
+    assert [t.split("  ", 1)[0] for t in titles[:2]] == ["1", "2"]
+    assert titles[2:] == _TOP_TAIL
