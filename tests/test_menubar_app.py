@@ -1572,6 +1572,7 @@ class _Source:
     def __init__(self, *answers, gate=None):
         self.answers = list(answers)
         self.takes = []
+        self.plan_refreshes = 0
         self.gate = gate  # held by the first take, as a slow read would be
 
     def take(self, **kw):
@@ -1582,6 +1583,10 @@ class _Source:
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def refresh_plans(self):
+        # The worker calls it after a store-only read, as SnapshotSource has it.
+        self.plan_refreshes += 1
 
 
 def _wait_idle(app, timeout=5.0):
@@ -1782,6 +1787,7 @@ def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
         {"full": False, "store_only": True, "fresh": False},
         {"full": True, "store_only": False, "fresh": True},
     ]
+    assert source.plan_refreshes == 1  # after the store-only read alone
 
 
 def test_a_second_press_while_refreshing_reads_once(app, monkeypatch):
