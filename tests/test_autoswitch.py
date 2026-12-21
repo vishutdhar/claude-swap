@@ -1166,6 +1166,59 @@ class TestAdaptiveScheduler:
         assert reasons.count("below-threshold") == len(reasons) - 2
         assert self._switches(h) == [(1, 2, "active-stale")]
 
+    def test_an_active_stale_move_waits_on_the_may_act_gate(
+        self, temp_home, monkeypatch
+    ):
+        # The menu bar's gate closes while an external rotation agent is
+        # installed. Upstream's active-stale departure is one more switch path:
+        # a gate that closes during the deciding tick's usage read holds it,
+        # and once the gate opens again the same move is made.
+        h = self._harness(temp_home, monkeypatch, threshold=85.0)
+        gate = {"open": True, "close_on_read": False}
+        h.engine = h._make_engine(may_act=lambda: gate["open"])
+        usage = {"1": _usage(58), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        errors: dict[str, str] = {}
+        fetch = self._counting_fetch(counts, usage, errors)
+        read_usage = h.switcher.usage_entries_by_account
+
+        def read(*args, **kwargs):
+            entries = read_usage(*args, **kwargs)
+            if gate["close_on_read"]:
+                gate["open"] = False  # the agent's plist lands mid-tick
+            return entries
+
+        def tick():
+            with patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch), \
+                 patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+                return h.engine.tick()
+
+        tick()
+        h.clock.advance(60)
+        tick()
+        h.events.clear()
+        errors["1"] = "http-429"  # from here every refresh of the active is refused
+        for _ in range(12):  # count up to the last tick before the move
+            h.clock.advance(60)
+            assert tick() is TickOutcome.NO_ACTION
+            if self._reasons(h)[-2:] == ["active-usage-stale", "active-usage-stale"]:
+                break
+        assert self._reasons(h)[-2:] == ["active-usage-stale", "active-usage-stale"]
+
+        h.clock.advance(60)
+        gate["close_on_read"] = True
+        assert tick() is TickOutcome.NO_ACTION
+        assert gate["open"] is False  # premise: it closed during this tick
+        assert self._switches(h) == []
+        assert h.active_number() == 1
+        assert "lastSwitchAt" not in h.state()
+
+        gate.update(open=True, close_on_read=False)
+        h.clock.advance(60)
+        outcome = tick()
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 2, "active-stale")]
+
     def test_two_rate_limited_accounts_do_not_swap(self, temp_home, monkeypatch):
         # Both accounts hold a reading and a refused refresh. Neither can be
         # measured, so neither is a reason to leave the other: nine ticks, no
