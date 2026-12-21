@@ -384,6 +384,13 @@ class TestRotationJobEventStream:
         assert switch["trigger"] == "consume-first"
         assert switch["dryRun"] is False
         assert three_accounts.switcher.current_account_number() == "2"
+        # That number also comes from the config's account when no login is
+        # live, so the login and the account it belongs to are read as well.
+        live = json.loads((three_accounts.home / ".claude" / ".credentials.json").read_text())
+        assert live["claudeAiOauth"]["accessToken"] == "sk-2"
+        assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
+        config = json.loads((three_accounts.home / ".claude.json").read_text())
+        assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
 
     def test_rotation_job_reads_each_five_hour_window_shape_and_an_integer_active_number(
         self, three_accounts, monkeypatch, capsys
