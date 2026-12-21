@@ -13,6 +13,11 @@ backend (as the engine's own tests run). The CLI builds its own switcher, the
 one the caller gets, over the same files. No request leaves the process: the
 usage endpoint is a stand-in that answers per token, and anything else is
 refused as the network guard would.
+
+Every JSON document a test reads from cswap goes through the helper for its
+kind, which checks the type of each value the row names. ``==`` cannot: true,
+1.0 and 1 compare equal in Python and are three different things to a caller.
+The test then compares each of those values that its fixture fixes.
 """
 
 from __future__ import annotations
@@ -170,14 +175,15 @@ def usage_api(monkeypatch):
     return api
 
 
-def usage_body(h5: float, d7: float, fable: float) -> dict:
+def usage_body(h5: float, d7: float, fable: float, spend: float) -> dict:
     now = time.time()
     return {
         "five_hour": {"utilization": h5, "resets_at": _iso(now + 3 * HOUR)},
         "seven_day": {"utilization": d7, "resets_at": _iso(now + 3 * DAY)},
         "extra_usage": {
-            "is_enabled": True, "used_credits": 500, "monthly_limit": 10000,
-            "utilization": 5.0, "currency": "USD", "resets_at": _iso(now + 20 * DAY),
+            # Of a limit of 200.00, so the amount used is never the percentage.
+            "is_enabled": True, "used_credits": spend * 200, "monthly_limit": 20000,
+            "utilization": spend, "currency": "USD", "resets_at": _iso(now + 20 * DAY),
         },
         "limits": [{
             "scope": {"model": {"display_name": "Fable"}},
@@ -708,64 +714,124 @@ class TestRenewHelperImports:
 # --- W1: the usage widget's list --json and list --json --fresh ------------------------------
 
 
+# What a usage window holds, by type. All but ``pct`` depends on the clock, so
+# its type is checked and its value is not compared.
+_WINDOW_NUMBERS = ("pct", "expectedPct")
+_WINDOW_TEXTS = ("resetsAt", "countdown", "clock", "projectedExhaustionAt")
+_WINDOW_BOOLEANS = ("aheadOfPace", "willLastToReset")
+
+
+def _usage_figures(usage: dict) -> dict:
+    """Each window of one W1 reading with its own percentage, every value of its type.
+
+    The row names four windows, each with ``pct`` and ``resetsAt``. The
+    countdown, the clock and the pace beside them are typed when they are there.
+    """
+    assert isinstance(usage, dict) and isinstance(usage["scoped"], list), usage
+    for window in (usage["fiveHour"], usage["sevenDay"], usage["spend"], *usage["scoped"]):
+        assert isinstance(window, dict) and {"pct", "resetsAt"} <= window.keys(), window
+        for name, value in window.items():
+            if name in _WINDOW_NUMBERS:
+                assert _is_number(value), (name, value)
+            elif name in _WINDOW_TEXTS:
+                assert isinstance(value, str), (name, value)
+            elif name in _WINDOW_BOOLEANS:
+                assert isinstance(value, bool), (name, value)
+    return {
+        "fiveHour": usage["fiveHour"]["pct"],
+        "sevenDay": usage["sevenDay"]["pct"],
+        "scoped": [(window["name"], window["pct"]) for window in usage["scoped"]],
+        "spend": usage["spend"]["pct"],
+    }
+
+
+def _list_answer(out: str) -> dict:
+    """``list --json``'s one object, every value of the type row W1 states."""
+    answer = json.loads(out)
+    assert _is_integer(answer["schemaVersion"]), answer["schemaVersion"]
+    assert _is_integer(answer["activeAccountNumber"]), answer["activeAccountNumber"]
+    assert isinstance(answer["accounts"], list)
+    for row in answer["accounts"]:
+        assert _is_account_ref(row), row
+        assert isinstance(row["active"], bool), row["active"]
+        assert isinstance(row["usageStatus"], str)
+        assert isinstance(row.get("alias", ""), str)  # there when one is set
+        if row["usage"] is not None:
+            _usage_figures(row["usage"])
+            assert isinstance(row["usageFetchedAt"], str)
+        else:
+            _usage_figures(row["lastGoodUsage"])
+            assert isinstance(row["lastGoodFetchedAt"], str)
+        if row["usageStatus"] == "unavailable":
+            assert isinstance(row["usageError"], str)
+    return answer
+
+
 class TestUsageWidgetList:
     @pytest.fixture
     def widget_fleet(self, fleet, usage_api):
+        # Slot 2 is the live one, so that its number is not the schema's 1.
         fleet.add(1, "a@example.com")
         fleet.add(2, "b@example.com")
-        fleet.log_in(1, "a@example.com")
-        fleet.switcher.set_alias("1", "work")
-        usage_api.answers = {"sk-1": usage_body(12, 40, 30), "sk-2": usage_body(5, 10, 15)}
-        # Both read two days ago, as the store keeps them, then slot 2's
+        fleet.log_in(2, "b@example.com")
+        fleet.switcher.set_alias("2", "work")
+        usage_api.answers = {
+            "sk-1": usage_body(8, 10, 15, spend=3), "sk-2": usage_body(12, 40, 30, spend=5),
+        }
+        # Both read two days ago, as the store keeps them, then slot 1's
         # token starts failing: its row carries last good usage and an error.
         real_clock = fleet.switcher._usage_store.clock
         fleet.switcher._usage_store.clock = lambda: real_clock() - 2 * DAY
         fleet.switcher.list_accounts(json_output=True)
         fleet.switcher._usage_store.clock = real_clock
-        usage_api.answers["sk-2"] = 500
+        usage_api.answers["sk-1"] = 500
         return fleet
 
     @staticmethod
-    def _list(argv, capsys) -> dict:
+    def _assert_lists(capsys, argv: list[str], *, live: dict) -> None:
+        """``argv`` lists the widget fleet: slot 2 live at ``live``, slot 1 failing.
+
+        Slot 1's last good reading is compared whole. No figure appears in
+        two windows, so none can stand in for another.
+        """
         assert _cswap(argv) == 0
-        return json.loads(capsys.readouterr().out)
+        answer = _list_answer(capsys.readouterr().out)
+        assert answer["schemaVersion"] == 1
+        assert answer["activeAccountNumber"] == 2
+        one, two = sorted(answer["accounts"], key=lambda row: row["number"])
+
+        assert (two["number"], two["email"], two["alias"], two["active"]) == (
+            2, "b@example.com", "work", True,
+        )
+        assert two["usageStatus"] == "ok"
+        assert _usage_figures(two["usage"]) == live
+
+        assert (one["number"], one["email"], one["active"]) == (1, "a@example.com", False)
+        assert one["usage"] is None
+        assert one["usageStatus"] == "unavailable"
+        assert one["usageError"] == "http-500"
+        assert _usage_figures(one["lastGoodUsage"]) == {
+            "fiveHour": 8, "sevenDay": 10, "scoped": [("Fable", 15)], "spend": 3,
+        }
 
     @pytest.mark.parametrize("fresh", [False, True])
     def test_usage_widget_list_json_keys(self, widget_fleet, capsys, fresh):
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
-        payload = self._list(argv, capsys)
-        assert payload["schemaVersion"] == 1
-        assert payload["activeAccountNumber"] == 1
-        one, two = sorted(payload["accounts"], key=lambda a: a["number"])
-
-        assert (one["number"], one["email"], one["alias"], one["active"]) == (
-            1, "a@example.com", "work", True,
-        )
-        assert one["usageStatus"] == "ok"
-        assert isinstance(one["usageFetchedAt"], str)
-        usage = one["usage"]
-        for window in ("fiveHour", "sevenDay", "spend"):
-            assert isinstance(usage[window]["pct"], (int, float))
-            assert isinstance(usage[window]["resetsAt"], str)
-        (fable,) = usage["scoped"]
-        assert (fable["name"], fable["pct"]) == ("Fable", 30.0)
-        assert isinstance(fable["resetsAt"], str)
-
-        assert (two["number"], two["email"], two["active"]) == (2, "b@example.com", False)
-        assert two["usage"] is None
-        assert two["usageStatus"] == "unavailable"
-        assert isinstance(two["usageError"], str) and two["usageError"]
-        assert isinstance(two["lastGoodFetchedAt"], str)
-        assert two["lastGoodUsage"]["sevenDay"]["pct"] == 10.0
-        assert isinstance(two["lastGoodUsage"]["sevenDay"]["resetsAt"], str)
+        self._assert_lists(capsys, argv, live={
+            "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)], "spend": 5,
+        })
 
     def test_usage_widget_fresh_measures_again(self, widget_fleet, usage_api, capsys):
-        self._list(["list", "--json"], capsys)
-        before = usage_api.requests.count("sk-1")
-        self._list(["list", "--json"], capsys)  # a reading this new is served
-        assert usage_api.requests.count("sk-1") == before
-        self._list(["list", "--json", "--fresh"], capsys)  # the press measures now
-        assert usage_api.requests.count("sk-1") == before + 1
+        first = {"fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)], "spend": 5}
+        self._assert_lists(capsys, ["list", "--json"], live=first)
+        before = usage_api.requests.count("sk-2")
+        usage_api.answers["sk-2"] = usage_body(13, 41, 31, spend=6)
+        self._assert_lists(capsys, ["list", "--json"], live=first)  # a reading this new is served
+        assert usage_api.requests.count("sk-2") == before
+        self._assert_lists(capsys, ["list", "--json", "--fresh"], live={  # the press measures now
+            "fiveHour": 13, "sevenDay": 41, "scoped": [("Fable", 31)], "spend": 6,
+        })
+        assert usage_api.requests.count("sk-2") == before + 1
 
 
 # --- section 9: the rotation job's settings with the margin at 0 (E1 to E3) --------------
