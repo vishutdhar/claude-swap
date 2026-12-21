@@ -603,15 +603,21 @@ class TestRotationJobSwitchCommand:
 # --- C6: disable N, enable N ------------------------------------------------------------
 
 
+def _stored_disabled(fleet: Fleet) -> dict[str, bool]:
+    """Every ``accounts[N].disabled`` in the stored file: a Boolean, or no key when it is clear."""
+    flags = {num: row.get("disabled", False) for num, row in fleet.sequence()["accounts"].items()}
+    assert all(isinstance(flag, bool) for flag in flags.values()), flags
+    return flags
+
+
 def test_rotation_job_disable_and_enable_write_the_disabled_flag(fleet):
     fleet.add(1, "a@example.com")
     fleet.add(2, "b@example.com")
     fleet.log_in(1, "a@example.com")
     assert _cswap(["disable", "2"]) == 0
-    assert fleet.sequence()["accounts"]["2"].get("disabled") is True
-    assert not fleet.sequence()["accounts"]["1"].get("disabled")
+    assert _stored_disabled(fleet) == {"1": False, "2": True}
     assert _cswap(["enable", "2"]) == 0
-    assert not fleet.sequence()["accounts"]["2"].get("disabled")
+    assert _stored_disabled(fleet) == {"1": False, "2": False}
 
 
 # --- C7: run N -- auth login --email X ------------------------------------------------------
@@ -657,7 +663,7 @@ class TestRenewHelperImports:
         assert isinstance(d, Path)
         assert isinstance(session.keychain_service_name(str(d)), str)
         assert session.read_session_identity(d) is None
-        assert session.is_session_stale(d) in (True, False)
+        assert session.is_session_stale(d) is False  # no marker; 0 is in (True, False) too
         assert isinstance(session.stale_marker_for(d), Path)
         assert session.STALE_MARKER == ".cswap-stale-credentials"
         _accepts(session.read_session_credentials, d)
@@ -675,8 +681,8 @@ class TestRenewHelperImports:
         assert process_detection.is_pid_alive(os.getpid()) is True
 
     def test_renew_helper_usage_store_names(self):
-        assert usage_store.AUTH_DEAD_STRIKES == 1
-        assert usage_store.SCHEMA_VERSION == 2
+        assert _is_integer(usage_store.AUTH_DEAD_STRIKES) and usage_store.AUTH_DEAD_STRIKES == 1
+        assert _is_integer(usage_store.SCHEMA_VERSION) and usage_store.SCHEMA_VERSION == 2
         row = {"email": "b@example.com", "organizationUuid": ""}
         assert usage_store.UsageStore._matches(row, ("b@example.com", "")) is True
         assert usage_store.UsageStore._matches(row, ("c@example.com", "")) is False
@@ -695,7 +701,8 @@ class TestRenewHelperImports:
         _accepts(sw._store._backup_enc_path, "2", "b@example.com")
         _accepts(sw._store._read_account_credentials, "2", "b@example.com", [])
         _accepts(sw.write_account_credentials, "2", "b@example.com", "{}")
-        assert sw._usage_store.entries({"2": ("b@example.com", "")})["2"].auth_dead_strikes == 0
+        strikes = sw._usage_store.entries({"2": ("b@example.com", "")})["2"].auth_dead_strikes
+        assert _is_integer(strikes) and strikes == 0
 
 
 # --- W1: the usage widget's list --json and list --json --fresh ------------------------------
