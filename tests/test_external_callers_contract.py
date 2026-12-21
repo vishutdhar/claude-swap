@@ -560,6 +560,17 @@ class TestRotationJobEventStream:
 # --- C5: switch N --json --------------------------------------------------------------
 
 
+def _switch_answer(out: str) -> dict:
+    """``switch N --json``'s one object, every value of the type row C5 states."""
+    answer = json.loads(out)
+    assert isinstance(answer["switched"], bool)
+    for side in ("from", "to"):
+        assert _is_account_ref(answer[side]), (side, answer[side])
+    assert isinstance(answer["warnings"], list)
+    assert all(isinstance(warning, str) for warning in answer["warnings"]), answer["warnings"]
+    return answer
+
+
 class TestRotationJobSwitchCommand:
     @pytest.fixture
     def two_accounts(self, fleet):
@@ -570,9 +581,9 @@ class TestRotationJobSwitchCommand:
 
     def test_rotation_job_switch_json_payload(self, two_accounts, capsys):
         assert _cswap(["switch", "2", "--json"]) == 0
-        payload = json.loads(capsys.readouterr().out)  # one object
+        payload = _switch_answer(capsys.readouterr().out)
         assert payload["switched"] is True
-        assert payload["from"]["number"] == 1
+        assert payload["from"] == {"number": 1, "email": "a@example.com"}
         assert payload["to"] == {"number": 2, "email": "b@example.com"}
         assert payload["warnings"] == []
         assert two_accounts.switcher.current_account_number() == "2"
@@ -582,8 +593,10 @@ class TestRotationJobSwitchCommand:
         records.mkdir(parents=True)
         (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
         assert _cswap(["switch", "2", "--json"]) == 0
-        payload = json.loads(capsys.readouterr().out)
+        payload = _switch_answer(capsys.readouterr().out)
         assert payload["switched"] is True
+        assert payload["from"] == {"number": 1, "email": "a@example.com"}
+        assert payload["to"] == {"number": 2, "email": "b@example.com"}
         assert any("live session" in w for w in payload["warnings"])
 
 
