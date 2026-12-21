@@ -132,9 +132,11 @@ def scene(monkeypatch):
     here = threading.get_ident()
 
     def refusing(name, real):
-        def call(path, *args, **kwargs):
+        def call(*args, **kwargs):
             if threading.get_ident() != here:  # a thread some other test left running
-                return real(path, *args, **kwargs)
+                return real(*args, **kwargs)
+            # For the message alone: open names it file, the os calls path.
+            path = args[0] if args else kwargs.get("file", kwargs.get("path"))
             pytest.fail(f"the scene went to the file system: {name}({str(path)!r})")
 
         return call
@@ -198,6 +200,43 @@ def test_a_scene_that_reads_the_hold_marker_fails(scene, monkeypatch, tmp_path):
             marker.write_text("2:second@example.com")
         with pytest.raises(pytest.fail.Exception, match="went to the file system"):
             scene("reads")
+
+
+def test_a_scene_that_names_its_file_by_keyword_fails_too(scene, monkeypatch, tmp_path):
+    monkeypatch.setitem(captures.SCENES, "opens", (lambda: open(file=tmp_path / "typed"), False))
+    monkeypatch.setitem(captures.SCENES, "stats", (lambda: os.stat(path=tmp_path / "typed"), False))
+    for name in ("opens", "stats"):
+        with pytest.raises(pytest.fail.Exception, match="went to the file system: .*typed"):
+            scene(name)
+
+
+def test_another_threads_file_call_reaches_the_real_function_while_a_scene_builds(
+    scene, monkeypatch, tmp_path
+):
+    # The replacements are seen by the whole process. A thread that is not
+    # building the scene gets the real function, its arguments untouched:
+    # open's own keyword for the file included.
+    there = tmp_path / "there"
+    there.write_bytes(b"typed")
+    got = []
+
+    def reads():
+        for opener in (open, io.open):  # looked up here, while they are replaced
+            try:
+                with opener(file=there, mode="rb") as file:
+                    got.append(file.read())
+            except BaseException as error:
+                got.append(error)
+
+    def builds():
+        other = threading.Thread(target=reads, daemon=True)
+        other.start()
+        other.join(10)
+        return []
+
+    monkeypatch.setitem(captures.SCENES, "beside", (builds, False))
+    assert scene("beside") == []
+    assert got == [b"typed", b"typed"]
 
 
 def test_held_and_paused_scene_shows_the_guards_hold_beside_the_owners_pause(scene):
