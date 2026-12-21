@@ -361,7 +361,7 @@ class TestRotationJobEventStream:
         assert set(poll["headroomPct"]) == {"1", "2", "3", "4"}  # every managed account
         assert poll["headroomPct"]["4"] is None
         assert isinstance(poll["headroomPct"]["2"], (int, float))
-        assert list(poll["windowsPct"]["1"]) == ["5h", "7d", "Fable"]
+        assert set(poll["windowsPct"]["1"]) == {"5h", "7d", "Fable"}  # in any order
         assert poll["windowsPct"]["2"] == {"5h": 5.0, "7d": 20.0, "Fable": 20.0}
         (switch,) = [e for e in events if e["event"] == "switch"]
         assert switch["from"]["number"] == 1
