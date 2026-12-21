@@ -369,6 +369,44 @@ class TestRotationJobEventStream:
         assert switch["trigger"] == "consume-first"
         assert switch["dryRun"] is True
 
+    def test_rotation_job_switches_live_with_its_phase_1_line(self, three_accounts, monkeypatch, capsys):
+        # The job's every-minute call as it runs, with no --dry-run: the
+        # switch is made, the exit code says so, and the event says it was live.
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 20),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 30),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 0
+        (switch,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "switch"]
+        assert switch["from"]["number"] == 1
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["trigger"] == "consume-first"
+        assert switch["dryRun"] is False
+        assert three_accounts.switcher.current_account_number() == "2"
+
+    def test_rotation_job_reads_each_five_hour_window_shape_and_an_integer_active_number(
+        self, three_accounts, monkeypatch, capsys
+    ):
+        # The owner's accounts report no five-hour window: no "5h" key at
+        # all, never a made-up 0. A reported window at 0 keeps its key and
+        # its 0. The active number is an integer, not true or 1.0, which
+        # both compare equal to 1.
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),  # no five-hour window
+            "2": _reading(20, 1 * DAY, 20, h5=0),  # a five-hour window at 0
+            "3": _reading(30, 4 * DAY, 30, h5=7),
+        })
+        assert _cswap(ROTATION_PHASE_1 + ["--dry-run"]) == 0
+        (poll,) = [e for e in _json_lines(capsys.readouterr().out) if e["event"] == "poll"]
+        assert type(poll["active"]["number"]) is int and poll["active"]["number"] == 1
+        windows = poll["windowsPct"]
+        assert windows["1"] == {"7d": 50.0, "Fable": 40.0}
+        assert "5h" not in windows["1"]
+        assert list(windows["2"]) == ["5h", "7d", "Fable"]
+        assert windows["2"]["5h"] == 0.0
+        assert windows["3"] == {"5h": 7.0, "7d": 30.0, "Fable": 30.0}
+
     def test_rotation_job_reads_the_no_switch_reason_and_detail(
         self, three_accounts, monkeypatch, capsys
     ):
