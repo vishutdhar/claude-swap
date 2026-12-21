@@ -335,9 +335,9 @@ def test_hold_marker_entry_forms(tmp_path, text, expected):
 
 
 def test_hold_marker_reads_the_live_shape(tmp_path):
-    text = "2:dharvishut@gmail.com:2026-10-23T01:10:00.372185+00:00\n"
+    text = "2:held@example.com:2026-10-23T01:10:00.372185+00:00\n"
     when = _dt.datetime(2026, 10, 23, 1, 10, 0, 372185, tzinfo=_dt.timezone.utc).timestamp()
-    assert menubar.read_hold_marker(_marker(tmp_path, text)) == {"2": ("dharvishut@gmail.com", when, None)}
+    assert menubar.read_hold_marker(_marker(tmp_path, text)) == {"2": ("held@example.com", when, None)}
 
 
 def test_hold_marker_two_entries(tmp_path):
