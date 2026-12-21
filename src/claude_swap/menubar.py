@@ -944,7 +944,7 @@ def format_codex_usage_log(state: CodexState | None, now: float) -> str | None:
     return "usage codex: " + " · ".join(parts)
 
 
-def format_usage_log(email: str, usage: dict | str | None, now: float | None = None) -> str | None:
+def format_usage_log(email: str, usage: dict | str | None, *, now: float | None = None) -> str | None:
     """A log line of an account's session (5h) and weekly (7d) limits.
 
     Uses each window's absolute reset ``clock`` rather than a live countdown,
@@ -2041,7 +2041,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._refreshing = True
             try:
                 threading.Thread(
-                    target=self._worker, args=(full, self._snapshot_gen, fresh), daemon=True
+                    target=self._worker, args=(full,),
+                    kwargs={"generation": self._snapshot_gen, "fresh": fresh}, daemon=True,
                 ).start()
             except BaseException:
                 self._refreshing = False  # no worker started; do not block the next read
@@ -2082,7 +2083,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._fresh_again = self._fresh_again or fresh
                 return False
 
-        def _worker(self, full, generation=0, fresh=False):
+        def _worker(self, full, *, generation=0, fresh=False):
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
             # runs it already paces all fetching, so routine display ticks read
@@ -2292,7 +2293,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 key = (pcts, limit_resets_text(last_good, now))  # a used reset is logged too
                 if pcts == (None, None) or self._last_usage_log.get(num) == key:
                     continue
-                line = format_usage_log(email, last_good, now)
+                line = format_usage_log(email, last_good, now=now)
                 if line:
                     self.switcher._logger.info(line)
                     self._last_usage_log[num] = key

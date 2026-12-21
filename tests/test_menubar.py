@@ -2781,10 +2781,10 @@ def test_format_usage_log_gains_the_resets():
         "seven_day": {"pct": 55.0, "clock": "Jul 3"},
         "limit_resets": _resets(),
     }
-    assert menubar.format_usage_log("a@x.com", usage, _UR_NOW) == (
+    assert menubar.format_usage_log("a@x.com", usage, now=_UR_NOW) == (
         "usage a@x.com: 5h 35% (resets 06:59) · 7d 55% (resets Jul 3) · UR 1"
     )
-    assert menubar.format_usage_log("a@x.com", {"limit_resets": _resets()}, _UR_NOW) is None  # no window
+    assert menubar.format_usage_log("a@x.com", {"limit_resets": _resets()}, now=_UR_NOW) is None  # no window
 
 
 @pytest.mark.parametrize("kwargs", [{"left": 0}, {"left": 0, "usable": False}, {"left": 0, "paused": True}])
@@ -2792,7 +2792,7 @@ def test_format_usage_log_keeps_a_spent_reset_the_menu_hides(kwargs):
     # The log is a diagnostic line, not UI: a used reset leaves "UR 0" in
     # it while the dropdown shows no pill for the same usage.
     usage = {"five_hour": {"pct": 35.0, "clock": "06:59"}, "limit_resets": _resets(**kwargs)}
-    assert menubar.format_usage_log("a@x.com", usage, _UR_NOW) == "usage a@x.com: 5h 35% (resets 06:59) · UR 0"
+    assert menubar.format_usage_log("a@x.com", usage, now=_UR_NOW) == "usage a@x.com: 5h 35% (resets 06:59) · UR 0"
     assert menubar.limit_resets_badge(usage, _UR_NOW) is None
 
 

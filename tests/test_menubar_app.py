@@ -1772,6 +1772,17 @@ def test_the_timer_refresh_is_not_fresh(app, monkeypatch):
     assert source.takes == [{"full": False, "store_only": False, "fresh": False}]
 
 
+def test_the_workers_fork_parameters_are_keyword_only_after_upstreams(app):
+    # The rule test_switcher.py pins for the fork's other added parameters:
+    # upstream's worker takes full alone, and a parameter upstream adds later
+    # cannot slide into a fork slot.
+    import inspect
+
+    params = inspect.signature(app._worker).parameters.values()
+    assert [p.name for p in params if p.kind is p.POSITIONAL_OR_KEYWORD] == ["full"]
+    assert {p.name for p in params if p.kind is p.KEYWORD_ONLY} == {"generation", "fresh"}
+
+
 def test_refresh_now_re_measures_even_with_the_engine_on(app, monkeypatch):
     # The hosted engine paces its own reads, so the display reads the store
     # alone; an explicit Refresh now still re-measures.

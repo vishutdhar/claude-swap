@@ -4097,6 +4097,9 @@ class TestListFresh:
             ],
             ["limit_resets"],
         ),
+        ("menubar.format_usage_log", ["email", "usage"], ["now"]),
+        # The menu bar's _worker belongs to a class made inside create_app:
+        # its row is in test_menubar_app.py, read from a built app.
     ],
 )
 def test_the_forks_parameters_are_keyword_only_after_upstreams(
