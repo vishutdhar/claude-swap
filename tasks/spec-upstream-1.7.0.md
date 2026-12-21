@@ -280,6 +280,16 @@ Not part of the pull request. Recorded here so the proof and the way back are sp
 5. `claude.disableAccountDialog` is not set by this work. It is the owner's choice.
 6. A later rebuild of the fork that keeps the version string 1.7.0 is not seen as a new build by plain `cswap menubar`. Restart the service by its launchd label after such a rebuild.
 
+Known limits found by the review of this merge and not changed here. Each was read against the merged tree, the tag and the fork's `main` before it was deferred:
+
+7. A recovered account that becomes active is polled at the ordinary interval although its floor after a rate limit runs longer. Inherited from the fork's `main`.
+8. For one collection pass, a slot whose renewed session login was just adopted still shows "re-login needed". Upstream's own path; the next snapshot corrects it.
+9. A five-hour window past its reset still draws as full and marks the panel exhausted. Inherited; D3 covers weekly windows only. The owner's accounts report no five-hour window.
+10. A setup token saved over an existing account by `add-token --email` (no `--slot`) keeps the slot's stored uuid. With the header probe on, the slot can then show the earlier login's usage resets pill until that grant expires. It needs a setup-token slot, the header probe and a token of another account given under an existing address; none is part of the owner's install. The fix is a change of its own: where a token-only slot is recognised (the carry in `usage_store.py`, or the replace branch of `add-token`).
+11. If the in-process engine's thread cannot start, the health row says "running". Upstream's own order in `_start_engine`; on the owner's install the engine never starts.
+12. If the worker thread of a Refresh now press cannot start, the row stays busy until the menu closes. Inherited from the fork's `main`.
+13. The TUI's auto screen runs an engine without the "may act" gate, as on the fork's `main`.
+
 ## 14. Sources
 
 Research notes of 2026-12-21, outside the repository (they name local paths): `sync-1.7.0/research/01-stored-data-and-service.md`, `02-daemon-and-renew-contract.md`, `03-fork-features-and-overlap.md` in the sync's captures folder. Notes of the last sync: `sync-0.29.0/merge-notes.md`. Upstream: the release notes of 0.30.0 to 1.7.0, `docs/architecture.md`, `docs/auto-switch.md`, `docs/json-output.md`, `docs/menubar.md`, `docs/session-mode.md`, `CONTRIBUTING.md` at the tag.
