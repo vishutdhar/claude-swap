@@ -1080,7 +1080,6 @@ def test_close_during_post_reply_cleanup_kills_at_once(tmp_path):
     assert _gone(pid)
 
 
-@pytest.mark.skipif(not hasattr(cu.signal, "SIGKILL"), reason="Windows has no SIGKILL and no process groups")
 def test_close_kills_the_childs_group_itself_when_the_worker_is_stuck(tmp_path, monkeypatch):
     # The worker cannot get to its own cleanup in time: close ends the
     # child's group from outside, through the group the monitor holds.
@@ -1090,12 +1089,13 @@ def test_close_kills_the_childs_group_itself_when_the_worker_is_stuck(tmp_path, 
     group = cu.ChildGroup()
     monitor._child = group
     group.spawned(4242)
-    monitor._running = True  # a worker that never finishes
-    try:
-        assert monitor.close(timeout=0.2) is False
-    finally:
-        monitor._running = False
-    assert killed == [(4242, cu.signal.SIGKILL)]
+    if hasattr(cu.signal, "SIGKILL"):  # Windows has neither that signal nor process groups to send it to
+        monitor._running = True  # a worker that never finishes
+        try:
+            assert monitor.close(timeout=0.2) is False
+        finally:
+            monitor._running = False
+        assert killed == [(4242, cu.signal.SIGKILL)]
     group.reaping()
     assert group.kill() is False  # reaped: its group id is no longer ours to signal
 
