@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import time
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2781,12 +2783,12 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         assert all(holds)  # never a torn or empty file ...
         assert sizes == both  # ... only the old version or the new one
 
-    def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
-        # Windows refuses for a moment to open a file another process is just
-        # renaming onto. That is not an empty file: the stamp is still ours.
-        attempts = UsageStore(tmp_path / "cache").attempts
-        token = attempts.reserve("acct-1", 3600.0)
-        refused = PermissionError(13, "Permission denied")
+    @staticmethod
+    def _refuse_the_next_read(monkeypatch) -> list[Path]:
+        """Windows refuses for a moment to open a file another process is just
+        renaming onto: the next read meets that, the ones after it do not.
+        Returns the path of every read from here on."""
+        refused = PermissionError(errno.EACCES, "Permission denied")
         refused.winerror = None  # what a refused open carries there: errno only
         real_read, reads = Path.read_text, []
 
@@ -2796,10 +2798,31 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
                 raise refused
             return real_read(path, *args, **kwargs)
 
-        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        # Windows for the read alone: the lock below it stays this system's.
+        monkeypatch.setattr("claude_swap.fsutil.sys", SimpleNamespace(platform="win32"))
         monkeypatch.setattr(Path, "read_text", read_text)
+        return reads
+
+    def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
+        # A refused read is not an empty file: the stamp is still ours.
+        attempts = UsageStore(tmp_path / "cache").attempts
+        token = attempts.reserve("acct-1", 3600.0)
+        reads = self._refuse_the_next_read(monkeypatch)
         assert attempts.holds("acct-1", token) is True
         assert reads == [attempts.path] * 2
+
+    def test_reserve_keeps_the_other_stamps_past_a_refused_read_on_windows(self, tmp_path, monkeypatch):
+        # reserve writes back what it read: a refused read taken for an empty
+        # file would write every other account's stamp away.
+        attempts = UsageStore(tmp_path / "cache").attempts
+        first = attempts.reserve("acct-1", 3600.0)
+        reads = self._refuse_the_next_read(monkeypatch)
+        second = attempts.reserve("acct-2", 3600.0)
+        during = list(reads)
+        assert set(attempts.read()) == {"acct-1", "acct-2"}
+        assert attempts.holds("acct-1", first)
+        assert attempts.holds("acct-2", second)
+        assert during == [attempts.path] * 2  # refused once, then read
 
     def test_multiprocess_same_account_reservation_has_one_winner(self, tmp_path):
         import subprocess
