@@ -2736,34 +2736,50 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         small = {"acct-1": (now, token), **{f"acct-{i}": (now, f"{i:032x}") for i in range(2, 50)}}
         large = {"acct-1": (now, token), **{f"acct-{i}": (now, f"{i:032x}") for i in range(2, 900)}}
         attempts._write(small, time.time())  # the reader starts on one of the two
+        both = {len(small), len(large)}
         stop = threading.Event()
+        written = 0  # the writes that are finished
 
         # Windows refuses a read during a replace. 5 ms of rest outlasts the
         # reader's first retry delays (2 and 4 ms), so a retry finds the file at rest.
         rest = 0 if os.name == "posix" else 0.005
 
         def writer():
+            nonlocal written
             while not stop.is_set():
-                attempts._write(large, time.time())
-                if rest:
-                    stop.wait(rest)
-                attempts._write(small, time.time())
-                if rest:
-                    stop.wait(rest)
+                for version in (large, small):
+                    attempts._write(version, time.time())
+                    written += 1
+                    if rest:
+                        stop.wait(rest)
 
         thread = threading.Thread(target=writer)
-        thread.start()
         holds, sizes = [], set()
+
+        def read():
+            holds.append(attempts.holds("acct-1", token))
+            sizes.add(len(attempts.read()))
+
+        thread.start()
         try:
             for _ in range(600):
-                holds.append(attempts.holds("acct-1", token))
-                sizes.add(len(attempts.read()))
-            assert thread.is_alive()  # the file was being replaced up to the last read
+                read()
+            # A live thread is no proof of a replace, and a fast reader can be
+            # here before the first one. So it reads on until the writer has
+            # finished two more and both versions have been read.
+            enough, deadline = written + 2, time.monotonic() + 30
+            while (written < enough or not both <= sizes) and thread.is_alive() and time.monotonic() < deadline:
+                read()
+            assert thread.is_alive() and written >= enough and both <= sizes, (
+                f"the file was not replaced while it was read: {written} writes finished "
+                f"({enough} needed), writer alive: {thread.is_alive()}, "
+                f"sizes read: {sorted(sizes)} (both of {sorted(both)} needed)"
+            )
         finally:
             stop.set()
             thread.join(10)
         assert all(holds)  # never a torn or empty file ...
-        assert sizes <= {len(small), len(large)}  # ... only the old version or the new one
+        assert sizes == both  # ... only the old version or the new one
 
     def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
         # Windows refuses for a moment to open a file another process is just
