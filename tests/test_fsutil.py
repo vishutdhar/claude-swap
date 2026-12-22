@@ -165,7 +165,8 @@ class TestReadTextWithRetry:
         monkeypatch.setattr(Path, "read_text", flaky)
 
         assert read_text_with_retry(target) == "payload"
-        assert len(calls) == 4
+        # Not exactly 4: the last read is real, and a scanner can refuse that one too.
+        assert len(calls) >= 4
 
     def test_gives_up_and_raises_after_attempts(self, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
