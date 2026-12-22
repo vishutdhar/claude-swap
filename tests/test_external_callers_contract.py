@@ -742,8 +742,8 @@ class TestRotationJobEventStream:
         assert switch["from"] is None
         assert switch["to"] == {"number": 2, "email": "b@example.com"}
         assert switch["dryRun"] is dry_run
-        # A live switch signs in account 2, and first keeps a copy of a
-        # credential the sign out left behind. A dry run does neither.
+        # A live switch signs in account 2 and keeps a copy of a credential
+        # the sign out left behind. A dry run does neither.
         switcher = three_accounts.switcher
         kept = [switcher._store._read_unclaimed_credential(entry)[0]
                 for entry in switcher.list_unclaimed_credentials()]
