@@ -141,6 +141,29 @@ class TestReadTextWithRetry:
         assert read_text_with_retry(target) == "payload"
         assert len(calls) == 4
 
+    def test_retries_a_refused_open_which_carries_no_winerror(self, tmp_path, monkeypatch):
+        """``open`` goes through the C runtime on Windows: a sharing violation
+        arrives as errno EACCES with ``winerror`` None. Only calls such as
+        ``os.replace`` carry the Windows number."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        target = tmp_path / "sequence.json"
+        target.write_text("payload")
+        calls = []
+        real_read = Path.read_text
+        err = PermissionError(errno.EACCES, "Permission denied")
+        err.winerror = None
+
+        def flaky(path_self, *a, **kw):
+            calls.append(1)
+            if len(calls) < 4:
+                raise err
+            return real_read(path_self, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+
+        assert read_text_with_retry(target) == "payload"
+        assert len(calls) == 4
+
     def test_gives_up_and_raises_after_attempts(self, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
         err = self._win_oserror(32)
@@ -168,6 +191,21 @@ class TestReadTextWithRetry:
             read_text_with_retry(tmp_path / "a")
         assert len(calls) == 1
 
+    def test_posix_refused_open_surfaces_immediately(self, tmp_path, monkeypatch):
+        """The same refusal as POSIX raises it: EACCES and no ``winerror`` at
+        all, which is the shape that is retried on Windows."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "linux")
+        calls = []
+
+        def fail(self, *a, **kw):
+            calls.append(1)
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(Path, "read_text", fail)
+        with pytest.raises(PermissionError):
+            read_text_with_retry(tmp_path / "a")
+        assert len(calls) == 1
+
     def test_does_not_retry_a_non_contention_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
         calls = []
@@ -180,6 +218,22 @@ class TestReadTextWithRetry:
         monkeypatch.setattr(Path, "read_text", missing)
         with pytest.raises(OSError):
             read_text_with_retry(tmp_path / "a")
+        assert len(calls) == 1
+
+    def test_does_not_retry_a_missing_file(self, tmp_path, monkeypatch):
+        """``open`` reports a missing file without a ``winerror`` too: only
+        EACCES is a refusal, so a first run does not wait for its files."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        calls = []
+        real_read = Path.read_text
+
+        def counted(path_self, *a, **kw):
+            calls.append(1)
+            return real_read(path_self, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", counted)
+        with pytest.raises(FileNotFoundError):
+            read_text_with_retry(tmp_path / "missing.json")
         assert len(calls) == 1
 
     def test_rejects_nonpositive_attempts(self, tmp_path):
