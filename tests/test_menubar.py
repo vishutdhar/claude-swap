@@ -9,6 +9,7 @@ tested there.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import json
 import logging
 import os
@@ -2231,10 +2232,12 @@ def test_real_status_bearing_errors_carry_only_their_number(caplog):
     (line,) = _lines(caplog, name)
     assert line.startswith("menubar snapshot failed: HTTPError (status 429) at ")
     log2, name2 = _snapshot_log()
-    # OSError(61, ...) constructs the errno's own subclass.
-    log2.failed(_raised(OSError(61, "Connection refused mArKeR")))
+    # OSError(number, ...) constructs the errno's own subclass; the number is the system's.
+    log2.failed(_raised(OSError(errno.ECONNREFUSED, "Connection refused mArKeR")))
     line2 = _lines(caplog, name2)[-1]  # both logs write under one logger name
-    assert line2.startswith("menubar snapshot failed: ConnectionRefusedError (errno 61) at ")
+    assert line2.startswith(
+        f"menubar snapshot failed: ConnectionRefusedError (errno {errno.ECONNREFUSED}) at "
+    )
     assert "mArKeR" not in caplog.text
 
 
