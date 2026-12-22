@@ -2803,13 +2803,19 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         monkeypatch.setattr(Path, "read_text", read_text)
         return reads
 
+    @staticmethod
+    def _assert_read_past_the_refusal(reads, path):
+        """The refused read was ``path``'s and was tried again. How often is
+        not fixed: on a real Windows a scanner can refuse the next one too."""
+        assert len(reads) >= 2 and set(reads) == {path}, reads
+
     def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
         # A refused read is not an empty file: the stamp is still ours.
         attempts = UsageStore(tmp_path / "cache").attempts
         token = attempts.reserve("acct-1", 3600.0)
         reads = self._refuse_the_next_read(monkeypatch)
         assert attempts.holds("acct-1", token) is True
-        assert reads == [attempts.path] * 2
+        self._assert_read_past_the_refusal(reads, attempts.path)
 
     def test_reserve_keeps_the_other_stamps_past_a_refused_read_on_windows(self, store, clock, monkeypatch):
         # reserve writes back what it read: a refused read taken for an empty
@@ -2825,7 +2831,7 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         assert attempts.read() == {"acct-1": stamp, "acct-2": stamp + 60}
         assert attempts.holds("acct-1", first)
         assert attempts.holds("acct-2", second)
-        assert during == [attempts.path] * 2  # refused once, then read
+        self._assert_read_past_the_refusal(during, attempts.path)
 
     def test_multiprocess_same_account_reservation_has_one_winner(self, tmp_path):
         import subprocess
