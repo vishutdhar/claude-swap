@@ -3053,14 +3053,16 @@ class TestClaudeCodeVersion:
 
     def test_a_name_that_could_break_the_header_is_never_a_version(self, tmp_path):
         (tmp_path / "2.1.999 x").write_text("")
-        (tmp_path / "2.1.998\tX").write_text("")
+        if os.name == "posix":  # Windows allows no control character in a file name
+            (tmp_path / "2.1.998\tX").write_text("")
         assert oauth.claude_code_version(tmp_path, run=lambda: None) == oauth.CLAUDE_CODE_VERSION_FALLBACK
 
     def test_run_claude_version_reads_the_binary_answer(self, tmp_path):
-        fake = tmp_path / "claude"
-        fake.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.512 (Claude Code)"\n')
-        fake.chmod(0o755)
-        assert _REAL_RUN_CLAUDE_VERSION(str(fake)).strip() == "2.1.512 (Claude Code)"
+        if os.name == "posix":  # the stand-in claude is a shell script
+            fake = tmp_path / "claude"
+            fake.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.512 (Claude Code)"\n')
+            fake.chmod(0o755)
+            assert _REAL_RUN_CLAUDE_VERSION(str(fake)).strip() == "2.1.512 (Claude Code)"
         assert _REAL_RUN_CLAUDE_VERSION(str(tmp_path / "absent")) is None
 
     def test_version_discovery_handles_dangling_symlinks(self, tmp_path):
@@ -3074,14 +3076,16 @@ class TestClaudeCodeVersion:
         (tmp_path / "real").write_text("")
         (versions / "2.1.500").symlink_to(tmp_path / "real")
         (versions / "2.1.999").symlink_to(tmp_path / "gone")
-        os.mkfifo(tmp_path / "pipe")
-        (versions / "2.1.998").symlink_to(tmp_path / "pipe")
+        if hasattr(os, "mkfifo"):  # Windows has no named pipe to put in a folder
+            os.mkfifo(tmp_path / "pipe")
+            (versions / "2.1.998").symlink_to(tmp_path / "pipe")
         assert oauth.claude_code_version(versions, run=lambda: "9.9.9") == "2.1.500"
         only_dangling = tmp_path / "only"
         only_dangling.mkdir()
         (only_dangling / "2.1.999").symlink_to(tmp_path / "gone")
         assert oauth.claude_code_version(only_dangling, run=lambda: "2.1.401") == "2.1.401"
 
+    @pytest.mark.skipif(os.name != "posix", reason="the stand-in claude is a shell script")
     def test_version_timeout_falls_back(self, tmp_path, monkeypatch):
         hung = tmp_path / "claude"
         hung.write_text("#!/bin/sh\nexec sleep 30\n")
@@ -3093,6 +3097,7 @@ class TestClaudeCodeVersion:
         version = oauth.claude_code_version(tmp_path / "none", run=lambda: _REAL_RUN_CLAUDE_VERSION(str(hung)))
         assert version == oauth.CLAUDE_CODE_VERSION_FALLBACK
 
+    @pytest.mark.skipif(os.name != "posix", reason="the stand-in claude is a shell script")
     def test_version_lookup_uses_path_then_local_bin(self, tmp_path, monkeypatch):
         def fake_claude(folder, version):
             folder.mkdir(parents=True, exist_ok=True)
