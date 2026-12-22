@@ -486,6 +486,15 @@ def _assert_moved_from_1_to_2(events: list[dict], *, dry_run: bool) -> None:
     assert switch["dryRun"] is dry_run
 
 
+def _assert_signed_in_as_2(fleet: Fleet) -> None:
+    """The live login has account 2's access and refresh token, and the config its address and uuid."""
+    live = json.loads(_after_command(fleet.home / ".claude" / ".credentials.json"))
+    assert live["claudeAiOauth"]["accessToken"] == "sk-2"
+    assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
+    config = json.loads(_after_command(fleet.home / ".claude.json"))
+    assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
+
+
 class TestRotationJobExitCodes:
     def test_rotation_job_exit_codes_are_the_tick_outcomes(self):
         codes = {o.name: o.value for o in TickOutcome}
@@ -583,11 +592,7 @@ class TestRotationJobEventStream:
         assert three_accounts.switcher.current_account_number() == "2"
         # That number also comes from the config's account when no login is
         # live, so the login and the account it belongs to are read as well.
-        live = json.loads(_after_command(three_accounts.home / ".claude" / ".credentials.json"))
-        assert live["claudeAiOauth"]["accessToken"] == "sk-2"
-        assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
-        config = json.loads(_after_command(three_accounts.home / ".claude.json"))
-        assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
+        _assert_signed_in_as_2(three_accounts)
 
     def test_rotation_job_reads_each_five_hour_window_shape_and_an_integer_active_number(
         self, three_accounts, monkeypatch, capsys
@@ -742,8 +747,7 @@ class TestRotationJobEventStream:
             assert now == (None if credential_gone else left_behind)
         else:
             assert kept == ([] if credential_gone else [left_behind])
-            assert json.loads(_after_command(credential))["claudeAiOauth"]["accessToken"] == "sk-2"
-            assert json.loads(_after_command(config))["oauthAccount"]["emailAddress"] == "b@example.com"
+            _assert_signed_in_as_2(three_accounts)
 
 
 # --- C5: switch N --json --------------------------------------------------------------
