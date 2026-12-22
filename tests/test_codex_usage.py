@@ -1770,7 +1770,8 @@ def test_codex_home_resolution(tmp_path, monkeypatch):
     for odd in ("relative/dir", "~/elsewhere", ""):
         monkeypatch.setenv("CODEX_HOME", odd)
         assert cu.codex_home() == default, odd
-    assert cu.codex_home({"CODEX_HOME": "/given/home"}) == Path("/given/home")
+    given = tmp_path / "given" / "home"  # with a drive on Windows, where "/given/home" is not absolute
+    assert cu.codex_home({"CODEX_HOME": str(given)}) == given
 
 
 @posix_only
