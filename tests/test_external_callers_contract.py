@@ -36,7 +36,7 @@ import urllib.request
 import urllib.response
 from datetime import datetime, timezone
 from pathlib import Path
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -94,19 +94,88 @@ def _text_of(path: Path) -> str:
     return fsutil.read_text_with_retry(path)
 
 
+_REFUSAL_TRIES = 20
+
+
 def _past_a_refusal(change) -> None:
     """``change()``, a test's own removal or overwrite of a file just written.
 
-    The same scanner can refuse these. It lets go within milliseconds, so the
-    change is tried for about a second before its error is raised.
+    On Windows the same scanner can refuse these. It lets go within
+    milliseconds, so there the change is tried ``_REFUSAL_TRIES`` times, over
+    about a second, before its error is raised. On any other system a refusal
+    is a real one, and the first is raised, as cswap's own helpers do.
     """
-    for _ in range(20):
+    for attempt in range(_REFUSAL_TRIES):
         try:
             change()
             return
         except PermissionError:
+            if sys.platform != "win32" or attempt == _REFUSAL_TRIES - 1:
+                raise
             time.sleep(0.05)
-    change()
+
+
+class _Refused:
+    """A change whose first ``times`` calls raise ``error``, each with the number of its call."""
+
+    def __init__(self, times: int, error: type[OSError] = PermissionError):
+        self.times, self.error, self.calls = times, error, 0
+
+    def __call__(self) -> None:
+        self.calls += 1
+        if self.calls <= self.times:
+            raise self.error(self.calls)
+
+
+class TestPastARefusal:
+    """The helper above, not a caller: when it tries again and when it gives up."""
+
+    @pytest.fixture
+    def on(self, monkeypatch):
+        """Puts this module, not the process, on a system; returns the sleeps, which take no time."""
+
+        def run_on(platform: str) -> list[float]:
+            slept: list[float] = []
+            monkeypatch.setitem(globals(), "sys", SimpleNamespace(platform=platform))
+            monkeypatch.setitem(globals(), "time", SimpleNamespace(sleep=slept.append))
+            return slept
+
+        return run_on
+
+    def test_on_windows_the_last_try_can_succeed(self, on):
+        slept = on("win32")
+        change = _Refused(_REFUSAL_TRIES - 1)
+        _past_a_refusal(change)
+        assert change.calls == _REFUSAL_TRIES
+        assert len(slept) == _REFUSAL_TRIES - 1
+
+    def test_on_windows_the_last_refusal_is_raised(self, on):
+        slept = on("win32")
+        change = _Refused(_REFUSAL_TRIES)  # one more try would go through
+        with pytest.raises(PermissionError) as refusal:
+            _past_a_refusal(change)
+        assert refusal.value.args == (_REFUSAL_TRIES,)
+        assert change.calls == _REFUSAL_TRIES
+        assert len(slept) == _REFUSAL_TRIES - 1  # none after the last try
+        assert sum(slept) == pytest.approx(1, abs=0.1)
+
+    @pytest.mark.parametrize("platform", ["darwin", "linux"])
+    def test_off_windows_the_first_refusal_is_raised(self, on, platform):
+        slept = on(platform)
+        change = _Refused(1)
+        with pytest.raises(PermissionError):
+            _past_a_refusal(change)
+        assert change.calls == 1
+        assert slept == []
+
+    @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+    def test_another_error_is_raised_at_once(self, on, platform):
+        slept = on(platform)
+        change = _Refused(1, FileNotFoundError)
+        with pytest.raises(FileNotFoundError):
+            _past_a_refusal(change)
+        assert change.calls == 1
+        assert slept == []
 
 
 # --- a synthetic fleet --------------------------------------------------------------
