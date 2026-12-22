@@ -749,7 +749,8 @@ def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
             elif name in _WINDOW_BOOLEANS:
                 assert isinstance(value, bool), (name, value)
         assert 0 <= window.get("expectedPct", 0) <= 100, window
-    assert all(_PACE_KEYS.isdisjoint(window) for window in session), session
+    for window in (*session, usage["spend"]):
+        assert _PACE_KEYS.isdisjoint(window), window
     assert all(window["name"] for window in usage["scoped"]), usage["scoped"]
     return {
         **{"fiveHour": window["pct"] for window in session},
@@ -760,8 +761,13 @@ def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
 
 
 def _list_answer(out: str, *, five_hour: bool = True) -> dict:
-    """``list --json``'s one object, every value of the type row W1 states."""
+    """``list --json``'s one object, every value of the type row W1 states.
+
+    It has no ``error`` object: the widget refuses the whole answer when it
+    sees one, so only a refused list has it (``_assert_refused``).
+    """
     answer = json.loads(out)
+    assert "error" not in answer, answer["error"]
     assert _is_integer(answer["schemaVersion"]), answer["schemaVersion"]
     assert _is_integer(answer["activeAccountNumber"]), answer["activeAccountNumber"]
     assert isinstance(answer["accounts"], list)
@@ -832,9 +838,10 @@ class TestUsageWidgetList:
         assert answer["activeAccountNumber"] == 2
         one, two = sorted(answer["accounts"], key=lambda row: row["number"])
 
-        assert (two["number"], two["email"], two["alias"], two["active"]) == (
-            2, "b@example.com", "work", True,
-        )
+        # An account with no alias has no such key, not an empty one.
+        assert {row["number"]: row["alias"] for row in answer["accounts"] if "alias" in row} == {2: "work"}
+
+        assert (two["number"], two["email"], two["active"]) == (2, "b@example.com", True)
         assert two["usageStatus"] == "ok"
         assert _usage_figures(two["usage"], five_hour=five_hour) == live
 
