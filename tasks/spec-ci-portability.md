@@ -91,3 +91,16 @@ Tier C: the tests guard locking, switching under the external rotation gate and 
 1. Running the two AppKit test files in the workflow (it would need the `menubar` extra there, a change to the workflow file).
 2. The other known limits of section 13 of the merge's specification (items 7 to 13).
 3. Any change to what the installed tool does on macOS.
+
+## 8. Found on the way and left, each outside this change's two items
+
+Each is the tool's own code or tests, not the fork's tests' portability. They are named here so that they are not found twice, and most belong with what goes upstream.
+
+1. The tool's own tests do not fully pin that the safety copy of a displaced live credential is made before the live credential is overwritten. Measured: a copy made right after the overwrite, inside the same try block, passes all of them, because the rollback puts the old login back and the tests read only the end. The code does it in the right order today. One test would close it: the copy exists when the live credential is written.
+2. `tests/test_fsutil.py` has an upstream test of the retrying reader that requires exactly four reads where its last read is real; a scanner's refusal of that read on a real Windows would fail it.
+3. `credentials.py` reads the live credential file with no retry (near line 814); one refusal on Windows makes the login unreadable for that call.
+4. `UsageStore._read_rows` reads `usage.json` with no retry: the same weakness the attempts file had.
+5. `codex_usage._rollout_files` can take no file on Windows (a folder's listing carries no link count there; `os.lstat` would). Only the macOS menu bar runs it.
+6. `oauth._run_claude_version` looks first on PATH and then in the usual place under a name without `.exe`; on Windows that second lookup always misses, so a program that is not on PATH gets the fixed version number.
+7. `process_detection._is_pid_alive_windows` answers "dead" for a process it may not open.
+8. A live switch that leaves a login whose config names an account the tool does not manage reports that account with a null number and keeps only a safety copy of the login (upstream's own path; the rotation job takes the null; row C4 of the contract says so).
