@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import re
+from pathlib import Path
 
 import pytest
 
@@ -2753,6 +2754,26 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
             thread.join(10)
         assert all(holds)  # never a torn or empty file ...
         assert sizes <= {len(small), len(large)}  # ... only the old version or the new one
+
+    def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
+        # Windows refuses for a moment to open a file another process is just
+        # renaming onto. That is not an empty file: the stamp is still ours.
+        attempts = UsageStore(tmp_path / "cache").attempts
+        token = attempts.reserve("acct-1", 3600.0)
+        refused = PermissionError(13, "The process cannot access the file")
+        refused.winerror = 32  # ERROR_SHARING_VIOLATION
+        real_read, reads = Path.read_text, []
+
+        def read_text(path, *args, **kwargs):
+            reads.append(path)
+            if len(reads) == 1:
+                raise refused
+            return real_read(path, *args, **kwargs)
+
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        monkeypatch.setattr(Path, "read_text", read_text)
+        assert attempts.holds("acct-1", token) is True
+        assert reads == [attempts.path] * 2
 
     def test_multiprocess_same_account_reservation_has_one_winner(self, tmp_path):
         import subprocess
