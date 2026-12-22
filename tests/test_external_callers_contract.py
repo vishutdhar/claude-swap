@@ -724,10 +724,16 @@ class TestRotationJobEventStream:
             "3": _reading(30, 4 * DAY, 25),
         })
 
+        signed_out = []
+
         def entries(self, *args, **kwargs):
-            config.unlink(missing_ok=True)
-            if credential_gone:
-                credential.unlink(missing_ok=True)
+            # Once, at the first of the tick's reads: a sign out at each of
+            # them would remove again what the command itself had written.
+            if not signed_out:
+                signed_out.append(True)
+                config.unlink()
+                if credential_gone:
+                    credential.unlink()
             return read(self, *args, **kwargs)
 
         monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
