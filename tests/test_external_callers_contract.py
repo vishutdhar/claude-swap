@@ -15,9 +15,10 @@ usage endpoint is a stand-in that answers per token, and anything else is
 refused as the network guard would.
 
 Every JSON document a test reads from cswap goes through the helper for its
-kind, which checks the type of each value the row names. ``==`` cannot: true,
-1.0 and 1 compare equal in Python and are three different things to a caller.
-The test then compares each of those values that its fixture fixes.
+kind, which checks the type of each value the row names; a line of an event
+stream does so also when the test does not ask for its kind. ``==`` cannot:
+true, 1.0 and 1 compare equal in Python and are three different things to a
+caller. The test then compares each of those values that its fixture fixes.
 """
 
 from __future__ import annotations
@@ -209,10 +210,18 @@ def _cswap(argv: list[str]) -> int:
 
 
 def _json_lines(out: str) -> list[dict]:
-    """The rotation job's reader: one object per non-empty stdout line."""
+    """The rotation job's reader: one object per non-empty stdout line.
+
+    Every line of a kind row C4 names is checked by that kind's helper here,
+    whether the test asks for the kind or not.
+    """
     lines = [line for line in out.splitlines() if line.strip()]
     events = [json.loads(line) for line in lines]
     assert all(isinstance(e, dict) for e in events)
+    for event in events:
+        helper = _EVENT_HELPERS.get(event.get("event"))
+        if helper is not None:
+            helper([event])  # a stream of this line alone: a kind may come more than once
     return events
 
 
@@ -373,6 +382,18 @@ def _quarantine_event(events: list[dict]) -> dict:
     for field in ("number", "email", "reason"):
         assert isinstance(quarantined[field], str), (field, quarantined[field])
     return quarantined
+
+
+# The kinds row C4 names. ``_json_lines`` leaves every other line alone, since
+# the row says nothing about it: ``account-unquarantined``, ``all-exhausted``,
+# ``sleep``, ``error`` and ``config-warning``, and the line of a refused run,
+# which has an ``error`` object and no ``event``.
+_EVENT_HELPERS = {
+    "poll": _poll_event,
+    "switch": _switch_event,
+    "no-switch": _no_switch_event,
+    "account-quarantined": _quarantine_event,
+}
 
 
 def _assert_polled_at_50_20_30(events: list[dict]) -> None:
