@@ -142,6 +142,14 @@ class TestPastARefusal:
 
         return run_on
 
+    @pytest.mark.parametrize("refusals", [1, 2, 5])
+    def test_on_windows_the_first_success_is_the_last_call(self, on, refusals):
+        slept = on("win32")
+        change = _Refused(refusals)
+        _past_a_refusal(change)
+        assert change.calls == refusals + 1
+        assert len(slept) == refusals
+
     def test_on_windows_the_last_try_can_succeed(self, on):
         slept = on("win32")
         change = _Refused(_REFUSAL_TRIES - 1)
