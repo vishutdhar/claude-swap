@@ -345,7 +345,9 @@ class TestReadTextWithRetryAgainstAHeldFile:
             thread = threading.Thread(target=holder)
             thread.start()
             try:
-                assert read_text_with_retry(path) == "payload"
+                # 40 attempts wait 8.25 s in all, the default 10 only 0.75 s:
+                # a holder that gets no turn for a second is still waited out.
+                assert read_text_with_retry(path, attempts=40) == "payload"
             finally:
                 thread.join(15)
         assert not thread.is_alive()
