@@ -32,8 +32,9 @@ def _a_listing_counts_links() -> bool:
 # The rollout scan refuses a hard link by the link count in the folder's
 # listing. On Windows that count is always 0 (only ``os.lstat`` has it), so
 # there the scan, which the macOS menu bar alone runs, takes no file at all.
+LISTINGS_COUNT_LINKS = _a_listing_counts_links()
 needs_link_counts = pytest.mark.skipif(
-    not _a_listing_counts_links(), reason="a folder's listing carries no link counts on Windows"
+    not LISTINGS_COUNT_LINKS, reason="a folder's listing carries no link counts on Windows"
 )
 NOW = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 
@@ -967,7 +968,6 @@ def test_close_before_any_read_launches_nothing(tmp_path):
 HUGE = "1" + "0" * 400  # a valid JSON integer that no float can hold
 
 
-@needs_link_counts
 def test_oversized_rollout_number_does_not_hide_valid_readings(tmp_path):
     bad_line = _line(_record(pct=1.0, stamp="2026-11-01T11:59:00Z")).replace(
         '"used_percent": 1.0', f'"used_percent": {HUGE}'
@@ -981,7 +981,8 @@ def test_oversized_rollout_number_does_not_hide_valid_readings(tmp_path):
     os.utime(good, (NOW - 600, NOW - 600))
     os.utime(bad, (NOW - 60, NOW - 60))
     assert cu.read_rollout_tail(bad).windows[0].pct == 12.0  # the line before it still counts
-    assert cu.newest_rollout_reading(sessions, NOW).windows[0].pct == 44.0  # the scan survives
+    if LISTINGS_COUNT_LINKS:  # the scan alone reads a folder's listing; the parser and the tail do not
+        assert cu.newest_rollout_reading(sessions, NOW).windows[0].pct == 44.0  # the scan survives
 
 
 @pytest.mark.parametrize("field", ["window_minutes", "resets_at", "timestamp"])
