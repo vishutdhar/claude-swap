@@ -548,7 +548,8 @@ def _draw_row(row, y, layout, cols, ink) -> None:
     text_y = y + (row_h - _line_h(fonts["digits"])) / 2
     if row.state == "unknown":
         # An urgent note (a dead login or a confirmed quota rejection) is red, so
-        # it reads at a glance; every other note is secondary.
+        # it reads at a glance; every other note is secondary. On a highlighted
+        # row both are the selection's text colour, which ``ink`` then holds.
         color = NSColor.systemRedColor() if row.urgent and not ink.highlighted else ink.secondary
         note = _text(row.note, fonts["label"], color, NSLineBreakByTruncatingTail)
         note.drawInRect_(NSMakeRect(cols.label_x, text_y, cols.reset_right - cols.label_x, row_h))

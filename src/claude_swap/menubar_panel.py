@@ -104,7 +104,9 @@ class WindowRow:
     percent, and its spoken label says "over limit". ``urgent`` marks an
     unknown row that is drawn in red, for one of two states: a dead login,
     which only the user can fix, or a confirmed quota rejection, which holds
-    the account until it ends. The first is decided by the slot's sentinel
+    the account until it ends. While its menu row is highlighted, the note is
+    in the selection's text colour instead, like every other text there. The
+    first state is decided by the slot's sentinel
     (``json_output.DEAD_LOGIN_SENTINELS``, read into the snapshot's
     ``dead_logins``) and the second by the reading's ``rejected`` entry,
     never by the note's wording.
