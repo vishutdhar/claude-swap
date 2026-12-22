@@ -22,6 +22,7 @@ import AppKit  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
+from claude_swap.process_detection import is_pid_alive  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -2615,8 +2616,6 @@ def answering_server(tmp_path):
 
 
 def test_quit_during_post_reply_cleanup_kills_before_exit(tmp_path, monkeypatch, answering_server):
-    import os
-
     server, log = answering_server
     sessions = tmp_path / "sessions"
     sessions.mkdir()
@@ -2634,15 +2633,8 @@ def test_quit_during_post_reply_cleanup_kills_before_exit(tmp_path, monkeypatch,
             time.sleep(0.02)
         (pid,) = [int(line[4:]) for line in log.read_text().splitlines() if line.startswith("PID ")]
 
-        def alive():
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False
-            return True
-
         at_quit = []
-        monkeypatch.setattr(rumps, "quit_application", lambda: at_quit.append(alive()))
+        monkeypatch.setattr(rumps, "quit_application", lambda: at_quit.append(is_pid_alive(pid)))
         started = time.monotonic()
         built.on_quit(None)
         assert at_quit == [False]  # gone before the app would have gone
@@ -2657,7 +2649,6 @@ def test_blocked_codex_monitor_does_not_delay_or_drop_account_refreshes(tmp_path
     # client gives up after 20 s) while the account rows refresh: every
     # refresh runs at once, none is lost, and each one's reading reaches the
     # app (its snapshot, its rows, its title).
-    import os
     import sys as _sys
     from pathlib import Path
 
@@ -2734,12 +2725,7 @@ def test_blocked_codex_monitor_does_not_delay_or_drop_account_refreshes(tmp_path
             built.sync_timer.stop()
     assert closed is True
     assert took < 4.0  # close(2.0) plus its 0.5 s reap allowance, with margin
-    try:
-        os.kill(pid, 0)
-        alive = True
-    except ProcessLookupError:
-        alive = False
-    assert not alive
+    assert not is_pid_alive(pid)
 
 
 # --- limit resets on the Claude accounts (the UR tag) --------------------------------

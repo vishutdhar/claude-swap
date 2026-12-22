@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import launch_agent, menubar, oauth
+from claude_swap import launch_agent, menubar, oauth, process_detection
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
@@ -1736,10 +1736,12 @@ def test_sweep_keeps_launchers_of_another_live_instance(tmp_path: Path):
 
 
 def test_sweep_keeps_launchers_of_a_pid_it_may_not_signal(tmp_path: Path, monkeypatch):
-    # kill(pid, 0) raising PermissionError means the process exists.
+    # kill(pid, 0) raising PermissionError means the process exists. The
+    # platform is pinned so this takes the POSIX branch on any host.
     def kill(pid, sig):
         raise PermissionError(1, "Operation not permitted")
 
+    monkeypatch.setattr(menubar.sys, "platform", "darwin")
     monkeypatch.setattr(menubar.os, "kill", kill)
     theirs = _launcher(tmp_path, 424242)
     assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 0
@@ -1863,6 +1865,21 @@ def test_launcher_pid_rejects_values_above_pid_t_max():
 
 def test_pid_alive_treats_unrepresentable_pid_as_alive():
     # os.kill raises OverflowError past C int range, outside OSError.
+    assert menubar._pid_alive(2**31) is True
+    assert menubar._pid_alive(2**64) is True
+
+
+def test_pid_alive_never_reaches_os_kill_on_windows(monkeypatch):
+    # Signal 0 is CTRL_C_EVENT there: os.kill(pid, 0) interrupts the console, it asks nothing.
+    def kill(pid, sig):
+        pytest.fail(f"os.kill({pid}, {sig}) was called")
+
+    monkeypatch.setattr(menubar.sys, "platform", "win32")
+    monkeypatch.setattr(menubar.os, "kill", kill)
+    monkeypatch.setattr(process_detection, "_is_pid_alive_windows", lambda pid: pid == 4242)
+    assert menubar._pid_alive(4242) is True
+    assert menubar._pid_alive(4243) is False
+    # No probe can answer for these: unknown counts as alive there too.
     assert menubar._pid_alive(2**31) is True
     assert menubar._pid_alive(2**64) is True
 
