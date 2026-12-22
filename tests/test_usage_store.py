@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import time
 import re
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2734,25 +2738,100 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         small = {"acct-1": (now, token), **{f"acct-{i}": (now, f"{i:032x}") for i in range(2, 50)}}
         large = {"acct-1": (now, token), **{f"acct-{i}": (now, f"{i:032x}") for i in range(2, 900)}}
         attempts._write(small, time.time())  # the reader starts on one of the two
+        both = {len(small), len(large)}
         stop = threading.Event()
+        written = 0  # the writes that are finished
+
+        # Windows refuses a read during a replace. 5 ms of rest outlasts the
+        # reader's first retry delays (2 and 4 ms), so a retry finds the file at rest.
+        rest = 0 if os.name == "posix" else 0.005
 
         def writer():
+            nonlocal written
             while not stop.is_set():
-                attempts._write(large, time.time())
-                attempts._write(small, time.time())
+                for version in (large, small):
+                    attempts._write(version, time.time())
+                    written += 1
+                    if rest:
+                        stop.wait(rest)
 
         thread = threading.Thread(target=writer)
-        thread.start()
         holds, sizes = [], set()
+
+        def read():
+            holds.append(attempts.holds("acct-1", token))
+            sizes.add(len(attempts.read()))
+
+        thread.start()
         try:
             for _ in range(600):
-                holds.append(attempts.holds("acct-1", token))
-                sizes.add(len(attempts.read()))
+                read()
+            # A live thread is no proof of a replace, and a fast reader can be
+            # here before the first one. So it reads on until the writer has
+            # finished two more and both versions have been read.
+            enough, deadline = written + 2, time.monotonic() + 30
+            while (written < enough or not both <= sizes) and thread.is_alive() and time.monotonic() < deadline:
+                read()
+            assert thread.is_alive() and written >= enough and both <= sizes, (
+                f"the file was not replaced while it was read: {written} writes finished "
+                f"({enough} needed), writer alive: {thread.is_alive()}, "
+                f"sizes read: {sorted(sizes)} (both of {sorted(both)} needed)"
+            )
         finally:
             stop.set()
             thread.join(10)
         assert all(holds)  # never a torn or empty file ...
-        assert sizes <= {len(small), len(large)}  # ... only the old version or the new one
+        assert sizes == both  # ... only the old version or the new one
+
+    @staticmethod
+    def _refuse_the_next_read(monkeypatch) -> list[Path]:
+        """Windows refuses for a moment to open a file another process is just
+        renaming onto: the next read meets that, the ones after it do not.
+        Returns the path of every read from here on."""
+        refused = PermissionError(errno.EACCES, "Permission denied")
+        refused.winerror = None  # what a refused open carries there: errno only
+        real_read, reads = Path.read_text, []
+
+        def read_text(path, *args, **kwargs):
+            reads.append(path)
+            if len(reads) == 1:
+                raise refused
+            return real_read(path, *args, **kwargs)
+
+        # Windows for the read alone: the lock below it stays this system's.
+        monkeypatch.setattr("claude_swap.fsutil.sys", SimpleNamespace(platform="win32"))
+        monkeypatch.setattr(Path, "read_text", read_text)
+        return reads
+
+    @staticmethod
+    def _assert_read_past_the_refusal(reads, path):
+        """The refused read was ``path``'s and was tried again. How often is
+        not fixed: on a real Windows a scanner can refuse the next one too."""
+        assert len(reads) >= 2 and set(reads) == {path}, reads
+
+    def test_holds_waits_out_a_replace_under_way_on_windows(self, tmp_path, monkeypatch):
+        # A refused read is not an empty file: the stamp is still ours.
+        attempts = UsageStore(tmp_path / "cache").attempts
+        token = attempts.reserve("acct-1", 3600.0)
+        reads = self._refuse_the_next_read(monkeypatch)
+        assert attempts.holds("acct-1", token) is True
+        self._assert_read_past_the_refusal(reads, attempts.path)
+
+    def test_reserve_keeps_the_other_stamps_past_a_refused_read_on_windows(self, store, clock, monkeypatch):
+        # reserve writes back what it read: a refused read taken for an empty
+        # file would write every other account's stamp away. The stamp's time
+        # says when the account is due again, so it stays as it was too.
+        attempts = store.attempts
+        first = attempts.reserve("acct-1", 3600.0)
+        stamp = attempts.read()["acct-1"]
+        clock.advance(60)
+        reads = self._refuse_the_next_read(monkeypatch)
+        second = attempts.reserve("acct-2", 3600.0)
+        during = list(reads)
+        assert attempts.read() == {"acct-1": stamp, "acct-2": stamp + 60}
+        assert attempts.holds("acct-1", first)
+        assert attempts.holds("acct-2", second)
+        self._assert_read_past_the_refusal(during, attempts.path)
 
     def test_multiprocess_same_account_reservation_has_one_winner(self, tmp_path):
         import subprocess

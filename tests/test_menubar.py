@@ -9,6 +9,7 @@ tested there.
 from __future__ import annotations
 
 import datetime as _dt
+import errno
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import launch_agent, menubar, oauth
+from claude_swap import launch_agent, menubar, oauth, process_detection
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
@@ -1366,7 +1367,8 @@ def test_create_dashboard_script_is_owner_only_executable(tmp_path: Path):
     assert path.parent == tmp_path
     assert path.name.startswith("open-dashboard.") and path.name.endswith(".command")
     assert path.read_text() == "#!/bin/sh\necho hi\n"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    if os.name == "posix":  # Windows has no owner, group and other bits to set
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
 def test_create_dashboard_script_never_reuses_a_name(tmp_path: Path):
@@ -1736,10 +1738,12 @@ def test_sweep_keeps_launchers_of_another_live_instance(tmp_path: Path):
 
 
 def test_sweep_keeps_launchers_of_a_pid_it_may_not_signal(tmp_path: Path, monkeypatch):
-    # kill(pid, 0) raising PermissionError means the process exists.
+    # kill(pid, 0) raising PermissionError means the process exists. The
+    # platform is pinned so this takes the POSIX branch on any host.
     def kill(pid, sig):
         raise PermissionError(1, "Operation not permitted")
 
+    monkeypatch.setattr(menubar.sys, "platform", "darwin")
     monkeypatch.setattr(menubar.os, "kill", kill)
     theirs = _launcher(tmp_path, 424242)
     assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 0
@@ -1863,6 +1867,21 @@ def test_launcher_pid_rejects_values_above_pid_t_max():
 
 def test_pid_alive_treats_unrepresentable_pid_as_alive():
     # os.kill raises OverflowError past C int range, outside OSError.
+    assert menubar._pid_alive(2**31) is True
+    assert menubar._pid_alive(2**64) is True
+
+
+def test_pid_alive_never_reaches_os_kill_on_windows(monkeypatch):
+    # Signal 0 is CTRL_C_EVENT there: os.kill(pid, 0) interrupts the console, it asks nothing.
+    def kill(pid, sig):
+        pytest.fail(f"os.kill({pid}, {sig}) was called")
+
+    monkeypatch.setattr(menubar.sys, "platform", "win32")
+    monkeypatch.setattr(menubar.os, "kill", kill)
+    monkeypatch.setattr(process_detection, "_is_pid_alive_windows", lambda pid: pid == 4242)
+    assert menubar._pid_alive(4242) is True
+    assert menubar._pid_alive(4243) is False
+    # No probe can answer for these: unknown counts as alive there too.
     assert menubar._pid_alive(2**31) is True
     assert menubar._pid_alive(2**64) is True
 
@@ -2214,10 +2233,12 @@ def test_real_status_bearing_errors_carry_only_their_number(caplog):
     (line,) = _lines(caplog, name)
     assert line.startswith("menubar snapshot failed: HTTPError (status 429) at ")
     log2, name2 = _snapshot_log()
-    # OSError(61, ...) constructs the errno's own subclass.
-    log2.failed(_raised(OSError(61, "Connection refused mArKeR")))
+    # OSError(number, ...) constructs the errno's own subclass; the number is the system's.
+    log2.failed(_raised(OSError(errno.ECONNREFUSED, "Connection refused mArKeR")))
     line2 = _lines(caplog, name2)[-1]  # both logs write under one logger name
-    assert line2.startswith("menubar snapshot failed: ConnectionRefusedError (errno 61) at ")
+    assert line2.startswith(
+        f"menubar snapshot failed: ConnectionRefusedError (errno {errno.ECONNREFUSED}) at "
+    )
     assert "mArKeR" not in caplog.text
 
 
@@ -2617,12 +2638,31 @@ def _with_resets(usage=None, **kwargs):
 
 @pytest.fixture
 def new_york(monkeypatch):
-    """Local time in New York, as on the owner's Mac, for the spoken date."""
+    """Local time in New York, as on the owner's Mac, for the spoken date.
+
+    True where it is set. Windows has no ``time.tzset``: there the clock stays
+    the machine's own, and only the date itself goes unchecked.
+    """
+    if not hasattr(_time, "tzset"):
+        yield False
+        return
     monkeypatch.setenv("TZ", "America/New_York")
     _time.tzset()
-    yield
+    yield True
     monkeypatch.undo()
     _time.tzset()
+
+
+def _assert_spoken(said, sentence, new_york):
+    """``said`` is ``sentence``, or with no New York clock the same words before some date.
+
+    The date has no pattern there: the month's name follows the process's locale.
+    """
+    if new_york or sentence is None:
+        assert said == sentence
+    else:
+        words = sentence[:sentence.index("use by ") + len("use by ")]
+        assert said.startswith(words) and said[len(words):].strip(), said
 
 
 @pytest.mark.parametrize("kwargs, badge", [
@@ -2683,7 +2723,7 @@ def test_remaining_grant_stays_visible_after_earliest_grant_expires(new_york):
     usage = {**_USAGE, "limit_resets": _resets(spent, live)}
     for at in (_UR_NOW, _UR_NOW + 31):
         assert menubar.limit_resets_badge(usage, at) == ("UR 1", "ok")
-        assert menubar.limit_resets_spoken(usage, at) == "1 limit reset, use by Nov 30"
+        _assert_spoken(menubar.limit_resets_spoken(usage, at), "1 limit reset, use by Nov 30", new_york)
     assert menubar.format_account_label(2, "a@x.com", usage, _UR_NOW + 31).endswith("$ 30% · UR 1")
     december = _dt.datetime(2026, 12, 1, 4, 59, tzinfo=_dt.timezone.utc).timestamp()
     assert menubar.limit_resets_badge(usage, december) is None  # both ended
@@ -2694,7 +2734,10 @@ def test_spent_usable_grant_does_not_make_remaining_resets_usable(new_york):
     waiting = _one_grant(left=1, usable=False, id="b", ends_at="2026-11-25T12:00:00+00:00")
     usage = {**_USAGE, "limit_resets": _resets(spent, waiting)}
     assert menubar.limit_resets_badge(usage, _UR_NOW) == ("UR 1", "unknown")  # dimmed
-    assert menubar.limit_resets_spoken(usage, _UR_NOW) == "1 limit reset, not usable now, use by Nov 25"
+    _assert_spoken(
+        menubar.limit_resets_spoken(usage, _UR_NOW),
+        "1 limit reset, not usable now, use by Nov 25", new_york,
+    )
 
 
 def test_badge_while_the_grant_is_still_live():
@@ -2706,7 +2749,7 @@ def test_limit_resets_spoken_says_the_local_use_by_date(new_york):
     # The grant the server reported on 2026-11-02: ends 04:59 UTC on Dec 1,
     # which is 11:59 PM on Nov 30 in New York (claude.ai: "Expires Nov 30").
     usage = _with_resets(ends_at="2026-12-01T04:59:00+00:00")
-    assert menubar.limit_resets_spoken(usage, _UR_NOW) == "1 limit reset, use by Nov 30"
+    _assert_spoken(menubar.limit_resets_spoken(usage, _UR_NOW), "1 limit reset, use by Nov 30", new_york)
 
 
 @pytest.mark.parametrize("kwargs, spoken", [
@@ -2719,7 +2762,7 @@ def test_limit_resets_spoken_says_the_local_use_by_date(new_york):
     ({"left": 0, "paused": True}, None),
 ])
 def test_limit_resets_spoken_states(new_york, kwargs, spoken):
-    assert menubar.limit_resets_spoken(_with_resets(**kwargs), _UR_NOW) == spoken
+    _assert_spoken(menubar.limit_resets_spoken(_with_resets(**kwargs), _UR_NOW), spoken, new_york)
 
 
 def test_format_account_label_appends_the_resets_after_the_windows():

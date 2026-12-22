@@ -8441,7 +8441,8 @@ class TestAbandonedSwitchContract:
         assert harness.switcher.sequence_file.read_bytes() == sequence  # active marker untouched
         # The adopted backup (and the previous generation it retains) is all that changed.
         assert harness.switcher.read_account_credentials("2", "b@example.com") == self._ROTATED
-        backup = ".claude-swap-backup/credentials/.creds-2-b@example.com.enc"
+        store = harness.switcher.backup_dir.relative_to(temp_home)  # its place differs by system
+        backup = str(store / "credentials" / ".creds-2-b@example.com.enc")
         assert self._changed(before, files(temp_home)) == {backup, backup + ".prev"}
 
     def test_check_closing_after_the_org_migration_keeps_only_the_migration(

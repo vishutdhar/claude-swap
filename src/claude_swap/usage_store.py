@@ -37,6 +37,7 @@ from pathlib import Path
 
 from claude_swap.codex_usage import dated_ahead, finite_float
 from claude_swap.exceptions import LockError
+from claude_swap.fsutil import read_text_with_retry
 from claude_swap.locking import FileLock
 from claude_swap import oauth
 from claude_swap.poll_policy import (
@@ -133,7 +134,7 @@ class LimitResetsAttempts:
         """``{uuid: (stamp, reservation token or None)}``; an unreadable file
         is empty. Never raises."""
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(read_text_with_retry(self.path))
         except (OSError, ValueError, RecursionError):
             return {}
         stamps = raw.get("attempts") if isinstance(raw, dict) else None

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import ssl
+import subprocess
 import time
 import urllib.error
 from datetime import datetime, timezone
@@ -3053,14 +3054,16 @@ class TestClaudeCodeVersion:
 
     def test_a_name_that_could_break_the_header_is_never_a_version(self, tmp_path):
         (tmp_path / "2.1.999 x").write_text("")
-        (tmp_path / "2.1.998\tX").write_text("")
+        if os.name == "posix":  # Windows allows no control character in a file name
+            (tmp_path / "2.1.998\tX").write_text("")
         assert oauth.claude_code_version(tmp_path, run=lambda: None) == oauth.CLAUDE_CODE_VERSION_FALLBACK
 
     def test_run_claude_version_reads_the_binary_answer(self, tmp_path):
-        fake = tmp_path / "claude"
-        fake.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.512 (Claude Code)"\n')
-        fake.chmod(0o755)
-        assert _REAL_RUN_CLAUDE_VERSION(str(fake)).strip() == "2.1.512 (Claude Code)"
+        if os.name == "posix":  # the stand-in claude is a shell script
+            fake = tmp_path / "claude"
+            fake.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "2.1.512 (Claude Code)"\n')
+            fake.chmod(0o755)
+            assert _REAL_RUN_CLAUDE_VERSION(str(fake)).strip() == "2.1.512 (Claude Code)"
         assert _REAL_RUN_CLAUDE_VERSION(str(tmp_path / "absent")) is None
 
     def test_version_discovery_handles_dangling_symlinks(self, tmp_path):
@@ -3074,8 +3077,9 @@ class TestClaudeCodeVersion:
         (tmp_path / "real").write_text("")
         (versions / "2.1.500").symlink_to(tmp_path / "real")
         (versions / "2.1.999").symlink_to(tmp_path / "gone")
-        os.mkfifo(tmp_path / "pipe")
-        (versions / "2.1.998").symlink_to(tmp_path / "pipe")
+        if hasattr(os, "mkfifo"):  # Windows has no named pipe to put in a folder
+            os.mkfifo(tmp_path / "pipe")
+            (versions / "2.1.998").symlink_to(tmp_path / "pipe")
         assert oauth.claude_code_version(versions, run=lambda: "9.9.9") == "2.1.500"
         only_dangling = tmp_path / "only"
         only_dangling.mkdir()
@@ -3084,14 +3088,30 @@ class TestClaudeCodeVersion:
 
     def test_version_timeout_falls_back(self, tmp_path, monkeypatch):
         hung = tmp_path / "claude"
-        hung.write_text("#!/bin/sh\nexec sleep 30\n")
-        hung.chmod(0o755)
         monkeypatch.setattr(oauth, "CLAUDE_VERSION_TIMEOUT_S", 0.3)
-        started = time.monotonic()
+        if os.name == "posix":  # the binary that hangs is a shell script
+            hung.write_text("#!/bin/sh\nexec sleep 30\n")
+            hung.chmod(0o755)
+            started = time.monotonic()
+            assert _REAL_RUN_CLAUDE_VERSION(str(hung)) is None
+            assert time.monotonic() - started < 5.0  # the hung binary is not waited out
+            version = oauth.claude_code_version(tmp_path / "none", run=lambda: _REAL_RUN_CLAUDE_VERSION(str(hung)))
+            assert version == oauth.CLAUDE_CODE_VERSION_FALLBACK
+
+        # On every system: the limit is handed to the run, and a run that goes
+        # past it gives no answer.
+        waited = []
+
+        def times_out(command, **kwargs):
+            waited.append((command, kwargs["timeout"]))
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        monkeypatch.setattr(oauth.subprocess, "run", times_out)
         assert _REAL_RUN_CLAUDE_VERSION(str(hung)) is None
-        assert time.monotonic() - started < 5.0  # the hung binary is not waited out
+        assert waited == [([str(hung), "--version"], 0.3)]
         version = oauth.claude_code_version(tmp_path / "none", run=lambda: _REAL_RUN_CLAUDE_VERSION(str(hung)))
         assert version == oauth.CLAUDE_CODE_VERSION_FALLBACK
+        assert len(waited) == 2
 
     def test_version_lookup_uses_path_then_local_bin(self, tmp_path, monkeypatch):
         def fake_claude(folder, version):
@@ -3104,6 +3124,13 @@ class TestClaudeCodeVersion:
         on_path = fake_claude(tmp_path / "path-bin", "2.1.601")
         home = tmp_path / "home"
         local = fake_claude(home / ".local" / "bin", "2.1.602")
+        if os.name != "posix":  # a shell script cannot run there: its answer is stood in for
+            answers = {str(on_path): "2.1.601", str(local): "2.1.602"}
+
+            def answer(command, **kwargs):
+                return subprocess.CompletedProcess(command, 0, answers[command[0]] + "\n", "")
+
+            monkeypatch.setattr(oauth.subprocess, "run", answer)
         monkeypatch.setattr("pathlib.Path.home", lambda: home)  # the suite pins Path.home itself
         asked = []
         monkeypatch.setattr(oauth.shutil, "which", lambda name: asked.append(name) or str(on_path))

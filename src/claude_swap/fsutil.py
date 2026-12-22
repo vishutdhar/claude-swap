@@ -53,9 +53,12 @@ def read_text_with_retry(
         try:
             return Path(path).read_text(encoding="utf-8")
         except OSError as e:
-            transient = (
-                sys.platform == "win32"
-                and getattr(e, "winerror", None) in _TRANSIENT_WIN_ERRORS
+            # A refused ``open`` reaches Python through the C runtime: errno
+            # EACCES and no ``winerror`` (unlike ``os.replace``).
+            winerror = getattr(e, "winerror", None)
+            transient = sys.platform == "win32" and (
+                winerror in _TRANSIENT_WIN_ERRORS
+                or (winerror is None and e.errno == errno.EACCES)
             )
             if not transient or attempt == attempts - 1:
                 raise

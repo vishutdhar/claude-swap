@@ -15,9 +15,11 @@ usage endpoint is a stand-in that answers per token, and anything else is
 refused as the network guard would.
 
 Every JSON document a test reads from cswap goes through the helper for its
-kind, which checks the type of each value the row names. ``==`` cannot: true,
-1.0 and 1 compare equal in Python and are three different things to a caller.
-The test then compares each of those values that its fixture fixes.
+kind, which checks the type of each value the row names; a line of an event
+stream is checked also when the test does not ask for its kind, and then in
+whichever shape the engine prints that kind. ``==`` cannot: true, 1.0 and 1
+compare equal in Python and are three different things to a caller. The test
+then compares each of those values that its fixture fixes.
 """
 
 from __future__ import annotations
@@ -34,13 +36,14 @@ import urllib.request
 import urllib.response
 from datetime import datetime, timezone
 from pathlib import Path
-from types import MethodType
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from claude_swap import (
     cli,
+    fsutil,
     locking,
     macos_keychain,
     models,
@@ -83,6 +86,106 @@ def _far_future_ms() -> int:
     return int((time.time() + 30 * DAY) * 1000)
 
 
+def _text_of(path: Path) -> str:
+    """The text of a file just written, read with cswap's own retrying reader.
+
+    On Windows a scanner can refuse the first open of such a file.
+    """
+    return fsutil.read_text_with_retry(path)
+
+
+_REFUSAL_TRIES = 20
+
+
+def _past_a_refusal(change) -> None:
+    """``change()``, a test's own removal or overwrite of a file just written.
+
+    On Windows the same scanner can refuse these. It lets go within
+    milliseconds, so there the change is tried ``_REFUSAL_TRIES`` times, over
+    about a second, before its error is raised. On any other system a refusal
+    is a real one, and the first is raised, as cswap's own helpers do.
+    """
+    for attempt in range(_REFUSAL_TRIES):
+        try:
+            change()
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == _REFUSAL_TRIES - 1:
+                raise
+            time.sleep(0.05)
+
+
+class _Refused:
+    """A change whose first ``times`` calls raise ``error``, each with the number of its call."""
+
+    def __init__(self, times: int, error: type[OSError] = PermissionError):
+        self.times, self.error, self.calls = times, error, 0
+
+    def __call__(self) -> None:
+        self.calls += 1
+        if self.calls <= self.times:
+            raise self.error(self.calls)
+
+
+class TestPastARefusal:
+    """The helper above, not a caller: when it tries again and when it gives up."""
+
+    @pytest.fixture
+    def on(self, monkeypatch):
+        """Puts this module, not the process, on a system; returns the sleeps, which take no time."""
+
+        def run_on(platform: str) -> list[float]:
+            slept: list[float] = []
+            monkeypatch.setitem(globals(), "sys", SimpleNamespace(platform=platform))
+            monkeypatch.setitem(globals(), "time", SimpleNamespace(sleep=slept.append))
+            return slept
+
+        return run_on
+
+    @pytest.mark.parametrize("refusals", [1, 2, 5])
+    def test_on_windows_the_first_success_is_the_last_call(self, on, refusals):
+        slept = on("win32")
+        change = _Refused(refusals)
+        _past_a_refusal(change)
+        assert change.calls == refusals + 1
+        assert len(slept) == refusals
+
+    def test_on_windows_the_last_try_can_succeed(self, on):
+        slept = on("win32")
+        change = _Refused(_REFUSAL_TRIES - 1)
+        _past_a_refusal(change)
+        assert change.calls == _REFUSAL_TRIES
+        assert len(slept) == _REFUSAL_TRIES - 1
+
+    def test_on_windows_the_last_refusal_is_raised(self, on):
+        slept = on("win32")
+        change = _Refused(_REFUSAL_TRIES)  # one more try would go through
+        with pytest.raises(PermissionError) as refusal:
+            _past_a_refusal(change)
+        assert refusal.value.args == (_REFUSAL_TRIES,)
+        assert change.calls == _REFUSAL_TRIES
+        assert len(slept) == _REFUSAL_TRIES - 1  # none after the last try
+        assert sum(slept) == pytest.approx(1, abs=0.1)
+
+    @pytest.mark.parametrize("platform", ["darwin", "linux"])
+    def test_off_windows_the_first_refusal_is_raised(self, on, platform):
+        slept = on(platform)
+        change = _Refused(1)
+        with pytest.raises(PermissionError):
+            _past_a_refusal(change)
+        assert change.calls == 1
+        assert slept == []
+
+    @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+    def test_another_error_is_raised_at_once(self, on, platform):
+        slept = on(platform)
+        change = _Refused(1, FileNotFoundError)
+        with pytest.raises(FileNotFoundError):
+            _past_a_refusal(change)
+        assert change.calls == 1
+        assert slept == []
+
+
 # --- a synthetic fleet --------------------------------------------------------------
 
 
@@ -94,6 +197,7 @@ class Fleet:
         self.switcher = ClaudeAccountSwitcher()
         self.switcher._setup_directories()
         self.switcher._init_sequence_file()
+        self.stored: dict[int, tuple[str, str]] = {}  # number -> login and config, as ``add`` stored them
 
     @staticmethod
     def credentials(num: int) -> str:
@@ -101,16 +205,18 @@ class Fleet:
             "claudeAiOauth": {
                 "accessToken": f"sk-{num}",
                 "refreshToken": f"rt-{num}",
-                "expiresAt": _far_future_ms(),
+                # An hour apart, so that no account's can stand in for another's.
+                "expiresAt": _far_future_ms() + num * 3_600_000,
             }
         })
 
     def add(self, num: int, email: str, credentials: str | None = None) -> None:
         sw = self.switcher
-        sw._write_account_credentials(str(num), email, credentials or self.credentials(num))
-        sw._write_account_config(str(num), email, json.dumps({
-            "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
-        }))
+        login = credentials or self.credentials(num)
+        config = json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"}})
+        sw._write_account_credentials(str(num), email, login)
+        sw._write_account_config(str(num), email, config)
+        self.stored[num] = login, config
         data = sw._get_sequence_data()
         data["accounts"][str(num)] = {
             "email": email,
@@ -135,7 +241,7 @@ class Fleet:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def sequence(self) -> dict:
-        return json.loads(self.switcher.sequence_file.read_text())
+        return json.loads(_text_of(self.switcher.sequence_file))
 
 
 @pytest.fixture
@@ -209,10 +315,18 @@ def _cswap(argv: list[str]) -> int:
 
 
 def _json_lines(out: str) -> list[dict]:
-    """The rotation job's reader: one object per non-empty stdout line."""
+    """The rotation job's reader: one object per non-empty stdout line.
+
+    Every line of a kind row C4 names is checked here, whether the test asks
+    for the kind or not (``_LINE_CHECKS``).
+    """
     lines = [line for line in out.splitlines() if line.strip()]
     events = [json.loads(line) for line in lines]
     assert all(isinstance(e, dict) for e in events)
+    for event in events:
+        check = _LINE_CHECKS.get(event.get("event"))
+        if check is not None:
+            check(event)
     return events
 
 
@@ -311,6 +425,12 @@ def _serve(monkeypatch, readings):
     monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", _entries_for(readings))
 
 
+def _name_in_config(fleet: Fleet, email: str) -> None:
+    """The live config names ``email``, an account cswap does not manage; the login stays as it is."""
+    config = json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": "uuid-x"}})
+    _past_a_refusal(lambda: (fleet.home / ".claude.json").write_text(config))
+
+
 def _is_integer(value) -> bool:
     return type(value) is int  # not true and not 1.0, which compare equal to 1
 
@@ -324,55 +444,115 @@ def _is_account_ref(value) -> bool:
     return isinstance(value, dict) and _is_integer(value["number"]) and isinstance(value["email"], str)
 
 
+def _is_unmanaged_ref(value) -> bool:
+    """An account cswap does not manage, as it names one: null for its number."""
+    return isinstance(value, dict) and value["number"] is None and isinstance(value["email"], str)
+
+
+def _check_poll_line(poll: dict) -> None:
+    """A ``poll`` in any shape the engine prints, every value of its type.
+
+    The rotation job uses the active number as an integer and every
+    percentage as a number, a headroom also as null. ``active`` is null when
+    no managed login is live, and then no account is read. ``windowsPct`` has
+    the accounts whose headroom is known and is left out when there is none;
+    ``fetchErrors`` and ``weeklyThreshold`` are left out too, never empty.
+    """
+    active, headroom = poll["active"], poll["headroomPct"]
+    assert active is None or _is_account_ref(active), active
+    assert isinstance(headroom, dict)
+    assert active is not None or headroom == {}, headroom
+    for num, left in headroom.items():
+        assert isinstance(num, str) and (left is None or _is_number(left)), (num, left)
+    known = {num for num, left in headroom.items() if left is not None}
+    assert ("windowsPct" in poll) is bool(known), poll
+    if known:
+        windows = poll["windowsPct"]
+        assert isinstance(windows, dict) and windows.keys() == known, windows
+        for num, window in windows.items():
+            assert isinstance(window, dict) and window, (num, window)
+            for label, pct in window.items():
+                assert isinstance(label, str) and _is_number(pct), (num, label, pct)
+    if "fetchErrors" in poll:
+        errors = poll["fetchErrors"]
+        assert isinstance(errors, dict) and errors, errors
+        assert errors.keys() <= headroom.keys() - known, errors
+        assert all(isinstance(error, str) and error for error in errors.values()), errors
+    assert _is_number(poll["threshold"]), poll["threshold"]
+    assert _is_number(poll.get("weeklyThreshold", 0)), poll["weeklyThreshold"]
+
+
+def _check_switch_line(switch: dict) -> None:
+    """A ``switch`` in any shape the engine prints, every value of its type.
+
+    ``from`` is null when no login was live any more. A live switch can also
+    leave an account cswap does not manage; a dry run never names one.
+    """
+    left = switch["from"]
+    assert isinstance(switch["dryRun"], bool)
+    assert left is None or _is_account_ref(left) or (
+        _is_unmanaged_ref(left) and not switch["dryRun"]
+    ), switch
+    assert _is_account_ref(switch["to"]), switch["to"]
+    assert isinstance(switch["trigger"], str)
+    assert isinstance(switch["warnings"], list)
+    assert all(isinstance(warning, str) for warning in switch["warnings"]), switch["warnings"]
+
+
+def _check_no_switch_line(no_switch: dict) -> None:
+    """A ``no-switch``, which has one shape: ``reason`` and ``detail`` are text."""
+    assert isinstance(no_switch["reason"], str)
+    assert isinstance(no_switch["detail"], str)  # free wording, and it may be empty
+
+
+def _check_quarantine_line(quarantined: dict) -> None:
+    """An ``account-quarantined``, which has one shape: its number is text, unlike a switch's."""
+    for field in ("number", "email", "reason"):
+        assert isinstance(quarantined[field], str), (field, quarantined[field])
+
+
+# The kinds row C4 names. ``_json_lines`` leaves every other line alone, since
+# the row says nothing about it: ``account-unquarantined``, ``all-exhausted``,
+# ``sleep``, ``error`` and ``config-warning``, and the line of a refused run,
+# which has an ``error`` object and no ``event``.
+_LINE_CHECKS = {
+    "poll": _check_poll_line,
+    "switch": _check_switch_line,
+    "no-switch": _check_no_switch_line,
+    "account-quarantined": _check_quarantine_line,
+}
+
+
 def _the_event(events: list[dict], kind: str) -> dict:
+    """The stream's one event of ``kind``, in any shape the engine prints it."""
     (event,) = [e for e in events if e["event"] == kind]
+    _LINE_CHECKS[kind](event)
     return event
 
 
 def _poll_event(events: list[dict]) -> dict:
-    """The stream's one ``poll`` event, every value of the type row C4 states.
-
-    The rotation job uses the active number as an integer and every
-    percentage as a number, a headroom also as null.
-    """
+    """The stream's one ``poll`` event, populated: an active account and the windows read."""
     poll = _the_event(events, "poll")
     assert _is_account_ref(poll["active"]), poll["active"]
-    headroom, windows = poll["headroomPct"], poll["windowsPct"]
-    assert isinstance(headroom, dict)
-    for num, left in headroom.items():
-        assert isinstance(num, str) and (left is None or _is_number(left)), (num, left)
-    assert isinstance(windows, dict)
-    for num, window in windows.items():
-        assert isinstance(num, str) and isinstance(window, dict), (num, window)
-        for label, pct in window.items():
-            assert isinstance(label, str) and _is_number(pct), (num, label, pct)
+    assert isinstance(poll["windowsPct"], dict)
     return poll
 
 
 def _switch_event(events: list[dict]) -> dict:
-    """The stream's one ``switch`` event: two integer numbers, ``dryRun`` a Boolean."""
+    """The stream's one ``switch`` event, from one managed account to another."""
     switch = _the_event(events, "switch")
     assert _is_integer(switch["from"]["number"]), switch["from"]
-    assert _is_account_ref(switch["to"]), switch["to"]
-    assert isinstance(switch["trigger"], str)
-    assert isinstance(switch["dryRun"], bool)
     return switch
 
 
 def _no_switch_event(events: list[dict]) -> dict:
-    """The stream's one ``no-switch`` event: ``reason`` and ``detail`` are text."""
-    no_switch = _the_event(events, "no-switch")
-    assert isinstance(no_switch["reason"], str)
-    assert isinstance(no_switch["detail"], str)  # free wording, and it may be empty
-    return no_switch
+    """The stream's one ``no-switch`` event."""
+    return _the_event(events, "no-switch")
 
 
 def _quarantine_event(events: list[dict]) -> dict:
-    """The stream's one ``account-quarantined`` event: its number is text, unlike a switch's."""
-    quarantined = _the_event(events, "account-quarantined")
-    for field in ("number", "email", "reason"):
-        assert isinstance(quarantined[field], str), (field, quarantined[field])
-    return quarantined
+    """The stream's one ``account-quarantined`` event."""
+    return _the_event(events, "account-quarantined")
 
 
 def _assert_polled_at_50_20_30(events: list[dict]) -> None:
@@ -398,6 +578,20 @@ def _assert_moved_from_1_to_2(events: list[dict], *, dry_run: bool) -> None:
     assert switch["to"] == {"number": 2, "email": "b@example.com"}
     assert switch["trigger"] == "consume-first"
     assert switch["dryRun"] is dry_run
+
+
+def _in_one_order(text: str) -> str:
+    """A JSON document with its keys sorted, as text: ``==`` then keeps 1, 1.0 and true apart."""
+    return json.dumps(json.loads(text), sort_keys=True)
+
+
+def _assert_signed_in_as_2(fleet: Fleet) -> None:
+    """The live login is the whole one stored for account 2, and the config's account the whole one there."""
+    login, config = fleet.stored[2]
+    live = _text_of(fleet.home / ".claude" / ".credentials.json")
+    assert _in_one_order(live) == _in_one_order(login)
+    live_config = json.loads(_text_of(fleet.home / ".claude.json"))
+    assert live_config["oauthAccount"] == json.loads(config)["oauthAccount"]
 
 
 class TestRotationJobExitCodes:
@@ -452,7 +646,8 @@ class TestRotationJobExitCodes:
         assert three_accounts.switcher.current_account_number() == "1"
 
     def test_rotation_job_exit_1_on_an_error(self, three_accounts, capsys):
-        three_accounts.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        sequence = three_accounts.switcher.sequence_file
+        _past_a_refusal(lambda: sequence.write_text('{"accounts": {"1": '))  # torn
         assert _cswap(ROTATION_PHASE_1) == 1
         # No poll event: the store is refused before any usage is read, and the
         # stream is the error alone, which row C4 does not name.
@@ -497,11 +692,7 @@ class TestRotationJobEventStream:
         assert three_accounts.switcher.current_account_number() == "2"
         # That number also comes from the config's account when no login is
         # live, so the login and the account it belongs to are read as well.
-        live = json.loads((three_accounts.home / ".claude" / ".credentials.json").read_text())
-        assert live["claudeAiOauth"]["accessToken"] == "sk-2"
-        assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
-        config = json.loads((three_accounts.home / ".claude.json").read_text())
-        assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
+        _assert_signed_in_as_2(three_accounts)
 
     def test_rotation_job_reads_each_five_hour_window_shape_and_an_integer_active_number(
         self, three_accounts, monkeypatch, capsys
@@ -563,6 +754,106 @@ class TestRotationJobEventStream:
         assert quarantined["email"] == "b@example.com"
         assert quarantined["reason"] == "invalid_grant"  # no login stored reads as a dead one
         assert _no_switch_event(events)["reason"] == "no-viable-target"
+
+    # The shapes the engine prints when it has less to say. The reader takes
+    # them, and each is a real line of the job's own command.
+
+    @pytest.mark.parametrize("live_email, reason", [
+        (None, "no-active-account"),
+        ("x@example.com", "unmanaged-active-account"),
+    ])
+    def test_rotation_job_reads_a_poll_with_no_managed_login_live(self, fleet, capsys, live_email, reason):
+        fleet.add(1, "a@example.com")
+        if live_email is not None:
+            _name_in_config(fleet, live_email)
+        assert _cswap(ROTATION_PHASE_1) == 2
+        events = _json_lines(capsys.readouterr().out)
+        poll = _the_event(events, "poll")
+        assert poll["active"] is None
+        assert poll["headroomPct"] == {}  # no account is read, the managed ones neither
+        assert "windowsPct" not in poll
+        assert _no_switch_event(events)["reason"] == reason
+
+    def test_rotation_job_reads_a_poll_with_no_known_windows(self, three_accounts, usage_api, capsys):
+        set_setting(three_accounts.switcher.backup_dir, "autoswitch.weeklyThreshold", 97)
+        usage_api.answers = {"sk-1": 500, "sk-2": 500, "sk-3": 500}
+        assert _cswap(ROTATION_PHASE_1) == 2
+        events = _json_lines(capsys.readouterr().out)
+        poll = _the_event(events, "poll")
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
+        assert poll["headroomPct"] == {"1": None, "2": None, "3": None}
+        assert "windowsPct" not in poll
+        assert {"fetchErrors", "weeklyThreshold"} <= poll.keys()  # the other two a poll may leave out
+        assert _no_switch_event(events)["reason"] == "active-usage-unknown"
+
+    @pytest.mark.parametrize("dry_run, left", [
+        (False, {"number": None, "email": "x@example.com"}),
+        (True, {"number": 1, "email": "a@example.com"}),
+    ])
+    def test_rotation_job_reads_a_switch_from_an_account_that_has_no_number(
+        self, three_accounts, monkeypatch, capsys, dry_run, left
+    ):
+        # The login is account 1's while the config names an account cswap
+        # does not manage. A live switch says it left the config's; a dry run
+        # asks whose the login is, so it never names one with no number.
+        _name_in_config(three_accounts, "x@example.com")
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
+        })
+        assert _cswap(ROTATION_PHASE_1 + (["--dry-run"] if dry_run else [])) == 0
+        switch = _the_event(_json_lines(capsys.readouterr().out), "switch")
+        assert switch["from"] == left
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["dryRun"] is dry_run
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("credential_gone", [False, True])
+    def test_rotation_job_reads_a_switch_from_no_account(
+        self, three_accounts, monkeypatch, capsys, credential_gone, dry_run
+    ):
+        # Signed out while the engine was reading the usage: the config is
+        # gone, and in a full sign out the credential with it.
+        config = three_accounts.home / ".claude.json"
+        credential = three_accounts.home / ".claude" / ".credentials.json"
+        left_behind = _text_of(credential)
+        read = _entries_for({
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
+        })
+
+        signed_out = []
+
+        def entries(self, *args, **kwargs):
+            # Once, at the first of the tick's reads: a sign out at each of
+            # them would remove again what the command itself had written.
+            if not signed_out:
+                signed_out.append(True)
+                _past_a_refusal(config.unlink)
+                if credential_gone:
+                    _past_a_refusal(credential.unlink)
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
+        assert _cswap(ROTATION_PHASE_1 + (["--dry-run"] if dry_run else [])) == 0
+        switch = _the_event(_json_lines(capsys.readouterr().out), "switch")
+        assert switch["from"] is None
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["dryRun"] is dry_run
+        # A live switch signs in account 2; a dry run leaves the login and the
+        # config as the sign out left them. The safety copy of a credential
+        # left behind is not read here. tests/test_switcher.py pins its text
+        # (test_unmanaged_live_login_stashed_before_activation) and that it is
+        # kept when no config names an account
+        # (test_orphaned_live_login_without_config_identity_is_stashed).
+        if dry_run:
+            assert not config.exists()
+            now = _text_of(credential) if credential.exists() else None
+            assert now == (None if credential_gone else left_behind)
+        else:
+            _assert_signed_in_as_2(three_accounts)
 
 
 # --- C5: switch N --json --------------------------------------------------------------
@@ -725,7 +1016,7 @@ _WINDOW_BOOLEANS = ("aheadOfPace", "willLastToReset")
 _PACE_KEYS = {"expectedPct", "aheadOfPace"}  # what the widget draws the pace tick from
 
 
-def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
+def _usage_figures(usage: dict) -> dict:
     """Each window of one W1 reading with its own figures, every value of its type.
 
     The row names four windows, each with ``pct`` and ``resetsAt``, a scoped
@@ -733,12 +1024,11 @@ def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
     pace is a weekly window's alone. It is typed when it is there, as the
     countdown and the clock are: not every reading has one.
 
-    ``five_hour`` False says the endpoint reported no five-hour window: the
-    reading must then have no such key, and neither have the figures.
+    A reading with no ``fiveHour`` gives figures with none. Whether it may
+    be left out is for the test to compare, account by account (``_five_hour``).
     """
     assert isinstance(usage, dict) and isinstance(usage["scoped"], list), usage
-    assert ("fiveHour" in usage) is five_hour, usage
-    session = [usage["fiveHour"]] if five_hour else []
+    session = [usage["fiveHour"]] if "fiveHour" in usage else []
     for window in (*session, usage["sevenDay"], usage["spend"], *usage["scoped"]):
         assert isinstance(window, dict) and {"pct", "resetsAt"} <= window.keys(), window
         for name, value in window.items():
@@ -749,7 +1039,8 @@ def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
             elif name in _WINDOW_BOOLEANS:
                 assert isinstance(value, bool), (name, value)
         assert 0 <= window.get("expectedPct", 0) <= 100, window
-    assert all(_PACE_KEYS.isdisjoint(window) for window in session), session
+    for window in (*session, usage["spend"]):
+        assert _PACE_KEYS.isdisjoint(window), window
     assert all(window["name"] for window in usage["scoped"]), usage["scoped"]
     return {
         **{"fiveHour": window["pct"] for window in session},
@@ -759,9 +1050,19 @@ def _usage_figures(usage: dict, *, five_hour: bool = True) -> dict:
     }
 
 
-def _list_answer(out: str, *, five_hour: bool = True) -> dict:
-    """``list --json``'s one object, every value of the type row W1 states."""
+def _five_hour(pct: float | None) -> dict:
+    """The five-hour part of an account's figures: no key where no window is reported, 0 for one at 0."""
+    return {} if pct is None else {"fiveHour": pct}
+
+
+def _list_answer(out: str) -> dict:
+    """``list --json``'s one object, every value of the type row W1 states.
+
+    It has no ``error`` object: the widget refuses the whole answer when it
+    sees one, so only a refused list has it (``_assert_refused``).
+    """
     answer = json.loads(out)
+    assert "error" not in answer, answer["error"]
     assert _is_integer(answer["schemaVersion"]), answer["schemaVersion"]
     assert _is_integer(answer["activeAccountNumber"]), answer["activeAccountNumber"]
     assert isinstance(answer["accounts"], list)
@@ -771,10 +1072,10 @@ def _list_answer(out: str, *, five_hour: bool = True) -> dict:
         assert isinstance(row["usageStatus"], str)
         assert isinstance(row.get("alias", ""), str)  # there when one is set
         if row["usage"] is not None:
-            _usage_figures(row["usage"], five_hour=five_hour)
+            _usage_figures(row["usage"])
             assert isinstance(row["usageFetchedAt"], str)
         else:
-            _usage_figures(row["lastGoodUsage"], five_hour=five_hour)
+            _usage_figures(row["lastGoodUsage"])
             assert isinstance(row["lastGoodFetchedAt"], str)
         if row["usageStatus"] == "unavailable":
             assert isinstance(row["usageError"], str)
@@ -795,21 +1096,25 @@ def _assert_refused(out: str) -> None:
 class TestUsageWidgetList:
     @pytest.fixture
     def five_hours(self):
-        """Slot 1's and slot 2's five-hour figure, None for no such window; a test may parametrize it."""
-        return 8, 12
+        """The five-hour figure of slots 1 to 3, None for no such window; a test may parametrize it."""
+        return 8, 12, 17
 
     @pytest.fixture
     def widget_fleet(self, fleet, usage_api, five_hours):
-        # Slot 2 is the live one, so that its number is not the schema's 1.
+        # Slot 2 is the live one, the middle of three, so that its number is
+        # not the schema's 1, nor the first or the last of the roster.
         fleet.add(1, "a@example.com")
         fleet.add(2, "b@example.com")
+        fleet.add(3, "c@example.com")
         fleet.log_in(2, "b@example.com")
         fleet.switcher.set_alias("2", "work")
+        fleet.switcher.set_alias("3", "home")
         usage_api.answers = {
             "sk-1": usage_body(five_hours[0], 10, 15, spend=3, limit=700),
             "sk-2": usage_body(five_hours[1], 40, 30, spend=5, limit=900),
+            "sk-3": usage_body(five_hours[2], 23, 27, spend=4, limit=600),
         }
-        # Both read two days ago, as the store keeps them, then slot 1's
+        # All read two days ago, as the store keeps them, then slot 1's
         # token starts failing: its row carries last good usage and an error.
         real_clock = fleet.switcher._usage_store.clock
         fleet.switcher._usage_store.clock = lambda: real_clock() - 2 * DAY
@@ -819,70 +1124,89 @@ class TestUsageWidgetList:
         return fleet
 
     @staticmethod
-    def _assert_lists(capsys, argv: list[str], *, live: dict, five_hour: bool = True) -> None:
-        """``argv`` lists the widget fleet: slot 2 live at ``live``, slot 1 failing.
+    def _assert_lists(capsys, argv: list[str], five_hours, *, live: dict) -> None:
+        """``argv`` lists the widget fleet: slot 1 failing, slot 2 live at ``live``, slot 3 neither.
 
         Slot 1's last good reading is compared whole. No figure appears in
-        two windows, so none can stand in for another. ``five_hour`` says
-        whether the two readings have that window.
+        two windows, so none can stand in for another. ``five_hours`` is
+        the fixture's: slots 1 and 3 have that window or not, each by its
+        own figure there, and slot 2 by ``live``.
         """
         assert _cswap(argv) == 0
-        answer = _list_answer(capsys.readouterr().out, five_hour=five_hour)
+        answer = _list_answer(capsys.readouterr().out)
         assert answer["schemaVersion"] == 1
         assert answer["activeAccountNumber"] == 2
-        one, two = sorted(answer["accounts"], key=lambda row: row["number"])
+        one, two, three = sorted(answer["accounts"], key=lambda row: row["number"])
 
-        assert (two["number"], two["email"], two["alias"], two["active"]) == (
-            2, "b@example.com", "work", True,
-        )
+        # Each its own; slot 1, which has none, has no such key and not an empty one.
+        assert {row["number"]: row["alias"] for row in answer["accounts"] if "alias" in row} == {
+            2: "work", 3: "home",
+        }
+
+        assert (two["number"], two["email"], two["active"]) == (2, "b@example.com", True)
         assert two["usageStatus"] == "ok"
-        assert _usage_figures(two["usage"], five_hour=five_hour) == live
+        assert _usage_figures(two["usage"]) == live
 
         assert (one["number"], one["email"], one["active"]) == (1, "a@example.com", False)
         assert one["usage"] is None
         assert one["usageStatus"] == "unavailable"
         assert one["usageError"] == "http-500"
-        assert _usage_figures(one["lastGoodUsage"], five_hour=five_hour) == {
-            **({"fiveHour": 8} if five_hour else {}), "sevenDay": 10, "scoped": [("Fable", 15)],
+        assert _usage_figures(one["lastGoodUsage"]) == {
+            **_five_hour(five_hours[0]), "sevenDay": 10, "scoped": [("Fable", 15)],
             "spend": {"pct": 3, "used": 21, "limit": 700, "currency": "EUR"},
+        }
+
+        assert (three["number"], three["email"], three["active"]) == (3, "c@example.com", False)
+        assert three["usageStatus"] == "ok"
+        assert _usage_figures(three["usage"]) == {
+            **_five_hour(five_hours[2]), "sevenDay": 23, "scoped": [("Fable", 27)],
+            "spend": {"pct": 4, "used": 24, "limit": 600, "currency": "EUR"},
         }
 
         for usage in (
             two["usage"],  # four days into its week: compute_pace gives none in the first 24 hours
+            three["usage"],
             one["lastGoodUsage"],  # two days in, as a pace is measured at the fetch and not now
         ):
             for window in (usage["sevenDay"], *usage["scoped"]):
                 assert _PACE_KEYS <= window.keys(), window
 
     @pytest.mark.parametrize("fresh", [False, True])
-    def test_usage_widget_list_json_keys(self, widget_fleet, capsys, fresh):
+    def test_usage_widget_list_json_keys(self, widget_fleet, five_hours, capsys, fresh):
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
-        self._assert_lists(capsys, argv, live={
+        self._assert_lists(capsys, argv, five_hours, live={
             "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)],
             "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
         })
 
     @pytest.mark.parametrize("fresh", [False, True])
-    @pytest.mark.parametrize("five_hours", [(None, None)], ids=["no-five-hour"])
-    def test_usage_widget_list_leaves_out_a_window_not_reported(self, widget_fleet, capsys, fresh):
-        # As the owner's accounts are; a made-up window at 0 would draw a wrong session row.
+    @pytest.mark.parametrize("five_hours", [
+        (None, None, None),  # as the owner's accounts are
+        (8, None, 0),  # one with the window, the live one without, one at 0, which is a reading
+    ], ids=["no-five-hour", "mixed"])
+    def test_usage_widget_list_leaves_out_a_window_not_reported(
+        self, widget_fleet, five_hours, capsys, fresh
+    ):
+        # A made-up window at 0 would draw a wrong session row, and a window
+        # left out because another account has none would draw no row at all.
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
-        self._assert_lists(capsys, argv, five_hour=False, live={
+        self._assert_lists(capsys, argv, five_hours, live={
             "sevenDay": 40, "scoped": [("Fable", 30)],
             "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
         })
 
-    def test_usage_widget_fresh_measures_again(self, widget_fleet, usage_api, capsys):
+    def test_usage_widget_fresh_measures_again(self, widget_fleet, five_hours, usage_api, capsys):
         first = {
             "fiveHour": 12, "sevenDay": 40, "scoped": [("Fable", 30)],
             "spend": {"pct": 5, "used": 45, "limit": 900, "currency": "EUR"},
         }
-        self._assert_lists(capsys, ["list", "--json"], live=first)
+        self._assert_lists(capsys, ["list", "--json"], five_hours, live=first)
         before = usage_api.requests.count("sk-2")
         usage_api.answers["sk-2"] = usage_body(13, 41, 31, spend=6, limit=900)
-        self._assert_lists(capsys, ["list", "--json"], live=first)  # a reading this new is served
+        # A reading this new is served; the press measures now.
+        self._assert_lists(capsys, ["list", "--json"], five_hours, live=first)
         assert usage_api.requests.count("sk-2") == before
-        self._assert_lists(capsys, ["list", "--json", "--fresh"], live={  # the press measures now
+        self._assert_lists(capsys, ["list", "--json", "--fresh"], five_hours, live={
             "fiveHour": 13, "sevenDay": 41, "scoped": [("Fable", 31)],
             "spend": {"pct": 6, "used": 54, "limit": 900, "currency": "EUR"},
         })
@@ -890,7 +1214,8 @@ class TestUsageWidgetList:
 
     @pytest.mark.parametrize("fresh", [False, True])
     def test_usage_widget_reads_the_error_of_a_refused_list(self, widget_fleet, capsys, fresh):
-        widget_fleet.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        sequence = widget_fleet.switcher.sequence_file
+        _past_a_refusal(lambda: sequence.write_text('{"accounts": {"1": '))  # torn
         code = _cswap(["list", "--json"] + (["--fresh"] if fresh else []))
         assert _is_integer(code) and code == 1
         _assert_refused(capsys.readouterr().out)

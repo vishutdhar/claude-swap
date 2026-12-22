@@ -21,6 +21,21 @@ RESETS_AT = 1793774344
 # Links, the executable bit and the fake server (a shell script) are POSIX;
 # the menu bar that uses all this is macOS only.
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, modes, locks and shell scripts")
+
+
+def _a_listing_counts_links() -> bool:
+    with os.scandir(Path(__file__).parent) as entries:
+        (this,) = [entry for entry in entries if entry.name == Path(__file__).name]
+        return this.stat(follow_symlinks=False).st_nlink > 0
+
+
+# The rollout scan refuses a hard link by the link count in the folder's
+# listing. On Windows that count is always 0 (only ``os.lstat`` has it), so
+# there the scan, which the macOS menu bar alone runs, takes no file at all.
+LISTINGS_COUNT_LINKS = _a_listing_counts_links()
+needs_link_counts = pytest.mark.skipif(
+    not LISTINGS_COUNT_LINKS, reason="a folder's listing carries no link counts on Windows"
+)
 NOW = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 
 
@@ -156,6 +171,7 @@ def _day_folder(sessions: Path, when: float, days_back: int = 0) -> Path:
     return sessions / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
 
 
+@needs_link_counts
 def test_newest_rollout_reading_newest_timestamp_across_files(tmp_path):
     sessions = tmp_path / "sessions"
     today = _day_folder(sessions, NOW)
@@ -167,6 +183,7 @@ def test_newest_rollout_reading_newest_timestamp_across_files(tmp_path):
     assert reading.windows[0].pct == 44.0
 
 
+@needs_link_counts
 def test_newest_rollout_reading_looks_back_seven_days_and_reads_five_files(tmp_path):
     sessions = tmp_path / "sessions"
     week = _rollout(_day_folder(sessions, NOW, 6), "rollout-week.jsonl", _line(_record(pct=66.0, stamp="2026-10-26T09:00:00Z")))
@@ -964,7 +981,8 @@ def test_oversized_rollout_number_does_not_hide_valid_readings(tmp_path):
     os.utime(good, (NOW - 600, NOW - 600))
     os.utime(bad, (NOW - 60, NOW - 60))
     assert cu.read_rollout_tail(bad).windows[0].pct == 12.0  # the line before it still counts
-    assert cu.newest_rollout_reading(sessions, NOW).windows[0].pct == 44.0  # the scan survives
+    if LISTINGS_COUNT_LINKS:  # the scan alone reads a folder's listing; the parser and the tail do not
+        assert cu.newest_rollout_reading(sessions, NOW).windows[0].pct == 44.0  # the scan survives
 
 
 @pytest.mark.parametrize("field", ["window_minutes", "resets_at", "timestamp"])
@@ -1071,12 +1089,13 @@ def test_close_kills_the_childs_group_itself_when_the_worker_is_stuck(tmp_path, 
     group = cu.ChildGroup()
     monitor._child = group
     group.spawned(4242)
-    monitor._running = True  # a worker that never finishes
-    try:
-        assert monitor.close(timeout=0.2) is False
-    finally:
-        monitor._running = False
-    assert killed == [(4242, cu.signal.SIGKILL)]
+    if hasattr(cu.signal, "SIGKILL"):  # Windows has neither that signal nor process groups to send it to
+        monitor._running = True  # a worker that never finishes
+        try:
+            assert monitor.close(timeout=0.2) is False
+        finally:
+            monitor._running = False
+        assert killed == [(4242, cu.signal.SIGKILL)]
     group.reaping()
     assert group.kill() is False  # reaped: its group id is no longer ours to signal
 
@@ -1755,7 +1774,8 @@ def test_codex_home_resolution(tmp_path, monkeypatch):
     for odd in ("relative/dir", "~/elsewhere", ""):
         monkeypatch.setenv("CODEX_HOME", odd)
         assert cu.codex_home() == default, odd
-    assert cu.codex_home({"CODEX_HOME": "/given/home"}) == Path("/given/home")
+    given = tmp_path / "given" / "home"  # with a drive on Windows, where "/given/home" is not absolute
+    assert cu.codex_home({"CODEX_HOME": str(given)}) == given
 
 
 @posix_only

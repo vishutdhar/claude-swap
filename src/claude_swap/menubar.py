@@ -46,6 +46,7 @@ from claude_swap.locking import FileLock
 from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
 from claude_swap.json_output import DEAD_LOGIN_SENTINELS
+from claude_swap.process_detection import is_pid_alive
 from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
 
 ICON = "⇄"
@@ -1570,6 +1571,8 @@ def _launcher_pid(name: str) -> int | None:
 
 def _pid_alive(pid: int) -> bool:
     """Whether a process with this pid exists. Unknown counts as alive."""
+    if sys.platform == "win32":  # os.kill(pid, 0) is a console interrupt there
+        return pid > PID_MAX or is_pid_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import os
 import threading
 import time
 from pathlib import Path
@@ -77,10 +78,11 @@ class TestFileLock:
         assert lock.holds_path() is False  # not held
         assert lock.acquire(timeout=0) is True
         assert lock.holds_path() is True
-        lock_path.unlink()
-        assert lock.holds_path() is False  # deleted while held
-        lock_path.write_text("")
-        assert lock.holds_path() is False  # another file at the path now
+        if os.name == "posix":  # an open file can be neither deleted nor replaced on Windows
+            lock_path.unlink()
+            assert lock.holds_path() is False  # deleted while held
+            lock_path.write_text("")
+            assert lock.holds_path() is False  # another file at the path now
         lock.release()
         assert lock.holds_path() is False
 

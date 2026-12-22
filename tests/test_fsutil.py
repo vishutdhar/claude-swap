@@ -5,6 +5,9 @@ from __future__ import annotations
 import errno
 import os
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -141,6 +144,30 @@ class TestReadTextWithRetry:
         assert read_text_with_retry(target) == "payload"
         assert len(calls) == 4
 
+    def test_retries_a_refused_open_which_carries_no_winerror(self, tmp_path, monkeypatch):
+        """``open`` goes through the C runtime on Windows: a sharing violation
+        arrives as errno EACCES with ``winerror`` None. Only calls such as
+        ``os.replace`` carry the Windows number."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        target = tmp_path / "sequence.json"
+        target.write_text("payload")
+        calls = []
+        real_read = Path.read_text
+        err = PermissionError(errno.EACCES, "Permission denied")
+        err.winerror = None
+
+        def flaky(path_self, *a, **kw):
+            calls.append(1)
+            if len(calls) < 4:
+                raise err
+            return real_read(path_self, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", flaky)
+
+        assert read_text_with_retry(target) == "payload"
+        # Not exactly 4: the last read is real, and a scanner can refuse that one too.
+        assert len(calls) >= 4
+
     def test_gives_up_and_raises_after_attempts(self, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
         err = self._win_oserror(32)
@@ -168,6 +195,21 @@ class TestReadTextWithRetry:
             read_text_with_retry(tmp_path / "a")
         assert len(calls) == 1
 
+    def test_posix_refused_open_surfaces_immediately(self, tmp_path, monkeypatch):
+        """The same refusal as POSIX raises it: EACCES and no ``winerror`` at
+        all, which is the shape that is retried on Windows."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "linux")
+        calls = []
+
+        def fail(self, *a, **kw):
+            calls.append(1)
+            raise PermissionError(errno.EACCES, "Permission denied")
+
+        monkeypatch.setattr(Path, "read_text", fail)
+        with pytest.raises(PermissionError):
+            read_text_with_retry(tmp_path / "a")
+        assert len(calls) == 1
+
     def test_does_not_retry_a_non_contention_error(self, tmp_path, monkeypatch):
         monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
         calls = []
@@ -182,11 +224,145 @@ class TestReadTextWithRetry:
             read_text_with_retry(tmp_path / "a")
         assert len(calls) == 1
 
+    def test_does_not_retry_a_missing_file(self, tmp_path, monkeypatch):
+        """``open`` reports a missing file without a ``winerror`` too: only
+        EACCES is a refusal, so a first run does not wait for its files."""
+        monkeypatch.setattr("claude_swap.fsutil.sys.platform", "win32")
+        calls = []
+        real_read = Path.read_text
+
+        def counted(path_self, *a, **kw):
+            calls.append(1)
+            return real_read(path_self, *a, **kw)
+
+        monkeypatch.setattr(Path, "read_text", counted)
+        with pytest.raises(FileNotFoundError):
+            read_text_with_retry(tmp_path / "missing.json")
+        assert len(calls) == 1
+
     def test_rejects_nonpositive_attempts(self, tmp_path):
         target = tmp_path / "a.json"
         target.write_text("x")
         with pytest.raises(ValueError):
             read_text_with_retry(target, attempts=0)
+
+
+@contextmanager
+def _held_unshared(path: Path):
+    """``path`` held open by a handle that shares nothing, so that Windows
+    refuses every other open of it. Yields the function that lets go: the
+    handle is closed once, by the first call of it or at the end of the block.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    generic_read, share_nothing, open_existing = 0x80000000, 0, 3
+    sharing_violation = 32
+    deadline = time.monotonic() + 10
+    while True:
+        handle = kernel32.CreateFileW(
+            str(path), generic_read, share_nothing, None, open_existing, 0, None
+        )
+        if handle != wintypes.HANDLE(-1).value:
+            break
+        error = ctypes.get_last_error()
+        # A scanner may still have the new file open, and then a handle that
+        # shares nothing is refused as well.
+        assert error == sharing_violation and time.monotonic() < deadline, (
+            f"CreateFileW failed with Windows error {error}"
+        )
+        time.sleep(0.01)
+
+    closing = threading.Lock()  # taken once and kept, by whoever closes
+
+    def let_go():
+        if closing.acquire(blocking=False):
+            assert kernel32.CloseHandle(handle), (
+                f"CloseHandle failed with Windows error {ctypes.get_last_error()}"
+            )
+
+    try:
+        yield let_go
+    finally:
+        let_go()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="only Windows refuses to open a file that another handle does not share",
+)
+class TestReadTextWithRetryAgainstAHeldFile:
+    """The refusal made by Windows itself, not by an error raised by hand:
+    those tests are only as good as the shape this one finds."""
+
+    @pytest.fixture
+    def refusals(self, monkeypatch):
+        """Every error ``Path.read_text`` meets, in order; the read is real."""
+        seen = []
+        real_read = Path.read_text
+
+        def read_text(path_self, *a, **kw):
+            try:
+                return real_read(path_self, *a, **kw)
+            except OSError as e:
+                seen.append(e)
+                raise
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+        return seen
+
+    def test_a_refused_read_succeeds_once_the_holder_lets_go(self, tmp_path, refusals):
+        path = tmp_path / "sequence.json"
+        path.write_text("payload")
+
+        with _held_unshared(path) as let_go:
+            with pytest.raises(OSError) as info:
+                path.read_text(encoding="utf-8")
+            error = info.value
+            winerror = getattr(error, "winerror", None)
+            assert (type(error), error.errno, winerror) == (
+                PermissionError, errno.EACCES, None,
+            ), (
+                f"a refused open raised {type(error).__name__} with "
+                f"errno {error.errno} and winerror {winerror}"
+            )
+
+            def holder():
+                """Lets go about 30 ms after the helper's first refused read."""
+                deadline = time.monotonic() + 10
+                while len(refusals) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                time.sleep(0.03)
+                let_go()
+
+            thread = threading.Thread(target=holder)
+            thread.start()
+            try:
+                # 40 attempts wait 8.25 s in all, the default 10 only 0.75 s:
+                # a holder that gets no turn for a second is still waited out.
+                assert read_text_with_retry(path, attempts=40) == "payload"
+            finally:
+                thread.join(15)
+        assert not thread.is_alive()
+        assert len(refusals) > 1  # the helper met a refusal and read past it
+
+    def test_gives_up_on_a_file_that_stays_held(self, tmp_path, refusals):
+        path = tmp_path / "sequence.json"
+        path.write_text("payload")
+
+        with _held_unshared(path):
+            with pytest.raises(PermissionError):
+                read_text_with_retry(path, attempts=3)
+            assert len(refusals) == 3
+        assert read_text_with_retry(path) == "payload"  # nothing holds it now
 
 
 class TestSkipifArgumentsAreEvaluatedEverywhere:
