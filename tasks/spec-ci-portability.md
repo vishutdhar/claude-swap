@@ -58,7 +58,9 @@ Decision: the helper is corrected in the fork, on Windows only: a refused `open`
 
 Proof, on the runner and not by a stand-in alone: one test that runs only on Windows makes a real refusal (it holds the file open with no sharing), shows the shape of the error a plain read then gets, and shows that the helper's read succeeds once the holder lets go. The stress test of the attempts file keeps its assertions; where a reader can be refused its writer rests a few milliseconds between two replaces, and on POSIX its loop is unchanged. On every system the test fails if its writer thread ends before the last read.
 
-If the Windows-only test shows another error shape than the one stated here, this decision is open again: the test's result rules, not this text.
+The runner has answered (2026-12-22, at 285224a): the Windows-only test ran and passed, so a refused `open` on a real Windows is a `PermissionError` with `EACCES` and no Windows error number, and the corrected helper reads past it.
+
+Accepted cost of the decision, on Windows only and only when one of the tool's own files refuses every open for good (a broken install, on which the command fails either way): each read of that file now spends the helper's whole schedule, about 0.75 s, before it gives up. A switch reads the live config three times (2.3 s in all, one read under the switch locks). An attempts file that can be neither read nor replaced costs each account's worker that wait under the store's locks. A passing refusal, which is what the helper exists for, costs milliseconds. These two cases are named when the correction goes upstream.
 
 ## 4. Item 14: the contract gaps (tests only, `tests/test_external_callers_contract.py`)
 
