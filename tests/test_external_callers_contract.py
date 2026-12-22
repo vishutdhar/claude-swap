@@ -742,17 +742,17 @@ class TestRotationJobEventStream:
         assert switch["from"] is None
         assert switch["to"] == {"number": 2, "email": "b@example.com"}
         assert switch["dryRun"] is dry_run
-        # A live switch signs in account 2 and keeps a copy of a credential
-        # the sign out left behind. A dry run does neither.
-        switcher = three_accounts.switcher
-        kept = [switcher._store._read_unclaimed_credential(entry)[0]
-                for entry in switcher.list_unclaimed_credentials()]
+        # A live switch signs in account 2; a dry run leaves the login and the
+        # config as the sign out left them. The safety copy of a credential
+        # left behind is not read here. tests/test_switcher.py pins its text
+        # (test_unmanaged_live_login_stashed_before_activation) and that it is
+        # kept when no config names an account
+        # (test_orphaned_live_login_without_config_identity_is_stashed).
         if dry_run:
-            assert kept == [] and not config.exists()
+            assert not config.exists()
             now = _after_command(credential) if credential.exists() else None
             assert now == (None if credential_gone else left_behind)
         else:
-            assert kept == ([] if credential_gone else [left_behind])
             _assert_signed_in_as_2(three_accounts)
 
 
