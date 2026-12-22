@@ -1367,7 +1367,8 @@ def test_create_dashboard_script_is_owner_only_executable(tmp_path: Path):
     assert path.parent == tmp_path
     assert path.name.startswith("open-dashboard.") and path.name.endswith(".command")
     assert path.read_text() == "#!/bin/sh\necho hi\n"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    if os.name == "posix":  # Windows has no owner, group and other bits to set
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
 def test_create_dashboard_script_never_reuses_a_name(tmp_path: Path):
