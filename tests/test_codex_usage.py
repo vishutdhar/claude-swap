@@ -22,6 +22,20 @@ RESETS_AT = 1793774344
 # Links, the executable bit and the fake server (a shell script) are POSIX;
 # the menu bar that uses all this is macOS only.
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX links, modes, locks and shell scripts")
+
+
+def _a_listing_counts_links() -> bool:
+    with os.scandir(Path(__file__).parent) as entries:
+        (this,) = [entry for entry in entries if entry.name == Path(__file__).name]
+        return this.stat(follow_symlinks=False).st_nlink > 0
+
+
+# The rollout scan refuses a hard link by the link count in the folder's
+# listing. On Windows that count is always 0 (only ``os.lstat`` has it), so
+# there the scan, which the macOS menu bar alone runs, takes no file at all.
+needs_link_counts = pytest.mark.skipif(
+    not _a_listing_counts_links(), reason="a folder's listing carries no link counts on Windows"
+)
 NOW = datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
 
 
@@ -157,6 +171,7 @@ def _day_folder(sessions: Path, when: float, days_back: int = 0) -> Path:
     return sessions / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
 
 
+@needs_link_counts
 def test_newest_rollout_reading_newest_timestamp_across_files(tmp_path):
     sessions = tmp_path / "sessions"
     today = _day_folder(sessions, NOW)
@@ -168,6 +183,7 @@ def test_newest_rollout_reading_newest_timestamp_across_files(tmp_path):
     assert reading.windows[0].pct == 44.0
 
 
+@needs_link_counts
 def test_newest_rollout_reading_looks_back_seven_days_and_reads_five_files(tmp_path):
     sessions = tmp_path / "sessions"
     week = _rollout(_day_folder(sessions, NOW, 6), "rollout-week.jsonl", _line(_record(pct=66.0, stamp="2026-10-26T09:00:00Z")))
@@ -948,6 +964,7 @@ def test_close_before_any_read_launches_nothing(tmp_path):
 HUGE = "1" + "0" * 400  # a valid JSON integer that no float can hold
 
 
+@needs_link_counts
 def test_oversized_rollout_number_does_not_hide_valid_readings(tmp_path):
     bad_line = _line(_record(pct=1.0, stamp="2026-11-01T11:59:00Z")).replace(
         '"used_percent": 1.0', f'"used_percent": {HUGE}'
