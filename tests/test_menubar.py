@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import plistlib
-import re
 import shlex
 import shutil
 import stat
@@ -2655,12 +2654,15 @@ def new_york(monkeypatch):
 
 
 def _assert_spoken(said, sentence, new_york):
-    """``said`` is ``sentence``, or with no New York clock the same words before some date."""
+    """``said`` is ``sentence``, or with no New York clock the same words before some date.
+
+    The date has no pattern there: the month's name follows the process's locale.
+    """
     if new_york or sentence is None:
         assert said == sentence
     else:
         words = sentence[:sentence.index("use by ") + len("use by ")]
-        assert re.fullmatch(re.escape(words) + r"[A-Z][a-z]{2} \d{1,2}", said), said
+        assert said.startswith(words) and said[len(words):].strip(), said
 
 
 @pytest.mark.parametrize("kwargs, badge", [
