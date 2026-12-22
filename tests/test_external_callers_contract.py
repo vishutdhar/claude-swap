@@ -16,9 +16,10 @@ refused as the network guard would.
 
 Every JSON document a test reads from cswap goes through the helper for its
 kind, which checks the type of each value the row names; a line of an event
-stream does so also when the test does not ask for its kind. ``==`` cannot:
-true, 1.0 and 1 compare equal in Python and are three different things to a
-caller. The test then compares each of those values that its fixture fixes.
+stream is checked also when the test does not ask for its kind, and then in
+whichever shape the engine prints that kind. ``==`` cannot: true, 1.0 and 1
+compare equal in Python and are three different things to a caller. The test
+then compares each of those values that its fixture fixes.
 """
 
 from __future__ import annotations
@@ -212,16 +213,16 @@ def _cswap(argv: list[str]) -> int:
 def _json_lines(out: str) -> list[dict]:
     """The rotation job's reader: one object per non-empty stdout line.
 
-    Every line of a kind row C4 names is checked by that kind's helper here,
-    whether the test asks for the kind or not.
+    Every line of a kind row C4 names is checked here, whether the test asks
+    for the kind or not (``_LINE_CHECKS``).
     """
     lines = [line for line in out.splitlines() if line.strip()]
     events = [json.loads(line) for line in lines]
     assert all(isinstance(e, dict) for e in events)
     for event in events:
-        helper = _EVENT_HELPERS.get(event.get("event"))
-        if helper is not None:
-            helper([event])  # a stream of this line alone: a kind may come more than once
+        check = _LINE_CHECKS.get(event.get("event"))
+        if check is not None:
+            check(event)
     return events
 
 
@@ -320,6 +321,13 @@ def _serve(monkeypatch, readings):
     monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", _entries_for(readings))
 
 
+def _name_in_config(fleet: Fleet, email: str) -> None:
+    """The live config names ``email``, an account cswap does not manage; the login stays as it is."""
+    (fleet.home / ".claude.json").write_text(json.dumps({
+        "oauthAccount": {"emailAddress": email, "accountUuid": "uuid-x"},
+    }))
+
+
 def _is_integer(value) -> bool:
     return type(value) is int  # not true and not 1.0, which compare equal to 1
 
@@ -333,67 +341,115 @@ def _is_account_ref(value) -> bool:
     return isinstance(value, dict) and _is_integer(value["number"]) and isinstance(value["email"], str)
 
 
-def _the_event(events: list[dict], kind: str) -> dict:
-    (event,) = [e for e in events if e["event"] == kind]
-    return event
+def _is_unmanaged_ref(value) -> bool:
+    """An account cswap does not manage, as it names one: null for its number."""
+    return isinstance(value, dict) and value["number"] is None and isinstance(value["email"], str)
 
 
-def _poll_event(events: list[dict]) -> dict:
-    """The stream's one ``poll`` event, every value of the type row C4 states.
+def _check_poll_line(poll: dict) -> None:
+    """A ``poll`` in any shape the engine prints, every value of its type.
 
     The rotation job uses the active number as an integer and every
-    percentage as a number, a headroom also as null.
+    percentage as a number, a headroom also as null. ``active`` is null when
+    no managed login is live, and then no account is read. ``windowsPct`` has
+    the accounts whose headroom is known and is left out when there is none;
+    ``fetchErrors`` and ``weeklyThreshold`` are left out too, never empty.
     """
-    poll = _the_event(events, "poll")
-    assert _is_account_ref(poll["active"]), poll["active"]
-    headroom, windows = poll["headroomPct"], poll["windowsPct"]
+    active, headroom = poll["active"], poll["headroomPct"]
+    assert active is None or _is_account_ref(active), active
     assert isinstance(headroom, dict)
+    assert active is not None or headroom == {}, headroom
     for num, left in headroom.items():
         assert isinstance(num, str) and (left is None or _is_number(left)), (num, left)
-    assert isinstance(windows, dict)
-    for num, window in windows.items():
-        assert isinstance(num, str) and isinstance(window, dict), (num, window)
-        for label, pct in window.items():
-            assert isinstance(label, str) and _is_number(pct), (num, label, pct)
-    return poll
+    known = {num for num, left in headroom.items() if left is not None}
+    assert ("windowsPct" in poll) is bool(known), poll
+    if known:
+        windows = poll["windowsPct"]
+        assert isinstance(windows, dict) and windows.keys() == known, windows
+        for num, window in windows.items():
+            assert isinstance(window, dict) and window, (num, window)
+            for label, pct in window.items():
+                assert isinstance(label, str) and _is_number(pct), (num, label, pct)
+    if "fetchErrors" in poll:
+        errors = poll["fetchErrors"]
+        assert isinstance(errors, dict) and errors, errors
+        assert errors.keys() <= headroom.keys() - known, errors
+        assert all(isinstance(error, str) and error for error in errors.values()), errors
+    assert _is_number(poll["threshold"]), poll["threshold"]
+    assert _is_number(poll.get("weeklyThreshold", 0)), poll["weeklyThreshold"]
 
 
-def _switch_event(events: list[dict]) -> dict:
-    """The stream's one ``switch`` event: two integer numbers, ``dryRun`` a Boolean."""
-    switch = _the_event(events, "switch")
-    assert _is_integer(switch["from"]["number"]), switch["from"]
+def _check_switch_line(switch: dict) -> None:
+    """A ``switch`` in any shape the engine prints, every value of its type.
+
+    ``from`` is null when no login was live any more. A live switch can also
+    leave an account cswap does not manage; a dry run never names one.
+    """
+    left = switch["from"]
+    assert isinstance(switch["dryRun"], bool)
+    assert left is None or _is_account_ref(left) or (
+        _is_unmanaged_ref(left) and not switch["dryRun"]
+    ), switch
     assert _is_account_ref(switch["to"]), switch["to"]
     assert isinstance(switch["trigger"], str)
-    assert isinstance(switch["dryRun"], bool)
-    return switch
+    assert isinstance(switch["warnings"], list)
+    assert all(isinstance(warning, str) for warning in switch["warnings"]), switch["warnings"]
 
 
-def _no_switch_event(events: list[dict]) -> dict:
-    """The stream's one ``no-switch`` event: ``reason`` and ``detail`` are text."""
-    no_switch = _the_event(events, "no-switch")
+def _check_no_switch_line(no_switch: dict) -> None:
+    """A ``no-switch``, which has one shape: ``reason`` and ``detail`` are text."""
     assert isinstance(no_switch["reason"], str)
     assert isinstance(no_switch["detail"], str)  # free wording, and it may be empty
-    return no_switch
 
 
-def _quarantine_event(events: list[dict]) -> dict:
-    """The stream's one ``account-quarantined`` event: its number is text, unlike a switch's."""
-    quarantined = _the_event(events, "account-quarantined")
+def _check_quarantine_line(quarantined: dict) -> None:
+    """An ``account-quarantined``, which has one shape: its number is text, unlike a switch's."""
     for field in ("number", "email", "reason"):
         assert isinstance(quarantined[field], str), (field, quarantined[field])
-    return quarantined
 
 
 # The kinds row C4 names. ``_json_lines`` leaves every other line alone, since
 # the row says nothing about it: ``account-unquarantined``, ``all-exhausted``,
 # ``sleep``, ``error`` and ``config-warning``, and the line of a refused run,
 # which has an ``error`` object and no ``event``.
-_EVENT_HELPERS = {
-    "poll": _poll_event,
-    "switch": _switch_event,
-    "no-switch": _no_switch_event,
-    "account-quarantined": _quarantine_event,
+_LINE_CHECKS = {
+    "poll": _check_poll_line,
+    "switch": _check_switch_line,
+    "no-switch": _check_no_switch_line,
+    "account-quarantined": _check_quarantine_line,
 }
+
+
+def _the_event(events: list[dict], kind: str) -> dict:
+    """The stream's one event of ``kind``, in any shape the engine prints it."""
+    (event,) = [e for e in events if e["event"] == kind]
+    _LINE_CHECKS[kind](event)
+    return event
+
+
+def _poll_event(events: list[dict]) -> dict:
+    """The stream's one ``poll`` event, populated: an active account and the windows read."""
+    poll = _the_event(events, "poll")
+    assert _is_account_ref(poll["active"]), poll["active"]
+    assert isinstance(poll["windowsPct"], dict)
+    return poll
+
+
+def _switch_event(events: list[dict]) -> dict:
+    """The stream's one ``switch`` event, from one managed account to another."""
+    switch = _the_event(events, "switch")
+    assert _is_integer(switch["from"]["number"]), switch["from"]
+    return switch
+
+
+def _no_switch_event(events: list[dict]) -> dict:
+    """The stream's one ``no-switch`` event."""
+    return _the_event(events, "no-switch")
+
+
+def _quarantine_event(events: list[dict]) -> dict:
+    """The stream's one ``account-quarantined`` event."""
+    return _the_event(events, "account-quarantined")
 
 
 def _assert_polled_at_50_20_30(events: list[dict]) -> None:
@@ -584,6 +640,73 @@ class TestRotationJobEventStream:
         assert quarantined["email"] == "b@example.com"
         assert quarantined["reason"] == "invalid_grant"  # no login stored reads as a dead one
         assert _no_switch_event(events)["reason"] == "no-viable-target"
+
+    # The shapes the engine prints when it has less to say. The reader takes
+    # them, and each is a real line of the job's own command.
+
+    @pytest.mark.parametrize("live_email, reason", [
+        (None, "no-active-account"),
+        ("x@example.com", "unmanaged-active-account"),
+    ])
+    def test_rotation_job_reads_a_poll_with_no_managed_login_live(self, fleet, capsys, live_email, reason):
+        fleet.add(1, "a@example.com")
+        if live_email is not None:
+            _name_in_config(fleet, live_email)
+        assert _cswap(ROTATION_PHASE_1) == 2
+        events = _json_lines(capsys.readouterr().out)
+        poll = _the_event(events, "poll")
+        assert poll["active"] is None
+        assert poll["headroomPct"] == {}  # no account is read, the managed ones neither
+        assert "windowsPct" not in poll
+        assert _no_switch_event(events)["reason"] == reason
+
+    def test_rotation_job_reads_a_poll_with_no_known_windows(self, three_accounts, usage_api, capsys):
+        set_setting(three_accounts.switcher.backup_dir, "autoswitch.weeklyThreshold", 97)
+        usage_api.answers = {"sk-1": 500, "sk-2": 500, "sk-3": 500}
+        assert _cswap(ROTATION_PHASE_1) == 2
+        events = _json_lines(capsys.readouterr().out)
+        poll = _the_event(events, "poll")
+        assert poll["active"] == {"number": 1, "email": "a@example.com"}
+        assert poll["headroomPct"] == {"1": None, "2": None, "3": None}
+        assert "windowsPct" not in poll
+        assert {"fetchErrors", "weeklyThreshold"} <= poll.keys()  # the other two a poll may leave out
+        assert _no_switch_event(events)["reason"] == "active-usage-unknown"
+
+    def test_rotation_job_reads_a_switch_from_an_account_that_has_no_number(
+        self, three_accounts, monkeypatch, capsys
+    ):
+        # The login is account 1's while the config names an account cswap
+        # does not manage: the switch says it left that one.
+        _name_in_config(three_accounts, "x@example.com")
+        _serve(monkeypatch, {
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
+        })
+        assert _cswap(ROTATION_PHASE_1) == 0
+        switch = _the_event(_json_lines(capsys.readouterr().out), "switch")
+        assert switch["from"] == {"number": None, "email": "x@example.com"}
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_rotation_job_reads_a_switch_from_no_account(self, three_accounts, monkeypatch, capsys, dry_run):
+        # Signed out while the engine was reading the usage.
+        read = _entries_for({
+            "1": _reading(50, 5 * DAY, 40),
+            "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
+            "3": _reading(30, 4 * DAY, 25),
+        })
+
+        def entries(self, *args, **kwargs):
+            (three_accounts.home / ".claude.json").unlink(missing_ok=True)
+            return read(self, *args, **kwargs)
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
+        assert _cswap(ROTATION_PHASE_1 + (["--dry-run"] if dry_run else [])) == 0
+        switch = _the_event(_json_lines(capsys.readouterr().out), "switch")
+        assert switch["from"] is None
+        assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["dryRun"] is dry_run
 
 
 # --- C5: switch N --json --------------------------------------------------------------
