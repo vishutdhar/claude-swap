@@ -33,6 +33,8 @@ The eight distinct failing tests are all the fork's own. Their causes, as read f
 | 7 | `test_locking.py::TestFileLock::test_holds_path_follows_the_file_at_the_path` | Windows | That an open file can be replaced (WinError 32) |
 | 8 | `test_menubar.py::test_create_dashboard_script_is_owner_only_executable` | Windows | A file mode of 0700 |
 
+After the first push (f917c40) the workflow gave: Linux green on all four versions; Windows to its end with 5,441 passed, 296 skipped and 1 failed. So the interrupt was the liveness probe described below. The one failure left is `test_usage_store.py::TestLimitResetsAttemptsAcrossReadersAndProcesses::test_holds_during_atomic_replace_sees_complete_entry`, and reading it showed a fault that is not the test's alone (decision D1 in section 3a).
+
 The likely cause of the interrupt, to be proven by the workflow and not assumed: `os.kill(pid, 0)`. On POSIX that asks whether a process exists. On Windows the same call sends a console interrupt to the process group `pid`. The fork has it in `menubar._pid_alive` (the sweep of stale dashboard scripts) and in a helper of `tests/test_codex_usage.py`. The tool's own portable probe is `process_detection.is_pid_alive`.
 
 ## 3. Rules
@@ -45,6 +47,18 @@ The likely cause of the interrupt, to be proven by the workflow and not assumed:
 6. **The workflow file is not changed.** In particular no job is removed and no test selection is added per system (its own comment says why).
 7. **No new feature and no refactor.** A production change is made only under rule 3, is as small as the rule needs, and is listed with its ruling.
 8. Text the fork writes carries no em dash and no emoji. Synthetic fixtures only.
+
+## 3a. Decision D1: a read that Windows refuses for a moment
+
+The fork's attempts file (`LimitResetsAttempts`) is replaced by a rename and read without the lock. On Windows a read that arrives while the file is being replaced, or while a scanner has it open, is refused. The fork's reader took a refused read for an empty file: a reservation then looks lost, and inside `reserve` the other accounts' stamps would be written away. Upstream has a helper for exactly this, `fsutil.read_text_with_retry`, and the fork's reader now uses it.
+
+The helper does not work on a real Windows, by what the interpreter's source says: it retries only when the error carries a Windows error number (5, 32 or 33), and a refused `open` carries none. `open` goes through the C runtime there, which reports `EACCES` alone; only calls such as `os.replace` carry the Windows number. Every test of the helper sets the number by hand, so none shows it.
+
+Decision: the helper is corrected in the fork, on Windows only: a refused `open` (`EACCES` with no Windows error number) counts as a passing refusal and is retried on the helper's own schedule. macOS and Linux do not change (the helper leaves POSIX untouched, and still does). The correction lives in upstream's own function because the cause is there; it is small, and it is to go upstream as a change of its own.
+
+Proof, on the runner and not by a stand-in alone: one test that runs only on Windows makes a real refusal (it holds the file open with no sharing), shows the shape of the error a plain read then gets, and shows that the helper's read succeeds once the holder lets go. The stress test of the attempts file keeps its assertions; where a reader can be refused its writer rests a few milliseconds between two replaces, and on POSIX its loop is unchanged. On every system the test fails if its writer thread ends before the last read.
+
+If the Windows-only test shows another error shape than the one stated here, this decision is open again: the test's result rules, not this text.
 
 ## 4. Item 14: the contract gaps (tests only, `tests/test_external_callers_contract.py`)
 
