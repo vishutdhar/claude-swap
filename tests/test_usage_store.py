@@ -2749,6 +2749,7 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
             for _ in range(600):
                 holds.append(attempts.holds("acct-1", token))
                 sizes.add(len(attempts.read()))
+            assert thread.is_alive()  # the file was being replaced up to the last read
         finally:
             stop.set()
             thread.join(10)
