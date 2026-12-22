@@ -86,12 +86,27 @@ def _far_future_ms() -> int:
     return int((time.time() + 30 * DAY) * 1000)
 
 
-def _after_command(path: Path) -> str:
-    """The text of a file as a command left it, read with cswap's own retrying reader.
+def _text_of(path: Path) -> str:
+    """The text of a file just written, read with cswap's own retrying reader.
 
-    On Windows a scanner can refuse the first open of a file just written.
+    On Windows a scanner can refuse the first open of such a file.
     """
     return fsutil.read_text_with_retry(path)
+
+
+def _past_a_refusal(change) -> None:
+    """``change()``, a test's own removal or overwrite of a file just written.
+
+    The same scanner can refuse these. It lets go within milliseconds, so the
+    change is tried for about a second before its error is raised.
+    """
+    for _ in range(20):
+        try:
+            change()
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    change()
 
 
 # --- a synthetic fleet --------------------------------------------------------------
@@ -146,7 +161,7 @@ class Fleet:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def sequence(self) -> dict:
-        return json.loads(_after_command(self.switcher.sequence_file))
+        return json.loads(_text_of(self.switcher.sequence_file))
 
 
 @pytest.fixture
@@ -332,9 +347,8 @@ def _serve(monkeypatch, readings):
 
 def _name_in_config(fleet: Fleet, email: str) -> None:
     """The live config names ``email``, an account cswap does not manage; the login stays as it is."""
-    (fleet.home / ".claude.json").write_text(json.dumps({
-        "oauthAccount": {"emailAddress": email, "accountUuid": "uuid-x"},
-    }))
+    config = json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": "uuid-x"}})
+    _past_a_refusal(lambda: (fleet.home / ".claude.json").write_text(config))
 
 
 def _is_integer(value) -> bool:
@@ -488,10 +502,10 @@ def _assert_moved_from_1_to_2(events: list[dict], *, dry_run: bool) -> None:
 
 def _assert_signed_in_as_2(fleet: Fleet) -> None:
     """The live login has account 2's access and refresh token, and the config its address and uuid."""
-    live = json.loads(_after_command(fleet.home / ".claude" / ".credentials.json"))
+    live = json.loads(_text_of(fleet.home / ".claude" / ".credentials.json"))
     assert live["claudeAiOauth"]["accessToken"] == "sk-2"
     assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
-    config = json.loads(_after_command(fleet.home / ".claude.json"))
+    config = json.loads(_text_of(fleet.home / ".claude.json"))
     assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
 
 
@@ -547,7 +561,8 @@ class TestRotationJobExitCodes:
         assert three_accounts.switcher.current_account_number() == "1"
 
     def test_rotation_job_exit_1_on_an_error(self, three_accounts, capsys):
-        three_accounts.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        sequence = three_accounts.switcher.sequence_file
+        _past_a_refusal(lambda: sequence.write_text('{"accounts": {"1": '))  # torn
         assert _cswap(ROTATION_PHASE_1) == 1
         # No poll event: the store is refused before any usage is read, and the
         # stream is the error alone, which row C4 does not name.
@@ -717,7 +732,7 @@ class TestRotationJobEventStream:
         # gone, and in a full sign out the credential with it.
         config = three_accounts.home / ".claude.json"
         credential = three_accounts.home / ".claude" / ".credentials.json"
-        left_behind = credential.read_text()
+        left_behind = _text_of(credential)
         read = _entries_for({
             "1": _reading(50, 5 * DAY, 40),
             "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
@@ -731,9 +746,9 @@ class TestRotationJobEventStream:
             # them would remove again what the command itself had written.
             if not signed_out:
                 signed_out.append(True)
-                config.unlink()
+                _past_a_refusal(config.unlink)
                 if credential_gone:
-                    credential.unlink()
+                    _past_a_refusal(credential.unlink)
             return read(self, *args, **kwargs)
 
         monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
@@ -750,7 +765,7 @@ class TestRotationJobEventStream:
         # (test_orphaned_live_login_without_config_identity_is_stashed).
         if dry_run:
             assert not config.exists()
-            now = _after_command(credential) if credential.exists() else None
+            now = _text_of(credential) if credential.exists() else None
             assert now == (None if credential_gone else left_behind)
         else:
             _assert_signed_in_as_2(three_accounts)
@@ -1102,7 +1117,8 @@ class TestUsageWidgetList:
 
     @pytest.mark.parametrize("fresh", [False, True])
     def test_usage_widget_reads_the_error_of_a_refused_list(self, widget_fleet, capsys, fresh):
-        widget_fleet.switcher.sequence_file.write_text('{"accounts": {"1": ')  # torn
+        sequence = widget_fleet.switcher.sequence_file
+        _past_a_refusal(lambda: sequence.write_text('{"accounts": {"1": '))  # torn
         code = _cswap(["list", "--json"] + (["--fresh"] if fresh else []))
         assert _is_integer(code) and code == 1
         _assert_refused(capsys.readouterr().out)
