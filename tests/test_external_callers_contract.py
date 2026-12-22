@@ -822,21 +822,25 @@ def _assert_refused(out: str) -> None:
 class TestUsageWidgetList:
     @pytest.fixture
     def five_hours(self):
-        """Slot 1's and slot 2's five-hour figure, None for no such window; a test may parametrize it."""
-        return 8, 12
+        """The five-hour figure of slots 1 to 3, None for no such window; a test may parametrize it."""
+        return 8, 12, 17
 
     @pytest.fixture
     def widget_fleet(self, fleet, usage_api, five_hours):
-        # Slot 2 is the live one, so that its number is not the schema's 1.
+        # Slot 2 is the live one, the middle of three, so that its number is
+        # not the schema's 1, nor the first or the last of the roster.
         fleet.add(1, "a@example.com")
         fleet.add(2, "b@example.com")
+        fleet.add(3, "c@example.com")
         fleet.log_in(2, "b@example.com")
         fleet.switcher.set_alias("2", "work")
+        fleet.switcher.set_alias("3", "home")
         usage_api.answers = {
             "sk-1": usage_body(five_hours[0], 10, 15, spend=3, limit=700),
             "sk-2": usage_body(five_hours[1], 40, 30, spend=5, limit=900),
+            "sk-3": usage_body(five_hours[2], 23, 27, spend=4, limit=600),
         }
-        # Both read two days ago, as the store keeps them, then slot 1's
+        # All read two days ago, as the store keeps them, then slot 1's
         # token starts failing: its row carries last good usage and an error.
         real_clock = fleet.switcher._usage_store.clock
         fleet.switcher._usage_store.clock = lambda: real_clock() - 2 * DAY
@@ -847,20 +851,22 @@ class TestUsageWidgetList:
 
     @staticmethod
     def _assert_lists(capsys, argv: list[str], *, live: dict, five_hour: bool = True) -> None:
-        """``argv`` lists the widget fleet: slot 2 live at ``live``, slot 1 failing.
+        """``argv`` lists the widget fleet: slot 1 failing, slot 2 live at ``live``, slot 3 neither.
 
         Slot 1's last good reading is compared whole. No figure appears in
         two windows, so none can stand in for another. ``five_hour`` says
-        whether the two readings have that window.
+        whether the three readings have that window.
         """
         assert _cswap(argv) == 0
         answer = _list_answer(capsys.readouterr().out, five_hour=five_hour)
         assert answer["schemaVersion"] == 1
         assert answer["activeAccountNumber"] == 2
-        one, two = sorted(answer["accounts"], key=lambda row: row["number"])
+        one, two, three = sorted(answer["accounts"], key=lambda row: row["number"])
 
-        # An account with no alias has no such key, not an empty one.
-        assert {row["number"]: row["alias"] for row in answer["accounts"] if "alias" in row} == {2: "work"}
+        # Each its own; slot 1, which has none, has no such key and not an empty one.
+        assert {row["number"]: row["alias"] for row in answer["accounts"] if "alias" in row} == {
+            2: "work", 3: "home",
+        }
 
         assert (two["number"], two["email"], two["active"]) == (2, "b@example.com", True)
         assert two["usageStatus"] == "ok"
@@ -875,8 +881,16 @@ class TestUsageWidgetList:
             "spend": {"pct": 3, "used": 21, "limit": 700, "currency": "EUR"},
         }
 
+        assert (three["number"], three["email"], three["active"]) == (3, "c@example.com", False)
+        assert three["usageStatus"] == "ok"
+        assert _usage_figures(three["usage"], five_hour=five_hour) == {
+            **({"fiveHour": 17} if five_hour else {}), "sevenDay": 23, "scoped": [("Fable", 27)],
+            "spend": {"pct": 4, "used": 24, "limit": 600, "currency": "EUR"},
+        }
+
         for usage in (
             two["usage"],  # four days into its week: compute_pace gives none in the first 24 hours
+            three["usage"],
             one["lastGoodUsage"],  # two days in, as a pace is measured at the fetch and not now
         ):
             for window in (usage["sevenDay"], *usage["scoped"]):
@@ -891,7 +905,7 @@ class TestUsageWidgetList:
         })
 
     @pytest.mark.parametrize("fresh", [False, True])
-    @pytest.mark.parametrize("five_hours", [(None, None)], ids=["no-five-hour"])
+    @pytest.mark.parametrize("five_hours", [(None, None, None)], ids=["no-five-hour"])
     def test_usage_widget_list_leaves_out_a_window_not_reported(self, widget_fleet, capsys, fresh):
         # As the owner's accounts are; a made-up window at 0 would draw a wrong session row.
         argv = ["list", "--json"] + (["--fresh"] if fresh else [])
