@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import stat
@@ -2638,14 +2639,28 @@ def _with_resets(usage=None, **kwargs):
 
 @pytest.fixture
 def new_york(monkeypatch):
-    """Local time in New York, as on the owner's Mac, for the spoken date."""
+    """Local time in New York, as on the owner's Mac, for the spoken date.
+
+    True where it is set. Windows has no ``time.tzset``: there the clock stays
+    the machine's own, and only the date itself goes unchecked.
+    """
     if not hasattr(_time, "tzset"):
-        pytest.skip("no time.tzset on Windows, so no New York clock for the test")
+        yield False
+        return
     monkeypatch.setenv("TZ", "America/New_York")
     _time.tzset()
-    yield
+    yield True
     monkeypatch.undo()
     _time.tzset()
+
+
+def _assert_spoken(said, sentence, new_york):
+    """``said`` is ``sentence``, or with no New York clock the same words before some date."""
+    if new_york or sentence is None:
+        assert said == sentence
+    else:
+        words = sentence[:sentence.index("use by ") + len("use by ")]
+        assert re.fullmatch(re.escape(words) + r"[A-Z][a-z]{2} \d{1,2}", said), said
 
 
 @pytest.mark.parametrize("kwargs, badge", [
@@ -2706,7 +2721,7 @@ def test_remaining_grant_stays_visible_after_earliest_grant_expires(new_york):
     usage = {**_USAGE, "limit_resets": _resets(spent, live)}
     for at in (_UR_NOW, _UR_NOW + 31):
         assert menubar.limit_resets_badge(usage, at) == ("UR 1", "ok")
-        assert menubar.limit_resets_spoken(usage, at) == "1 limit reset, use by Nov 30"
+        _assert_spoken(menubar.limit_resets_spoken(usage, at), "1 limit reset, use by Nov 30", new_york)
     assert menubar.format_account_label(2, "a@x.com", usage, _UR_NOW + 31).endswith("$ 30% · UR 1")
     december = _dt.datetime(2026, 12, 1, 4, 59, tzinfo=_dt.timezone.utc).timestamp()
     assert menubar.limit_resets_badge(usage, december) is None  # both ended
@@ -2717,7 +2732,10 @@ def test_spent_usable_grant_does_not_make_remaining_resets_usable(new_york):
     waiting = _one_grant(left=1, usable=False, id="b", ends_at="2026-11-25T12:00:00+00:00")
     usage = {**_USAGE, "limit_resets": _resets(spent, waiting)}
     assert menubar.limit_resets_badge(usage, _UR_NOW) == ("UR 1", "unknown")  # dimmed
-    assert menubar.limit_resets_spoken(usage, _UR_NOW) == "1 limit reset, not usable now, use by Nov 25"
+    _assert_spoken(
+        menubar.limit_resets_spoken(usage, _UR_NOW),
+        "1 limit reset, not usable now, use by Nov 25", new_york,
+    )
 
 
 def test_badge_while_the_grant_is_still_live():
@@ -2729,7 +2747,7 @@ def test_limit_resets_spoken_says_the_local_use_by_date(new_york):
     # The grant the server reported on 2026-11-02: ends 04:59 UTC on Dec 1,
     # which is 11:59 PM on Nov 30 in New York (claude.ai: "Expires Nov 30").
     usage = _with_resets(ends_at="2026-12-01T04:59:00+00:00")
-    assert menubar.limit_resets_spoken(usage, _UR_NOW) == "1 limit reset, use by Nov 30"
+    _assert_spoken(menubar.limit_resets_spoken(usage, _UR_NOW), "1 limit reset, use by Nov 30", new_york)
 
 
 @pytest.mark.parametrize("kwargs, spoken", [
@@ -2742,7 +2760,7 @@ def test_limit_resets_spoken_says_the_local_use_by_date(new_york):
     ({"left": 0, "paused": True}, None),
 ])
 def test_limit_resets_spoken_states(new_york, kwargs, spoken):
-    assert menubar.limit_resets_spoken(_with_resets(**kwargs), _UR_NOW) == spoken
+    _assert_spoken(menubar.limit_resets_spoken(_with_resets(**kwargs), _UR_NOW), spoken, new_york)
 
 
 def test_format_account_label_appends_the_resets_after_the_windows():
