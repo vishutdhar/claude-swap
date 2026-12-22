@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import re
 from pathlib import Path
@@ -2737,10 +2738,18 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         attempts._write(small, time.time())  # the reader starts on one of the two
         stop = threading.Event()
 
+        # Windows refuses a read during a replace. 5 ms of rest outlasts the
+        # reader's first retry delays (2 and 4 ms), so a retry finds the file at rest.
+        rest = 0 if os.name == "posix" else 0.005
+
         def writer():
             while not stop.is_set():
                 attempts._write(large, time.time())
+                if rest:
+                    stop.wait(rest)
                 attempts._write(small, time.time())
+                if rest:
+                    stop.wait(rest)
 
         thread = threading.Thread(target=writer)
         thread.start()
@@ -2761,8 +2770,8 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         # renaming onto. That is not an empty file: the stamp is still ours.
         attempts = UsageStore(tmp_path / "cache").attempts
         token = attempts.reserve("acct-1", 3600.0)
-        refused = PermissionError(13, "The process cannot access the file")
-        refused.winerror = 32  # ERROR_SHARING_VIOLATION
+        refused = PermissionError(13, "Permission denied")
+        refused.winerror = None  # what a refused open carries there: errno only
         real_read, reads = Path.read_text, []
 
         def read_text(path, *args, **kwargs):
