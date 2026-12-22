@@ -60,7 +60,7 @@ Proof, on the runner and not by a stand-in alone: one test that runs only on Win
 
 The runner has answered (2026-12-22, at 285224a): the Windows-only test ran and passed, so a refused `open` on a real Windows is a `PermissionError` with `EACCES` and no Windows error number, and the corrected helper reads past it.
 
-Accepted cost of the decision, on Windows only and only when one of the tool's own files refuses every open for good (a broken install, on which the command fails either way): each read of that file now spends the helper's whole schedule, about 0.75 s, before it gives up. A switch reads the live config three times (2.3 s in all, one read under the switch locks). An attempts file that can be neither read nor replaced costs each account's worker that wait under the store's locks. A passing refusal, which is what the helper exists for, costs milliseconds. These two cases are named when the correction goes upstream.
+Accepted cost of the decision, on Windows only and only when one of the tool's own files refuses every open for good (a broken install): each read of that file now spends the helper's whole schedule, about 0.75 s, before it gives up. A switch reads the live config three times (2.3 s in all, one read under the switch locks) and then fails, as it did before without the wait. An attempts file that can be neither read nor replaced costs each account's worker that wait under the store's locks; the usage answer still comes, and only the optional resets request is left out, as before. A passing refusal, which is what the helper exists for, costs milliseconds. These two cases are named when the correction goes upstream.
 
 ## 4. Item 14: the contract gaps (tests only, `tests/test_external_callers_contract.py`)
 
