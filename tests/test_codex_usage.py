@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from claude_swap import codex_usage as cu
-from claude_swap.process_detection import is_pid_alive
 
 RESETS_AT = 1793774344
 # Links, the executable bit and the fake server (a shell script) are POSIX;
@@ -298,7 +297,11 @@ def _pid(log):
 
 
 def _gone(pid):
-    return not is_pid_alive(pid)  # never os.kill(pid, 0): a console interrupt on Windows
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 @posix_only
