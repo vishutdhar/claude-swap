@@ -695,8 +695,15 @@ class TestRotationJobEventStream:
         assert switch["dryRun"] is dry_run
 
     @pytest.mark.parametrize("dry_run", [False, True])
-    def test_rotation_job_reads_a_switch_from_no_account(self, three_accounts, monkeypatch, capsys, dry_run):
-        # Signed out while the engine was reading the usage.
+    @pytest.mark.parametrize("credential_gone", [False, True])
+    def test_rotation_job_reads_a_switch_from_no_account(
+        self, three_accounts, monkeypatch, capsys, credential_gone, dry_run
+    ):
+        # Signed out while the engine was reading the usage: the config is
+        # gone, and in a full sign out the credential with it.
+        config = three_accounts.home / ".claude.json"
+        credential = three_accounts.home / ".claude" / ".credentials.json"
+        left_behind = credential.read_text()
         read = _entries_for({
             "1": _reading(50, 5 * DAY, 40),
             "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
@@ -704,7 +711,9 @@ class TestRotationJobEventStream:
         })
 
         def entries(self, *args, **kwargs):
-            (three_accounts.home / ".claude.json").unlink(missing_ok=True)
+            config.unlink(missing_ok=True)
+            if credential_gone:
+                credential.unlink(missing_ok=True)
             return read(self, *args, **kwargs)
 
         monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
@@ -713,6 +722,19 @@ class TestRotationJobEventStream:
         assert switch["from"] is None
         assert switch["to"] == {"number": 2, "email": "b@example.com"}
         assert switch["dryRun"] is dry_run
+        # A live switch signs in account 2, and first keeps a copy of a
+        # credential the sign out left behind. A dry run writes nothing.
+        switcher = three_accounts.switcher
+        kept = [switcher._store._read_unclaimed_credential(entry)[0]
+                for entry in switcher.list_unclaimed_credentials()]
+        if dry_run:
+            assert kept == [] and not config.exists()
+            now = credential.read_text() if credential.exists() else None
+            assert now == (None if credential_gone else left_behind)
+        else:
+            assert kept == ([] if credential_gone else [left_behind])
+            assert json.loads(credential.read_text())["claudeAiOauth"]["accessToken"] == "sk-2"
+            assert json.loads(config.read_text())["oauthAccount"]["emailAddress"] == "b@example.com"
 
 
 # --- C5: switch N --json --------------------------------------------------------------
