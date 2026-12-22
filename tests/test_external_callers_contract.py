@@ -43,6 +43,7 @@ import pytest
 
 from claude_swap import (
     cli,
+    fsutil,
     locking,
     macos_keychain,
     models,
@@ -83,6 +84,14 @@ def _iso(epoch: float) -> str:
 
 def _far_future_ms() -> int:
     return int((time.time() + 30 * DAY) * 1000)
+
+
+def _after_command(path: Path) -> str:
+    """The text of a file as a command left it, read with cswap's own retrying reader.
+
+    On Windows a scanner can refuse the first open of a file just written.
+    """
+    return fsutil.read_text_with_retry(path)
 
 
 # --- a synthetic fleet --------------------------------------------------------------
@@ -137,7 +146,7 @@ class Fleet:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def sequence(self) -> dict:
-        return json.loads(self.switcher.sequence_file.read_text())
+        return json.loads(_after_command(self.switcher.sequence_file))
 
 
 @pytest.fixture
@@ -574,10 +583,10 @@ class TestRotationJobEventStream:
         assert three_accounts.switcher.current_account_number() == "2"
         # That number also comes from the config's account when no login is
         # live, so the login and the account it belongs to are read as well.
-        live = json.loads((three_accounts.home / ".claude" / ".credentials.json").read_text())
+        live = json.loads(_after_command(three_accounts.home / ".claude" / ".credentials.json"))
         assert live["claudeAiOauth"]["accessToken"] == "sk-2"
         assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
-        config = json.loads((three_accounts.home / ".claude.json").read_text())
+        config = json.loads(_after_command(three_accounts.home / ".claude.json"))
         assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
 
     def test_rotation_job_reads_each_five_hour_window_shape_and_an_integer_active_number(
@@ -729,12 +738,12 @@ class TestRotationJobEventStream:
                 for entry in switcher.list_unclaimed_credentials()]
         if dry_run:
             assert kept == [] and not config.exists()
-            now = credential.read_text() if credential.exists() else None
+            now = _after_command(credential) if credential.exists() else None
             assert now == (None if credential_gone else left_behind)
         else:
             assert kept == ([] if credential_gone else [left_behind])
-            assert json.loads(credential.read_text())["claudeAiOauth"]["accessToken"] == "sk-2"
-            assert json.loads(config.read_text())["oauthAccount"]["emailAddress"] == "b@example.com"
+            assert json.loads(_after_command(credential))["claudeAiOauth"]["accessToken"] == "sk-2"
+            assert json.loads(_after_command(config))["oauthAccount"]["emailAddress"] == "b@example.com"
 
 
 # --- C5: switch N --json --------------------------------------------------------------
