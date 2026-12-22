@@ -2639,6 +2639,8 @@ def _with_resets(usage=None, **kwargs):
 @pytest.fixture
 def new_york(monkeypatch):
     """Local time in New York, as on the owner's Mac, for the spoken date."""
+    if not hasattr(_time, "tzset"):
+        pytest.skip("no time.tzset on Windows, so no New York clock for the test")
     monkeypatch.setenv("TZ", "America/New_York")
     _time.tzset()
     yield
