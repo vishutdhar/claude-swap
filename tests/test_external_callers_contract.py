@@ -672,21 +672,27 @@ class TestRotationJobEventStream:
         assert {"fetchErrors", "weeklyThreshold"} <= poll.keys()  # the other two a poll may leave out
         assert _no_switch_event(events)["reason"] == "active-usage-unknown"
 
+    @pytest.mark.parametrize("dry_run, left", [
+        (False, {"number": None, "email": "x@example.com"}),
+        (True, {"number": 1, "email": "a@example.com"}),
+    ])
     def test_rotation_job_reads_a_switch_from_an_account_that_has_no_number(
-        self, three_accounts, monkeypatch, capsys
+        self, three_accounts, monkeypatch, capsys, dry_run, left
     ):
         # The login is account 1's while the config names an account cswap
-        # does not manage: the switch says it left that one.
+        # does not manage. A live switch says it left the config's; a dry run
+        # asks whose the login is, so it never names one with no number.
         _name_in_config(three_accounts, "x@example.com")
         _serve(monkeypatch, {
             "1": _reading(50, 5 * DAY, 40),
             "2": _reading(20, 1 * DAY, 15),  # resets sooner, plenty of room
             "3": _reading(30, 4 * DAY, 25),
         })
-        assert _cswap(ROTATION_PHASE_1) == 0
+        assert _cswap(ROTATION_PHASE_1 + (["--dry-run"] if dry_run else [])) == 0
         switch = _the_event(_json_lines(capsys.readouterr().out), "switch")
-        assert switch["from"] == {"number": None, "email": "x@example.com"}
+        assert switch["from"] == left
         assert switch["to"] == {"number": 2, "email": "b@example.com"}
+        assert switch["dryRun"] is dry_run
 
     @pytest.mark.parametrize("dry_run", [False, True])
     def test_rotation_job_reads_a_switch_from_no_account(self, three_accounts, monkeypatch, capsys, dry_run):
