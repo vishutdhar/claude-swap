@@ -2811,15 +2811,18 @@ class TestLimitResetsAttemptsAcrossReadersAndProcesses:
         assert attempts.holds("acct-1", token) is True
         assert reads == [attempts.path] * 2
 
-    def test_reserve_keeps_the_other_stamps_past_a_refused_read_on_windows(self, tmp_path, monkeypatch):
+    def test_reserve_keeps_the_other_stamps_past_a_refused_read_on_windows(self, store, clock, monkeypatch):
         # reserve writes back what it read: a refused read taken for an empty
-        # file would write every other account's stamp away.
-        attempts = UsageStore(tmp_path / "cache").attempts
+        # file would write every other account's stamp away. The stamp's time
+        # says when the account is due again, so it stays as it was too.
+        attempts = store.attempts
         first = attempts.reserve("acct-1", 3600.0)
+        stamp = attempts.read()["acct-1"]
+        clock.advance(60)
         reads = self._refuse_the_next_read(monkeypatch)
         second = attempts.reserve("acct-2", 3600.0)
         during = list(reads)
-        assert set(attempts.read()) == {"acct-1", "acct-2"}
+        assert attempts.read() == {"acct-1": stamp, "acct-2": stamp + 60}
         assert attempts.holds("acct-1", first)
         assert attempts.holds("acct-2", second)
         assert during == [attempts.path] * 2  # refused once, then read
