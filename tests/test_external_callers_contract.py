@@ -120,6 +120,7 @@ class Fleet:
         self.switcher = ClaudeAccountSwitcher()
         self.switcher._setup_directories()
         self.switcher._init_sequence_file()
+        self.stored: dict[int, tuple[str, str]] = {}  # number -> login and config, as ``add`` stored them
 
     @staticmethod
     def credentials(num: int) -> str:
@@ -127,16 +128,18 @@ class Fleet:
             "claudeAiOauth": {
                 "accessToken": f"sk-{num}",
                 "refreshToken": f"rt-{num}",
-                "expiresAt": _far_future_ms(),
+                # An hour apart, so that no account's can stand in for another's.
+                "expiresAt": _far_future_ms() + num * 3_600_000,
             }
         })
 
     def add(self, num: int, email: str, credentials: str | None = None) -> None:
         sw = self.switcher
-        sw._write_account_credentials(str(num), email, credentials or self.credentials(num))
-        sw._write_account_config(str(num), email, json.dumps({
-            "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
-        }))
+        login = credentials or self.credentials(num)
+        config = json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"}})
+        sw._write_account_credentials(str(num), email, login)
+        sw._write_account_config(str(num), email, config)
+        self.stored[num] = login, config
         data = sw._get_sequence_data()
         data["accounts"][str(num)] = {
             "email": email,
@@ -500,13 +503,18 @@ def _assert_moved_from_1_to_2(events: list[dict], *, dry_run: bool) -> None:
     assert switch["dryRun"] is dry_run
 
 
+def _in_one_order(text: str) -> str:
+    """A JSON document with its keys sorted, as text: ``==`` then keeps 1, 1.0 and true apart."""
+    return json.dumps(json.loads(text), sort_keys=True)
+
+
 def _assert_signed_in_as_2(fleet: Fleet) -> None:
-    """The live login has account 2's access and refresh token, and the config its address and uuid."""
-    live = json.loads(_text_of(fleet.home / ".claude" / ".credentials.json"))
-    assert live["claudeAiOauth"]["accessToken"] == "sk-2"
-    assert live["claudeAiOauth"]["refreshToken"] == "rt-2"
-    config = json.loads(_text_of(fleet.home / ".claude.json"))
-    assert config["oauthAccount"] == {"emailAddress": "b@example.com", "accountUuid": "uuid-2"}
+    """The live login is the whole one stored for account 2, and the config's account the whole one there."""
+    login, config = fleet.stored[2]
+    live = _text_of(fleet.home / ".claude" / ".credentials.json")
+    assert _in_one_order(live) == _in_one_order(login)
+    live_config = json.loads(_text_of(fleet.home / ".claude.json"))
+    assert live_config["oauthAccount"] == json.loads(config)["oauthAccount"]
 
 
 class TestRotationJobExitCodes:
