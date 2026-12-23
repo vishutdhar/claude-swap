@@ -540,7 +540,8 @@ def _signed_out(s: ClaudeAccountSwitcher) -> dict[str, bool | None]:
 
 
 def _snapshot_says(s: ClaudeAccountSwitcher) -> dict[str, bool]:
-    """The same from the account snapshot, whose verdict it must be."""
+    """The same from the account snapshot. The two agree unless a blank live
+    login's text is another slot's; the snapshot then goes by the text."""
     return {
         a.number: a.is_active and a.usage.sentinel == USAGE_NO_CREDENTIALS
         for a in s.accounts_snapshot(fetch=set()).accounts
@@ -592,6 +593,44 @@ def test_a_dead_or_blank_stored_login_is_not_a_signed_out_live_one(temp_home: Pa
             USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS,
         )
         assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+_EMPTIED_WITH_IDS_OF_B = json.dumps({"claudeAiOauth": {
+    "accessToken": "", "refreshToken": "", "expiresAt": 0, "accountUuid": "u-b", "organizationUuid": "org-b",
+}})
+
+
+@pytest.mark.parametrize("live_login, stored_2", [
+    (_EMPTIED, _EMPTIED), (_EMPTIED_WITH_IDS_OF_B, _creds("old2")),
+], ids=["another slot holds the same blank text", "the blank text names another account"])
+def test_a_blank_live_login_is_the_named_accounts_whatever_its_text(temp_home: Path, live_login, stored_2):
+    """The views go by the login over the config's label, which is right for a
+    login that holds a token and says nothing of one that holds none."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    s._write_account_credentials("2", "b@example.com", stored_2)
+    assert s.current_account_number() == "2"  # premise: by its text it is account 2's
+    assert _signed_out(s) == {"1": True, "2": False}
+
+
+@pytest.mark.parametrize("num, account", [("1", A), ("2", B)])
+@pytest.mark.parametrize(
+    "live", [A, (*A[:2], ""), (*A[:2], "u-a-other"), B, None],
+    ids=["account 1", "account 1 with no id", "its address under another id", "account 2", "no account"],
+)
+def test_the_signed_out_account_is_the_one_whose_sign_in_writes_the_live_login(
+    temp_home: Path, live, num, account
+):
+    """What the answer is for: only `cswap login N` for that account brings
+    the live login back, and for any other it leaves the live login blank."""
+    s = _switcher(temp_home, live=live, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    answer = s.live_login_signed_out(num)
+
+    _login(s, _sign_in(*account), num)
+
+    assert s._read_account_credentials(num, account[0]) == _creds("new")
+    assert s._read_active_credentials().value == (_creds("new") if answer else _EMPTIED)
 
 
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):

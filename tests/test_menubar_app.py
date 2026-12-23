@@ -3806,6 +3806,40 @@ def _live_login(switcher, email, login):
     switcher._write_credentials(login)
 
 
+@pytest.fixture
+def relogin_store(real_app, monkeypatch, tmp_path):
+    """The app over a real store of accounts 1 and 2, with a usable helper set:
+    ``(app, switcher, helper, opened)``. No window opens; ``opened`` holds
+    what each click would have run, ``[(number, command), ...]``."""
+    app, switcher = real_app
+    data = switcher._get_sequence_data()
+    data["sequence"] = [1, 2]
+    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+        data["accounts"][num] = {
+            "email": email, "uuid": f"u-{email}", "organizationUuid": "", "organizationName": "", "added": "t",
+        }
+        switcher._write_account_credentials(num, email, _full_login(num))
+    switcher._write_json(switcher.sequence_file, data)
+    helper = str(_usable_helper(tmp_path))
+    app.settings.relogin_helper = helper
+    opened = []
+    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here", lambda num, cmd, _folder: opened.append((num, cmd)) or (True, "ok")
+    )
+    return app, switcher, helper, opened
+
+
+def _draw_from_store(app, switcher, tmp_path):
+    """The menu from the store as it is now; the right column of its Re-login rows by number."""
+    app.snapshot = menubar._adapt_snapshot(
+        switcher.accounts_snapshot(fetch=set()), marker_path=tmp_path / "no-marker"
+    )
+    app.rebuild_menu()
+    rows = [i.title() for i in _relogin_items(app) if not i.isSeparatorItem()]
+    return {title.split("  ")[0]: title.partition("\t")[2] for title in rows}
+
+
 @pytest.mark.parametrize("drawn, at_the_click, runs_the_helper", [
     # The menu shows a time; the sign-in ended since. Only the tool's own
     # command brings a blank live login back.
@@ -3816,36 +3850,29 @@ def _live_login(switcher, email, login):
     (("a@example.com", _BLANK_LOGIN), ("b@example.com", _full_login("live")), True),
 ], ids=["signed out since", "signed in since", "another account since"])
 def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
-    real_app, monkeypatch, tmp_path, drawn, at_the_click, runs_the_helper
+    relogin_store, tmp_path, drawn, at_the_click, runs_the_helper
 ):
-    app, switcher = real_app
-    data = switcher._get_sequence_data()
-    data["sequence"] = [1, 2]
-    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
-        data["accounts"][num] = {
-            "email": email, "uuid": f"u-{email}", "organizationUuid": "", "organizationName": "", "added": "t",
-        }
-        switcher._write_account_credentials(num, email, _full_login(num))
-    switcher._write_json(switcher.sequence_file, data)
-    program = str(_usable_helper(tmp_path))
-    app.settings.relogin_helper = program
-    opened = []
-    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
-    monkeypatch.setattr(
-        menubar, "open_relogin_from_here", lambda num, cmd, _folder: opened.append((num, cmd)) or (True, "ok")
-    )
-
+    app, switcher, helper, opened = relogin_store
     _live_login(switcher, *drawn)
-    app.snapshot = menubar._adapt_snapshot(
-        switcher.accounts_snapshot(fetch=set()), marker_path=tmp_path / "no-marker"
-    )
-    app.rebuild_menu()
-    (row,) = [i for i in _relogin_items(app) if i.title().startswith("1  ")]
-    assert row.title().endswith("\tneeded") == (drawn[1] == _BLANK_LOGIN)  # what the menu still shows
+    times = _draw_from_store(app, switcher, tmp_path)
+    assert (times["1"] == "needed") == (drawn[1] == _BLANK_LOGIN)  # what the menu still shows
     _live_login(switcher, *at_the_click)
 
     _press_relogin(app, "1")
-    assert opened == [("1", [program, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
+    assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
+
+
+def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store, tmp_path):
+    # Account 1 is in use and signed out. Account 2's stored login is the same
+    # blank text, so by its text alone the live login could be account 2's.
+    app, switcher, helper, opened = relogin_store
+    switcher._write_account_credentials("2", "b@example.com", _BLANK_LOGIN)
+    _live_login(switcher, "a@example.com", _BLANK_LOGIN)
+    _draw_from_store(app, switcher, tmp_path)
+
+    _press_relogin(app, "1")
+    _press_relogin(app, "2")
+    assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
 
 
 def _live_login_unread(_num):

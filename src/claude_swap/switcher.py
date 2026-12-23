@@ -2855,12 +2855,20 @@ class ClaudeAccountSwitcher:
         """Whether slot ``account_num`` is the account in use with no
         credentials in the live login; ``None`` when that cannot be told.
 
-        What the account snapshot says of an active row whose sentinel is
-        ``USAGE_NO_CREDENTIALS``, for one slot and by the same two rules
-        (:meth:`_active_slot`, :meth:`_static_usage_sentinel`). For a caller
-        that acts on the answer now, so backups are read fresh. A snapshot
-        pass writes (it migrates an old roster, clears stale strikes and
-        stores poll plans); this writes nothing and fetches nothing.
+        True means that ``cswap login N`` for this slot is what brings the
+        live login back, so the account in use is judged as that command
+        judges it (:meth:`_store_sign_in`): the one the live config names,
+        by address and organization, and by account id when both sides carry
+        one. Views go by the login itself first (:meth:`_active_slot`). That
+        is right for a login that holds a token; a blank one says nothing of
+        whose it is, and a slot whose stored login is the same blank text
+        would be taken for it. What counts as no credentials is the
+        snapshot's rule (:meth:`_static_usage_sentinel`).
+
+        For a caller that acts on the answer now. A snapshot pass writes (it
+        migrates an old roster, clears stale strikes and stores poll plans);
+        this writes nothing to the store, the Keychain or the config, and
+        fetches nothing.
 
         ``None`` when the live login could not be read. A Keychain failure
         that the login file covered counts as one: the file can be behind the
@@ -2873,16 +2881,15 @@ class ClaudeAccountSwitcher:
         record = data.get("accounts", {}).get(str(account_num)) or {}
         if "organizationUuid" not in record:
             return None
-        identity = self._identity_triple_of(
+        named = self._identity_triple_of(
             self._read_json(self._get_claude_config_path(), strict=True)
         )
-        if identity is None:
+        if named is None or self._find_account_slot(data, *named[:2]) != str(account_num):
             return False
-        slot, active = self._active_slot(data, identity[:2], cached=False)
-        if slot != str(account_num):
+        own_id = (record.get("uuid") or "").strip()
+        if named[2] and own_id and named[2] != own_id:
             return False
-        if active is None:
-            active = self._read_active_credentials()
+        active = self._read_active_credentials()
         self._record_active_verdict(active)  # _static_usage_sentinel reads it
         sentinel = self._static_usage_sentinel(
             (account_num, record.get("email", ""), "", "", True, active.value or "", "")
