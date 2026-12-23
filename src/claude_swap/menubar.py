@@ -2872,6 +2872,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._add_menu(rumps),
                 self._disable_menu(rumps, snap=snap),
                 self._rename_menu(rumps, snap, codex),
+                self._relogin_menu(rumps, snap=snap),
                 self._remove_menu(rumps, snap=snap),
                 rumps.MenuItem("Refresh current credentials", callback=self.on_refresh_creds),
                 self._history_menu(rumps),
@@ -3101,6 +3102,30 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 menu.add(rumps.MenuItem(
                     account_identity(CODEX_NAME, self._codex_alias()), callback=self._make_codex_rename()
                 ))
+            return menu
+
+        def _relogin_menu(self, rumps, *, snap):
+            """One row for each account that can be signed in again (``relogin_rows``)."""
+            menu = rumps.MenuItem("Re-login account")
+            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time())
+            if not rows:
+                menu.add(rumps.MenuItem("No account to sign in", callback=None))
+                return menu
+            try:
+                from claude_swap import menubar_panel_view as pv
+
+                titles = pv.relogin_titles(rows)
+            except Exception:
+                self.switcher._logger.debug("Re-login rows have no right column; plain titles", exc_info=True)
+                titles = [None] * len(rows)
+            for row, title in zip(rows, titles):
+                if row.divider_before:
+                    menu.add(None)
+                item = rumps.MenuItem(f"{row.account}  {row.time}".rstrip(), callback=None)
+                if title is not None:
+                    item._menuitem.setAttributedTitle_(title)
+                item._menuitem.setAccessibilityTitle_(row.spoken)
+                menu.add(item)
             return menu
 
         def _make_codex_rename(self):

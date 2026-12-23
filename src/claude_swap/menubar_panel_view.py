@@ -5,7 +5,8 @@ Turns an ``AccountPanel`` model (``menubar_panel``) into a view that an
 model decides every number and state, and ``menubar_panel`` decides every
 position. This module only measures fonts, picks semantic colours and draws.
 It also draws the Refresh now row, a native-looking item whose press keeps
-the menu open while the panels above it redraw in place.
+the menu open while the panels above it redraw in place, and makes the
+two-column titles of the Re-login submenu's native items.
 
 Only semantic ``NSColor``s and the system font are used, so light mode, dark
 mode and Increase Contrast all follow the system with nothing hard-coded.
@@ -41,10 +42,13 @@ from AppKit import (
     NSMenu,
     NSMenuItem,
     NSMouseInRect,
+    NSMutableAttributedString,
     NSMutableParagraphStyle,
     NSObject,
     NSParagraphStyleAttributeName,
     NSRectFillUsingOperation,
+    NSTextAlignmentRight,
+    NSTextTab,
     NSView,
     NSViewWidthSizable,
 )
@@ -754,6 +758,48 @@ def make_refresh_row_view(target=None, busy=False):
     view.setAccessibilityRole_(NSAccessibilityButtonRole)
     view.set_busy(busy)
     return view
+
+
+# ---- the Re-login submenu's titles ------------------------------------------------------
+
+RELOGIN_COLUMN_GAP = 36.0  # between the widest account and the widest time, at least
+
+
+def relogin_titles(rows) -> list:
+    """The attributed titles of ``menubar.relogin_rows``: the account, then its time at the right edge.
+
+    The right column is text of the item itself, behind a tab with one
+    right-aligned stop. The stop is one value for the whole submenu: the
+    widest account, the gap, the widest time. One font serves both columns, the
+    menu's with digits of equal width, so the names start at one left edge
+    and the times line up. A title takes the menu's own text colour, which the
+    system changes for a highlighted row, by naming no colour; only the time
+    of a row that is not due names one, the secondary.
+    """
+    if not rows:
+        return []
+    size = NSFont.menuFontOfSize_(0.0).pointSize()
+    font = NSFont.monospacedDigitSystemFontOfSize_weight_(size, NSFontWeightRegular)
+    stop = math.ceil(
+        max(_width(row.account, font) for row in rows)
+        + RELOGIN_COLUMN_GAP
+        + max(_width(row.time, font) for row in rows)
+    )
+    style = NSMutableParagraphStyle.alloc().init()
+    style.setTabStops_([
+        NSTextTab.alloc().initWithTextAlignment_location_options_(NSTextAlignmentRight, float(stop), {})
+    ])
+    plain = {NSFontAttributeName: font, NSParagraphStyleAttributeName: style}
+    dimmed = {**plain, NSForegroundColorAttributeName: NSColor.secondaryLabelColor()}
+    titles = []
+    for row in rows:
+        title = NSMutableAttributedString.alloc().initWithString_attributes_(row.account, plain)
+        if row.time:
+            title.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
+                f"\t{row.time}", plain if row.due else dimmed
+            ))
+        titles.append(title)
+    return titles
 
 
 # ---- the menu delegate ----------------------------------------------------------------

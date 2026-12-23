@@ -1970,3 +1970,102 @@ def test_account_with_nothing_left_draws_no_pill(monkeypatch, usable):
     assert "ACTIVE" in spots  # the state words as before
     highlighted = _drawn(monkeypatch, spent, highlighted=True)
     assert not any(s.startswith("UR") for s, _f, _c in highlighted)
+
+
+# --- the Re-login submenu's titles: two columns in one line of text ---------------------
+
+def _relogin_row(num, name, time_text, due):
+    account = f"{num}  {name}"
+    return menubar.ReloginRow(
+        num=num, email="user@example.com", account=account, time=time_text, spoken=account, due=due
+    )
+
+
+_RELOGIN_ROWS = [
+    _relogin_row("5", "Sat", "needed", True),
+    _relogin_row("1", "Mon", "6d 14h", True),
+    _relogin_row("2", "a-long-alias  (somebody.with.a.long.address@example.com)", "20d 15h", False),
+    _relogin_row("10", "Fri", "25d 4h", False),
+    _relogin_row("4", "Thu", "", False),
+]
+
+
+def _attribute(title, name, index):
+    value, _range = title.attribute_atIndex_effectiveRange_(name, index, None)
+    return value
+
+
+def _stops(title):
+    style = _attribute(title, AppKit.NSParagraphStyleAttributeName, 0)
+    return [(stop.alignment(), stop.location()) for stop in style.tabStops()]
+
+
+def test_relogin_titles_are_the_account_a_tab_and_the_time():
+    assert [t.string() for t in pv.relogin_titles(_RELOGIN_ROWS)] == [
+        "5  Sat\tneeded",
+        "1  Mon\t6d 14h",
+        "2  a-long-alias  (somebody.with.a.long.address@example.com)\t20d 15h",
+        "10  Fri\t25d 4h",
+        "4  Thu",  # no time known: no right column at all
+    ]
+    assert pv.relogin_titles([]) == []
+
+
+def test_relogin_titles_share_one_right_edge():
+    titles = pv.relogin_titles(_RELOGIN_ROWS)
+    ((alignment, stop),) = _stops(titles[0])
+    assert alignment == AppKit.NSTextAlignmentRight
+    assert all(_stops(title) == [(alignment, stop)] for title in titles)  # one value for the submenu
+    # As laid out: every time ends at the stop, the widest account's too.
+    assert [t.size().width for t, row in zip(titles, _RELOGIN_ROWS) if row.time] == [stop] * 4
+    # Alone, a row would need less: the stop comes from the widest of both columns.
+    ((_, alone),) = _stops(pv.relogin_titles(_RELOGIN_ROWS[1:2])[0])
+    assert alone < stop
+
+
+def test_relogin_stop_fits_the_widest_account_beside_the_widest_time():
+    # They need not be on one row: here the longest name has the shortest time.
+    rows = [_relogin_row("1", "W" * 40, "5m", True), _relogin_row("2", "Mon", "120d 23h", False)]
+    titles = pv.relogin_titles(rows)
+    font = _attribute(titles[0], AppKit.NSFontAttributeName, 0)
+    widest = pv._width(rows[0].account, font) + pv._width(rows[1].time, font)
+    ((_, stop),) = _stops(titles[0])
+    assert stop >= widest + pv.RELOGIN_COLUMN_GAP
+    assert [t.size().width for t in titles] == [stop, stop]
+
+
+def test_relogin_titles_use_the_menus_size_with_digits_of_equal_width():
+    title = pv.relogin_titles(_RELOGIN_ROWS)[1]
+    fonts = {_attribute(title, AppKit.NSFontAttributeName, i) for i in range(title.length())}
+    (font,) = fonts  # one for both columns: the names start at one left edge too
+    assert font.pointSize() == AppKit.NSFont.menuFontOfSize_(0.0).pointSize()
+    assert len({pv._width(digit, font) for digit in "0123456789"}) == 1
+
+
+def test_relogin_colours_are_the_menus_own():
+    # No colour is the menu's text colour, which the menu changes for a
+    # highlighted row by itself. Only the time of a row that is not due has one.
+    for title, row in zip(pv.relogin_titles(_RELOGIN_ROWS), _RELOGIN_ROWS):
+        colours = [_attribute(title, AppKit.NSForegroundColorAttributeName, i) for i in range(title.length())]
+        account = len(row.account)
+        assert set(colours[:account]) == {None}
+        if row.time:
+            expected = None if row.due else AppKit.NSColor.secondaryLabelColor()
+            assert set(colours[account + 1:]) == {expected}, row
+
+
+@pytest.mark.parametrize("name", [AppKit.NSAppearanceNameAqua, AppKit.NSAppearanceNameDarkAqua])
+def test_a_real_menu_lays_the_titles_out_at_one_width(name):
+    # What AppKit makes of the titles as menu items: each row with a time asks
+    # for the same width, so the menu's right edge is one line.
+    widths = set()
+    for title, row in zip(pv.relogin_titles(_RELOGIN_ROWS), _RELOGIN_ROWS):
+        if not row.time:
+            continue
+        menu = AppKit.NSMenu.alloc().init()
+        menu.setAppearance_(AppKit.NSAppearance.appearanceNamed_(name))
+        item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("x", None, "")
+        item.setAttributedTitle_(title)
+        menu.addItem_(item)
+        widths.add(menu.size().width)
+    assert len(widths) == 1

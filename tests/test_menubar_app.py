@@ -3520,7 +3520,8 @@ def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotatio
 _TOP_TAIL = [
     "", "Open dashboard\u2026",
     "", "Rotate to next", "Switch to best", "Next available",
-    "", "Add account", "Pause / resume account", "Rename account", "Remove account",
+    "", "Add account", "Pause / resume account", "Rename account", "Re-login account",
+    "Remove account",
     "Refresh current credentials", "Switch history",
     "", "Refresh now", "Settings", "Quit",
 ]
@@ -3546,3 +3547,92 @@ def test_the_top_level_order_under_external_rotation(rotation):
     # No health row: the accounts lead.
     assert [t.split("  ", 1)[0] for t in titles[:2]] == ["1", "2"]
     assert titles[2:] == _TOP_TAIL
+
+
+# --- Re-login account: the submenu -----------------------------------------------------
+#
+# Which rows, in which order and with which words is pinned in test_menubar.py
+# (relogin_rows); the titles' columns and colours in test_menubar_panel_view.py.
+# These pin the glue: the items the menu really holds.
+
+_RELOGIN = "Re-login account"
+_DAY = 86400.0
+
+
+def _login_entry(num, email, left=None, alias=None, active=False):
+    """A roster row whose sign-in ends ``left`` seconds from now (None: not known)."""
+    expires_at = None if left is None else time.time() + left
+    return _entry_alias(num, email, alias, active=active) + (expires_at, False)
+
+
+def _relogin_snap():
+    return _snap(
+        _login_entry("1", "a@example.com", 6.6 * _DAY, alias="Mon", active=True),
+        _login_entry("2", "b@example.com", 20.6 * _DAY),
+        _login_entry("3", "c@example.com", None, alias="Wed"),
+    )
+
+
+def _relogin_items(app):
+    return list(_submenu(app, _RELOGIN).itemArray())
+
+
+def test_relogin_submenu_lists_the_accounts_with_their_times(app):
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    items = _relogin_items(app)
+    assert [i.title() for i in items] == [
+        "1  Mon  (a@example.com)\t6d 14h", "", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)",
+    ]
+    assert [i.isSeparatorItem() for i in items] == [False, True, False, False]
+    rows = [i for i in items if not i.isSeparatorItem()]
+    assert [i.accessibilityTitle() for i in rows] == [
+        "1  Mon  (a@example.com), re-login in 6d 14h",
+        "2  b@example.com, re-login in 20d 14h",
+        "3  Wed  (c@example.com)",
+    ]
+    # Plain items with the system's highlight: no view, no picture, no checkmark.
+    assert [(i.view(), i.image(), i.state(), i.submenu()) for i in rows] == [(None, None, 0, None)] * 3
+
+
+def test_relogin_submenu_follows_show_names_only(app):
+    app.snapshot = _relogin_snap()
+    app.on_toggle_names_only(None)  # saves the setting and draws the menu again
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title().split("\t")[0] for i in rows] == ["1  Mon", "2  b@example.com", "3  Wed"]
+    assert rows[0].accessibilityTitle() == "1  Mon, re-login in 6d 14h"
+
+
+def test_relogin_titles_come_from_the_one_builder(app, monkeypatch):
+    # The capture script draws what this builder makes; the menu must hold it.
+    made = []
+    real = pv.relogin_titles
+    monkeypatch.setattr(pv, "relogin_titles", lambda rows: made.append(real(rows)) or made[-1])
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.attributedTitle() for i in rows] == made[-1]
+
+
+def test_relogin_rows_stay_readable_when_the_columns_cannot_be_made(app, monkeypatch):
+    # The whole menu is built in one go: a failure here must not empty it.
+    monkeypatch.setattr(pv, "relogin_titles", lambda _rows: (_ for _ in ()).throw(RuntimeError("no columns")))
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    assert [i.title() for i in _relogin_items(app)] == [
+        "1  Mon  (a@example.com)  6d 14h", "", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)",
+    ]
+    assert _root_titles(app)[-1] == "Quit"
+
+
+@pytest.mark.parametrize("entries, extra", [
+    ([], {}),
+    ([_entry("1", "a@example.com")], {"api_keys": frozenset({"1"})}),
+    ([_entry("1", "setup-token-1@token.local")], {}),
+])
+def test_relogin_submenu_with_no_account_to_sign_in_is_one_greyed_row(app, entries, extra):
+    app.snapshot = {**_snap(*entries), **extra}
+    app.rebuild_menu()
+    (item,) = _relogin_items(app)
+    assert item.title() == "No account to sign in"
+    assert item.action() is None
