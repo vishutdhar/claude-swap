@@ -1438,28 +1438,35 @@ class ClaudeAccountSwitcher:
             return account_num
 
     @staticmethod
+    def _holds_identity(record: dict, email: str, org: str | None) -> bool:
+        """Whether a slot's roster record is the account ``(email, org)``.
+
+        An account is its email and organization together; the same email in
+        another organization is a different account. No organization is one
+        thing however it is written: ``""``, null, or no key at all.
+        ``org=None`` matches on email only (callers that never saw an
+        organization).
+        """
+        if record.get("email") != email:
+            return False
+        return org is None or (record.get("organizationUuid", "") or "") == (org or "")
+
+    @classmethod
     def _account_holding_identity(
-        data: dict, account_num: str | None, email: str, org: str | None
+        cls, data: dict, account_num: str | None, email: str, org: str | None
     ) -> str:
         """The slot holding the account the caller showed: ``(email, org)``.
 
-        An account is its email and organization together; the same email in
-        another organization is a different account. The slot resolved from
-        the identifier if it still holds that pair; otherwise the one slot
-        that does now (a swap moved it). Called under the account lock.
+        The slot resolved from the identifier if it still holds that pair
+        (``_holds_identity``); otherwise the one slot that does now (a swap
+        moved it). Called under the account lock.
         Raises AccountNotFoundError when no slot, or more than one, holds it,
-        so nothing is changed on a guess. ``org=None`` matches on email only
-        (callers that never saw an organization).
+        so nothing is changed on a guess.
         """
-        def same(acc: dict) -> bool:
-            if acc.get("email") != email:
-                return False
-            return org is None or (acc.get("organizationUuid", "") or "") == (org or "")
-
         accounts = data.get("accounts", {})
-        if account_num and same(accounts.get(account_num, {})):
+        if account_num and cls._holds_identity(accounts.get(account_num, {}), email, org):
             return account_num
-        holders = [num for num, acc in accounts.items() if same(acc)]
+        holders = [num for num, acc in accounts.items() if cls._holds_identity(acc, email, org)]
         if len(holders) == 1:
             return holders[0]
         raise AccountNotFoundError(
