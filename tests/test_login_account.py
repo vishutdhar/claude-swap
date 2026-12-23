@@ -662,6 +662,15 @@ def test_a_live_login_with_a_refresh_token_alone_is_signed_out(temp_home: Path):
     assert _signed_out(s) == _snapshot_says(s) == {"1": True, "2": False}
 
 
+def test_the_signed_out_account_is_told_by_its_organization_too(temp_home: Path):
+    """One person's accounts in two organizations share the address and the
+    account id: the organization alone tells them apart."""
+    in_b = ("a@example.com", "org-b", "u-a")
+    s = _switcher(temp_home, live=in_b, stored=((1, A), (2, in_b)))
+    s._write_credentials(_EMPTIED)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": True}
+
+
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     get_credentials_path().mkdir()  # a read that fails on every system
