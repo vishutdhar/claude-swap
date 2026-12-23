@@ -3592,6 +3592,13 @@ def _relogin_items(app):
     return list(_submenu(app, _RELOGIN).itemArray())
 
 
+def _relogin_items_as_shown(app):
+    """The items once AppKit has greyed those with nothing to do, as it does before a menu shows."""
+    AppKit.NSApplication.sharedApplication()  # AppKit asks the application; with none it greys every item
+    _submenu(app, _RELOGIN).update()
+    return _relogin_items(app)
+
+
 def test_relogin_submenu_lists_the_accounts_with_their_times(app):
     app.snapshot = _relogin_snap()
     app.rebuild_menu()
@@ -3687,9 +3694,9 @@ def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypat
 def test_relogin_submenu_with_no_account_to_sign_in_is_one_greyed_row(app, entries, extra):
     app.snapshot = {**_snap(*entries), **extra}
     app.rebuild_menu()
-    (item,) = _relogin_items(app)
+    (item,) = _relogin_items_as_shown(app)
     assert item.title() == "No account to sign in"
-    assert item.action() is None
+    assert item.action() is None and not item.isEnabled()
 
 
 # --- Re-login account: the click --------------------------------------------------------
@@ -3743,7 +3750,7 @@ def _usable_helper(tmp_path):
 
 
 def test_every_relogin_row_can_be_clicked(app, relogins):
-    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    rows = [i for i in _relogin_items_as_shown(app) if not i.isSeparatorItem()]
     assert len(rows) == 3
     assert all(i.target() is not None and i.action() is not None and i.isEnabled() for i in rows)
 
@@ -3886,6 +3893,29 @@ def test_an_unusable_helper_is_named_in_the_log_once_for_each_reason(app, relogi
         assert len(warnings()) == 3 and "not an absolute path" in warnings()[2]
     assert {cmd[0] for _num, cmd, _folder in relogins} == set(_OWN)  # every click still started a login
     assert len(relogins) == 5
+
+
+def test_each_unusable_helper_is_warned_of_once_with_its_value_and_its_reason(app, relogins, tmp_path, caplog):
+    locked = _usable_helper(tmp_path)
+    locked.chmod(0o644)
+    dangling = tmp_path / "link"
+    dangling.symlink_to(tmp_path / "gone")
+    unusable = [
+        (tmp_path / "missing", "no such file"),
+        (tmp_path / "missing too", "no such file"),  # another value for the same reason
+        (dangling, "no such file"),
+        (locked, "not executable"),
+    ]
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        for _ in range(2):  # the second time round the log has each already
+            for helper, _reason in unusable:
+                app.settings.relogin_helper = str(helper)
+                _press_relogin(app, "2")
+    assert [r.getMessage() for r in caplog.records] == [
+        f"relogin_helper {str(helper)!r} is not used ({reason}); running cswap login instead"
+        for helper, reason in unusable
+    ]
+    assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "2"]] * 8
 
 
 @pytest.mark.parametrize("roster", [

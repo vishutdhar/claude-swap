@@ -1041,6 +1041,7 @@ def test_a_relogin_row_says_when_its_organization_is_not_known():
     (20 * _DAY + 15 * _HOUR, None, "20d 15h", False, "re-login in 20d 15h"),
     (5 * _HOUR + 12 * 60, None, "5h 12m", True, "re-login in 5h 12m"),
     (45 * 60, None, "45m", True, "re-login in 45m"),
+    (7 * _DAY - 1, None, "6d 23h", True, "re-login in 6d 23h"),
     (7 * _DAY, None, "7d 0h", True, "re-login in 7d 0h"),      # the last moment counted as due
     (7 * _DAY + 1, None, "7d 0h", False, "re-login in 7d 0h"),  # and the first that is not
     (0.0, None, "needed", True, "re-login needed"),
@@ -1057,7 +1058,9 @@ def test_relogin_row_time_state_and_spoken_text(left, sentinel, shown, due, note
     assert row.spoken == ("4  Fri" if note is None else f"4  Fri, {note}")
 
 
-@pytest.mark.parametrize("left", [6 * _DAY, 7 * _DAY, 45 * 60, 0.0, -60.0, 7 * _DAY + 1, 20 * _DAY])
+@pytest.mark.parametrize("left", [
+    6 * _DAY, 7 * _DAY - 1, 7 * _DAY, 45 * 60, 0.0, -60.0, 7 * _DAY + 1, 20 * _DAY,
+])
 def test_a_relogin_row_is_due_exactly_when_the_panels_note_says_so(left):
     # The divider and the note under an account carry one fact.
     (row,) = _relogin_rows(_login_row("1", left))
@@ -1077,6 +1080,16 @@ def test_relogin_rows_leave_out_what_cannot_be_signed_in_again():
         _login_row("5", email="setup@example.com"),  # added from a token, with an account of its own
     )
     assert [r.num for r in rows] == ["1", "5"]
+
+
+def test_a_paused_account_keeps_its_relogin_row():
+    # Paused is out of the rotation, not signed out: its sign-in ends as any other's.
+    paused = _login_row("2", 3 * _DAY, alias="Tue")
+    paused.disabled = True
+    rows = _relogin_rows(_login_row("1", 20 * _DAY), paused)
+    assert [(r.account, r.time, r.due) for r in rows] == [
+        ("2  Tue", "3d 0h", True), ("1  user1@example.com", "20d 0h", False),
+    ]
 
 
 _NOT_SLOT_NUMBERS = ["work", "", "-2", "2.0", " 2", "2\n", "\u0662", "\u00b2"]  # the last two: digits, not ASCII
@@ -2587,6 +2600,10 @@ def test_relogin_helper_may_be_a_link_to_a_program(launched_as, tmp_path: Path):
     except OSError:
         pytest.skip("this account may not make symlinks (Windows without developer mode)")
     assert menubar.relogin_command("2", str(link), live_signed_out=False) == ([str(link), "2"], None)
+    (tmp_path / "tools" / "renew-login").unlink()  # and the link leads nowhere
+    assert menubar.relogin_command("2", str(link), live_signed_out=False) == (
+        _own_command(launched_as), "no such file",
+    )
 
 
 def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
