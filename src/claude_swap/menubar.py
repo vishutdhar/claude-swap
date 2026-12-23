@@ -3181,8 +3181,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     f"{row.account}  {row.time}".rstrip(),
                     callback=self._make_relogin(row.num, row.email, row.org),
                 )
-                if title is not None:
-                    item._menuitem.setAttributedTitle_(title)
+                try:
+                    if title is not None:
+                        item._menuitem.setAttributedTitle_(title)
+                except Exception:
+                    # AppKit holds on to a title it refused and fails on it
+                    # again as it lays the menu out; None brings the plain
+                    # title back.
+                    item._menuitem.setAttributedTitle_(None)
+                    self.switcher._logger.debug(
+                        "Re-login row %s has no right column; plain title", row.num, exc_info=True
+                    )
                 item._menuitem.setAccessibilityTitle_(row.spoken)
                 menu.add(item)
             return menu

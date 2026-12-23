@@ -3644,7 +3644,39 @@ def test_relogin_rows_stay_readable_when_the_columns_cannot_be_made(app, monkeyp
     assert [i.title() for i in _relogin_items(app)] == [
         "1  Mon  (a@example.com)  6d 14h", "", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)",
     ]
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
     assert _root_titles(app)[-1] == "Quit"
+
+
+_SPOKEN_RELOGIN_ROWS = [
+    "1  Mon  (a@example.com), re-login in 6d 14h", "2  b@example.com, re-login in 20d 14h", "3  Wed  (c@example.com)",
+]
+
+
+def _spoken_relogin_rows(app):
+    return [i.accessibilityTitle() for i in _relogin_items(app) if not i.isSeparatorItem()]
+
+
+@pytest.mark.parametrize("refused, shown", [
+    ({0}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]),
+    ({1}, ["1  Mon  (a@example.com)\t6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+    ({0, 1, 2}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+])
+def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypatch, refused, shown):
+    # AppKit raises on a title that is none, as it would on one it cannot use.
+    real = pv.relogin_titles
+    monkeypatch.setattr(
+        pv, "relogin_titles", lambda rows: [object() if i in refused else t for i, t in enumerate(real(rows))]
+    )
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == shown
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
+    assert _root_titles(app)[-1] == "Quit"
+    # It keeps a title it refused, and fails on it again as it lays the menu out.
+    assert [i for i, row in enumerate(rows) if row.attributedTitle() is None] == sorted(refused)
+    assert _submenu(app, _RELOGIN).size().width > 0
 
 
 @pytest.mark.parametrize("entries, extra", [
