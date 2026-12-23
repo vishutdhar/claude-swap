@@ -3633,21 +3633,41 @@ def test_relogin_submenu_lists_the_accounts_with_their_times(app):
     assert [(i.view(), i.image(), i.state(), i.submenu()) for i in rows] == [(None, None, 0, None)] * 3
 
 
-def test_relogin_times_are_counted_when_the_menu_is_built(app, monkeypatch):
+@pytest.fixture
+def app_with_no_log_file(request, monkeypatch, tmp_path):
+    """``app`` with its log kept out of every file: ``(app, left_behind)``.
+
+    A test that builds a real switcher leaves that switcher's log file on the
+    logger the whole tool shares, so whatever logs later on the same worker
+    writes into that test's folder. ``left_behind`` is such a file, and stays
+    away as long as nothing reaches it. The handlers are off before the app
+    opens: its first reading fails and is logged. They come back after the test.
+    """
+    shared = logging.getLogger("claude-swap")
+    left_behind = tmp_path / "left-behind.log"
+    monkeypatch.setattr(shared, "handlers", [logging.FileHandler(left_behind, delay=True)])
+    monkeypatch.setattr(shared, "handlers", [])
+    return request.getfixturevalue("app"), left_behind
+
+
+def test_relogin_times_are_counted_when_the_menu_is_built(app_with_no_log_file, monkeypatch, caplog):
     # The other tests replace the moment, so what the menu passes is pinned
     # here. The menu is drawn again an hour after its last reading, and each
     # account carries that time as its own reading's too: a time left that is
     # counted from either would be an hour too long.
+    app, left_behind = app_with_no_log_file
     monkeypatch.setattr(menubar, "_adapt_snapshot", lambda raw: raw)
     read_at = time.time() - 3600
     reading = _relogin_snap()
     reading["accounts"] = [(*a[:7], read_at, *a[8:]) for a in reading["accounts"]]
     app._snapshot_source = _Source(reading)
-    with monkeypatch.context() as an_hour_ago:
+    with monkeypatch.context() as an_hour_ago, caplog.at_level(logging.INFO, logger="claude-swap"):
         an_hour_ago.setattr(time, "time", lambda: read_at)
         app.refresh_async()
         _wait_idle(app)
     assert app._snapshot_at == read_at  # premise: the reading carries its own time
+    assert len([m for m in caplog.messages if m.startswith("usage ")]) == 3  # premise: it is logged
+    assert not left_behind.exists()
     handed = []
     monkeypatch.setattr(
         menubar, "relogin_rows",
