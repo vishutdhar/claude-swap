@@ -4135,17 +4135,21 @@ def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, re
     assert notes == [("claude-swap", "Could not open the re-login", "sequence.json exists but could not be parsed")]
 
 
-def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, notes):
+@pytest.mark.parametrize("num", ["work", "02"])
+def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, notes, monkeypatch, num):
     # Such a slot has no row; a start for it says so and opens no window.
-    app.switcher.roster = {"work": "a@example.com"}
-    app._relogin.start("work", "a@example.com", "")
-    deadline = time.monotonic() + 5
-    while app._relogin.in_flight and time.monotonic() < deadline:
-        time.sleep(0.01)
-    app.on_sync_tick(None)
+    app.switcher.roster = {**app.switcher.roster, num: "a@example.com"}
+    monkeypatch.setattr(app._relogin, "_start_thread", lambda run: run())  # done when the start returns
+    assert app._relogin.start(num, "a@example.com", "") is True
+    assert app._relogin.in_flight is False  # free at once
     assert relogins == []
+
+    _press_relogin(app, "2")  # and the next click works
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
     assert notes == [
-        ("claude-swap", "Could not open the re-login", "'work' is not an account number. Nothing was started."),
+        ("claude-swap", "Could not open the re-login", f"'{num}' is not an account number. Nothing was started."),
     ]
 
 
