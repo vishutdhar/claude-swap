@@ -671,6 +671,25 @@ def test_the_signed_out_account_is_told_by_its_organization_too(temp_home: Path)
     assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": True}
 
 
+@pytest.mark.parametrize("live, num, without, answer", [
+    (A, "2", (), False),
+    (None, "1", (), False),
+    ((*A[:2], "u-a-other"), "1", (), None),
+    (A, "1", ("organizationUuid",), None),
+], ids=["another account", "no account", "its address under another id", "a record to migrate"])
+def test_the_live_login_is_read_only_when_it_decides(
+    temp_home: Path, monkeypatch, live, num, without, answer
+):
+    """What the live config and the roster settle asks nothing of the Keychain."""
+    s = _switcher(temp_home, live=live, stored=((1, A), (2, B)))
+    data = s._get_sequence_data()
+    for field in without:
+        del data["accounts"][num][field]
+    s._write_json(s.sequence_file, data)
+    monkeypatch.setattr(s, "_read_active_credentials", lambda: pytest.fail("the live login was read"))
+    assert s.live_login_signed_out(num) is answer
+
+
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     get_credentials_path().mkdir()  # a read that fails on every system
