@@ -2393,6 +2393,26 @@ def test_sweep_knows_both_jobs_names_and_no_other(tmp_path: Path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(kept)
 
 
+@pytest.mark.parametrize("prefix", ["open-dashboard.", "open-relogin."])
+def test_sweep_takes_only_a_name_of_the_launchers_own_form(tmp_path: Path, monkeypatch, prefix):
+    # A person's own file can start like a launcher and hold a number.
+    monkeypatch.setattr(menubar, "_pid_alive", lambda pid: pid != 4242)
+    made = menubar.create_terminal_script(tmp_path, "x\n", prefix)
+    own_form = made.name.replace(f"{prefix}{os.getpid()}.", f"{prefix}4242.")
+    made.rename(tmp_path / own_form)
+    malformed = [
+        f"{prefix}4242.command",           # no middle part
+        f"{prefix}4242..command",          # an empty one
+        f"{prefix}4242.my.notes.command",  # one with a dot
+    ]
+    for name in malformed:
+        (tmp_path / name).write_text("mine\n")
+        assert menubar._launcher_pid(name) is None
+    assert menubar._launcher_pid(own_form) == 4242
+    assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(malformed)
+
+
 def test_open_relogin_sweeps_then_opens_from_the_menu_bars_folder(monkeypatch, tmp_path: Path):
     order = []
     monkeypatch.setattr(

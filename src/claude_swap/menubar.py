@@ -1733,16 +1733,19 @@ PID_MAX = 2**31 - 1  # pid_t is a signed 32-bit int
 
 
 def _launcher_pid(name: str) -> int | None:
-    """The creating pid from a launcher script name, or None if it has none.
+    """The creating pid from a launcher script name, or None for any other name.
 
-    A launcher's name starts with the prefix of a job. Only plain ASCII
-    digits up to PID_MAX count; anything else is not a pid this sweep can
-    reason about.
+    A launcher's name is the prefix of a job, the pid, a dot, mkstemp's
+    random part, which holds no dot, and the suffix. A name that differs in
+    any of it is someone's own file. Only plain ASCII digits up to PID_MAX
+    count; anything else is not a pid this sweep can reason about.
     """
     prefix = next((job.prefix for job in TERMINAL_JOBS if name.startswith(job.prefix)), None)
     if prefix is None or not name.endswith(DASHBOARD_SCRIPT_SUFFIX):
         return None
-    segment = name[len(prefix):].split(".", 1)[0]
+    segment, _, middle = name[len(prefix):-len(DASHBOARD_SCRIPT_SUFFIX)].partition(".")
+    if not middle or "." in middle:
+        return None
     if not (segment.isascii() and segment.isdigit()):
         return None
     pid = int(segment)
@@ -1772,8 +1775,8 @@ def sweep_stale_dashboard_scripts(directory: Path) -> int:
     dialog), and the menu bar that made it may then quit. Each name carries
     the creating pid; a file is removed only when that process is gone, so a
     running instance's pending launch is never touched, whatever the clock
-    does. Names without a parsable pid, and anything that is not a regular
-    file, are left alone. Returns how many were removed. Never raises: an
+    does. Names of any other form (``_launcher_pid``), and anything that is
+    not a regular file, are left alone. Returns how many were removed. Never raises: an
     unexpected error on one entry is logged at debug and the sweep goes on.
     """
     try:
