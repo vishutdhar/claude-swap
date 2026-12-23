@@ -3665,17 +3665,22 @@ def _spoken_relogin_rows(app):
     return [i.accessibilityTitle() for i in _relogin_items(app) if not i.isSeparatorItem()]
 
 
+def _give_titles_that_are_none(monkeypatch, indices):
+    """The rows at ``indices`` get an object for a title: AppKit raises on it,
+    as it would on a title it cannot use."""
+    real = pv.relogin_titles
+    monkeypatch.setattr(
+        pv, "relogin_titles", lambda rows: [object() if i in indices else t for i, t in enumerate(real(rows))]
+    )
+
+
 @pytest.mark.parametrize("refused, shown", [
     ({0}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]),
     ({1}, ["1  Mon  (a@example.com)\t6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
     ({0, 1, 2}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
 ])
 def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypatch, refused, shown):
-    # AppKit raises on a title that is none, as it would on one it cannot use.
-    real = pv.relogin_titles
-    monkeypatch.setattr(
-        pv, "relogin_titles", lambda rows: [object() if i in refused else t for i, t in enumerate(real(rows))]
-    )
+    _give_titles_that_are_none(monkeypatch, refused)
     app.snapshot = _relogin_snap()
     app.rebuild_menu()
     rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
@@ -3690,15 +3695,16 @@ def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypat
 class _StubbornItem(AppKit.NSMenuItem):
     """A native item that fails on the title of some accounts and keeps what
     it failed on: it cannot be given its plain title back either. Some spoken
-    texts it does not take."""
+    texts it does not take. With no account named it takes and refuses titles
+    as AppKit does."""
 
     refuses_title: frozenset = frozenset()  # the numbers of the accounts
     refuses_spoken: frozenset = frozenset()  # the texts
 
     def setAttributedTitle_(self, title):
-        if title is not None:
+        if title is not None or not _StubbornItem.refuses_title:
             objc.super(_StubbornItem, self).setAttributedTitle_(title)
-            if title.string().split("  ")[0] not in _StubbornItem.refuses_title:
+            if title is None or title.string().split("  ")[0] not in _StubbornItem.refuses_title:
                 return
         raise ValueError("this title cannot be set")
 
@@ -3740,11 +3746,21 @@ def test_a_relogin_row_that_cannot_be_given_its_plain_title_back_is_made_again(a
     assert len(rumps.rumps.NSApp._ns_to_py_and_callback) == registered
 
 
-@pytest.mark.parametrize("title", ["", "1"], ids=["with its columns", "made again"])
-def test_a_relogin_row_that_takes_no_spoken_text_leaves_the_rest_of_the_menu(app, relogins, stubborn, title):
-    stubborn(title=title, spoken=_SPOKEN_RELOGIN_ROWS[:1])
-    app.rebuild_menu()
-    assert [i.title().split("  ")[0] for i in _relogin_items(app) if not i.isSeparatorItem()] == ["1", "2", "3"]
+@pytest.mark.parametrize("no_titles, refused_twice, shown", [
+    (set(), "", "1  Mon  (a@example.com)\t6d 14h"),
+    ({0}, "", "1  Mon  (a@example.com)  6d 14h"),
+    (set(), "1", "1  Mon  (a@example.com)  6d 14h"),
+], ids=["with its columns", "with its plain title", "made again"])
+def test_a_relogin_row_that_takes_no_spoken_text_loses_nothing_else(
+    app, relogins, monkeypatch, stubborn, caplog, no_titles, refused_twice, shown
+):
+    stubborn(title=refused_twice, spoken=_SPOKEN_RELOGIN_ROWS[:1])
+    _give_titles_that_are_none(monkeypatch, no_titles)
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        app.rebuild_menu()
+    assert ("Re-login row 1 is made again" in caplog.messages) is bool(refused_twice)  # premise: the path
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == [shown, "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]
     assert _spoken_relogin_rows(app)[1:] == _SPOKEN_RELOGIN_ROWS[1:]
     assert _root_titles(app)[-1] == "Quit"
     _press_relogin(app, "1")
