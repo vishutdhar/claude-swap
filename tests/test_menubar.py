@@ -2413,6 +2413,115 @@ def test_a_launcher_hands_the_click_to_its_worker_and_fails_under_its_jobs_title
     assert launcher.start("3", "c@example.com") is True  # a later click works again
 
 
+# --- which command renews an account ------------------------------------------------
+
+@pytest.fixture
+def launched_as(tmp_path: Path, monkeypatch) -> str:
+    """This process was started by an installed cswap; its absolute path."""
+    exe = str(tmp_path / "venv" / "bin" / "cswap")
+    monkeypatch.setattr(sys, "argv", [exe, "menubar"])
+    return exe
+
+
+def _helper(folder: Path, mode: int = 0o755) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    program = folder / "renew-login"
+    program.write_text("#!/bin/sh\n")
+    program.chmod(mode)
+    return program
+
+
+def _own_command(launched_as: str, num: str = "2") -> list[str]:
+    return [launched_as, "login", num]
+
+
+@pytest.mark.parametrize("argv0, found", [
+    ("/venv/bin/cswap", None),
+    ("cswap", "bin/cswap"),              # a bare name is looked up, never left to Terminal's PATH
+    ("/venv/lib/claude_swap/__main__.py", "/other/cswap"),
+    ("/x/python", "/opt/bin/cswap"),
+    ("/x/python", None),
+])
+def test_the_re_login_and_the_dashboard_run_the_same_cswap(argv0, found):
+    where = {"argv0": argv0, "which": lambda _name: found, "python": "/py"}
+    own = menubar.cswap_executable(**where)
+    assert menubar.dashboard_executable(**where) == [*own, "watch"]
+    if own[0] != "/py":
+        assert os.path.isabs(own[0])
+
+
+def test_relogin_command_is_this_installs_own_login_by_default(launched_as):
+    assert menubar.relogin_command("2", "", live_signed_out=False) == (_own_command(launched_as), None)
+
+
+def test_relogin_command_is_the_helper_when_one_is_set_and_usable(launched_as, tmp_path: Path):
+    program = str(_helper(tmp_path / "my tools"))
+    assert menubar.relogin_command("2", program, live_signed_out=False) == ([program, "2"], None)
+
+
+def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(launched_as, tmp_path: Path):
+    # Only the tool's own command writes the live login. The helper is not
+    # looked at, so there is nothing to say about it either.
+    for helper in (str(_helper(tmp_path / "my tools")), str(tmp_path / "missing"), ""):
+        assert menubar.relogin_command("2", helper, live_signed_out=True) == (_own_command(launched_as), None)
+
+
+def test_relogin_command_falls_back_and_says_why_the_helper_is_not_usable(launched_as, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _helper(tmp_path / "tools")
+    for helper, reason in [
+        (os.path.join("tools", "renew-login"), "not an absolute path"),  # though it is there
+        ("renew-login", "not an absolute path"),
+        ("~/renew-login", "not an absolute path"),
+        (str(tmp_path / "missing"), "no such file"),
+        (str(tmp_path / "bad\0name"), "no such file"),
+        (str(tmp_path / "tools"), "not a regular file"),
+    ]:
+        assert menubar.relogin_command("2", helper, live_signed_out=False) == (_own_command(launched_as), reason)
+
+
+def test_relogin_helper_that_may_not_be_executed_is_not_usable(launched_as, tmp_path: Path):
+    program = str(_helper(tmp_path / "tools", mode=0o644))
+    # Windows has no execute bit: there the system says yes for every file,
+    # and the helper counts as usable.
+    if sys.platform == "win32":
+        assert menubar.relogin_command("2", program, live_signed_out=False) == ([program, "2"], None)
+    else:
+        assert menubar.relogin_command("2", program, live_signed_out=False) == (
+            _own_command(launched_as), "not executable",
+        )
+
+
+def test_relogin_helper_may_be_a_link_to_a_program(launched_as, tmp_path: Path):
+    link = tmp_path / "renew"
+    try:
+        link.symlink_to(_helper(tmp_path / "tools"))
+    except OSError:
+        pytest.skip("this account may not make symlinks (Windows without developer mode)")
+    assert menubar.relogin_command("2", str(link), live_signed_out=False) == ([str(link), "2"], None)
+
+
+def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
+    helper = str(tmp_path / "tools" / "renew-login")
+    assert menubar.relogin_command("2", helper, live_signed_out=False)[1] == "no such file"
+    _helper(tmp_path / "tools")
+    assert menubar.relogin_command("2", helper, live_signed_out=False) == ([helper, "2"], None)
+
+
+@pytest.mark.parametrize("active, sentinel, live", [
+    (True, "no credentials", "2"),
+    (True, "re-login needed", None),   # dead in its slot; the live login still holds a token
+    (True, None, None),
+    (False, "no credentials", None),   # signed out, but not the account in use
+])
+def test_adapt_snapshot_names_the_live_account_only_while_it_is_signed_out(active, sentinel, live):
+    other = _FakeAcct("1", "a@example.com", not active, _FakeEntry())
+    snap = menubar._adapt_snapshot(_FakeSnap([
+        other, _FakeAcct("2", "b@example.com", active, _FakeEntry(sentinel=sentinel)),
+    ]))
+    assert snap["signed_out_live"] == live
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"

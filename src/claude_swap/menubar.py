@@ -45,7 +45,7 @@ from claude_swap.fsutil import atomic_write_text
 from claude_swap.locking import FileLock
 from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
-from claude_swap.json_output import DEAD_LOGIN_SENTINELS
+from claude_swap.json_output import DEAD_LOGIN_SENTINELS, USAGE_NO_CREDENTIALS
 from claude_swap.process_detection import is_pid_alive
 from claude_swap.switcher import (
     SENTINEL_NOTES,
@@ -1299,6 +1299,7 @@ EMPTY_SNAPSHOT: dict = {
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
     "dead_logins": frozenset(),  # numbers of the slots whose login is dead
     "api_keys": frozenset(),  # numbers of the slots that hold an API key
+    "signed_out_live": None,  # the live account's number while its login holds no token
 }
 
 
@@ -1360,6 +1361,13 @@ def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
         # By the slot's stored kind, which ``cswap login`` refuses by.
         "api_keys": frozenset(
             acc.number for acc in snap.accounts if getattr(acc, "kind", "oauth") == "api_key"
+        ),
+        "signed_out_live": next(
+            (
+                acc.number for acc in snap.accounts
+                if acc.is_active and acc.usage.sentinel == USAGE_NO_CREDENTIALS
+            ),
+            None,
         ),
     }
 
@@ -1496,12 +1504,12 @@ def _is_package_main(path: str) -> bool:
     )
 
 
-def dashboard_executable(
+def cswap_executable(
     argv0: str | None = None,
     which=shutil.which,
     python: str = sys.executable,
 ) -> list[str]:
-    """Argv for the watch dashboard, using the cswap that launched this process.
+    """Argv that runs the cswap that launched this process, its subcommand to follow.
 
     Reusing the launching executable keeps pipx, uv tool, and venv installs on
     their own build instead of whatever ``cswap`` happens to be first on PATH.
@@ -1516,17 +1524,58 @@ def dashboard_executable(
     arg = sys.argv[0] if argv0 is None else argv0
     if arg and os.path.basename(arg) in DASHBOARD_NAMES:
         if os.path.dirname(arg):
-            return [os.path.abspath(arg), "watch"]
+            return [os.path.abspath(arg)]
         found = which(arg)  # bare name: abspath would anchor it to the cwd
         if found:
-            return [os.path.abspath(found), "watch"]
+            return [os.path.abspath(found)]
     if arg and _is_package_main(arg):
-        return [python, "-P", "-m", "claude_swap", "watch"]
+        return [python, "-P", "-m", "claude_swap"]
     for name in DASHBOARD_NAMES:
         found = which(name)
         if found:
-            return [os.path.abspath(found), "watch"]
-    return [python, "-P", "-m", "claude_swap", "watch"]
+            return [os.path.abspath(found)]
+    return [python, "-P", "-m", "claude_swap"]
+
+
+def dashboard_executable(
+    argv0: str | None = None,
+    which=shutil.which,
+    python: str = sys.executable,
+) -> list[str]:
+    """Argv for the watch dashboard, of the cswap that launched this process."""
+    return [*cswap_executable(argv0, which, python), "watch"]
+
+
+def relogin_helper_problem(path: str) -> str | None:
+    """Why ``path`` cannot be run as the re-login helper; None when it can.
+
+    A helper is an absolute path to a regular file that the user may execute.
+    """
+    if not os.path.isabs(path):
+        return "not an absolute path"
+    if not os.path.exists(path):
+        return "no such file"
+    if not os.path.isfile(path):
+        return "not a regular file"
+    if not os.access(path, os.X_OK):
+        return "not executable"
+    return None
+
+
+def relogin_command(num: str, helper: str, *, live_signed_out: bool) -> tuple[list[str], str | None]:
+    """Argv that renews account ``num``, and why a set ``helper`` is not the one that does.
+
+    The tool's own ``cswap login N``, unless ``helper`` (the ``relogin_helper``
+    setting) names a usable program, which is called as ``<program> N``. For
+    the live account while it is signed out it is always the tool's own:
+    only that command writes the live login as well as the saved one.
+    """
+    problem = None
+    if helper and not live_signed_out:
+        problem = relogin_helper_problem(helper)
+        if problem is None:
+            return [helper, num], None
+    return [*cswap_executable(), "login", num], problem
 
 
 # Environment variables that decide which profile, data directory, and copy of
