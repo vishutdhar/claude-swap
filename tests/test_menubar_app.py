@@ -22,6 +22,7 @@ import AppKit  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
+from claude_swap.switcher import ClaudeAccountSwitcher  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -39,9 +40,15 @@ class _FakeSwitcher:
         return None
 
     roster: dict = {}  # slot number -> address, as the store has them now
+    roster_orgs: dict = {}  # slot number -> organization; a slot left out has no such key
 
     def _get_sequence_data(self):
-        return {"accounts": {num: {"email": email} for num, email in self.roster.items()}}
+        accounts = {num: {"email": email} for num, email in self.roster.items()}
+        for num, org in self.roster_orgs.items():
+            accounts[num]["organizationUuid"] = org
+        return {"accounts": accounts}
+
+    _holds_identity = staticmethod(ClaudeAccountSwitcher._holds_identity)  # the store's own rule
 
     def switch_to(self, num):
         self.switched.append(num)
@@ -3786,6 +3793,85 @@ def test_a_relogin_of_an_account_that_left_its_slot_starts_nothing(app, relogins
     assert message == "Account 2 was removed or moved since the menu was drawn. Nothing was started."
     app.on_sync_tick(None)
     assert len(notes) == 1
+
+
+def _draw_relogin_rows(app, orgs, **emails):
+    """The menu again, from a snapshot with these organizations (None: it carries none)."""
+    snap = _relogin_snap()
+    if orgs is not None:
+        snap["orgs"] = orgs
+    snap["accounts"] = [(e[0], emails.get(f"slot{e[0]}", e[1]), *e[2:]) for e in snap["accounts"]]
+    app.snapshot = snap
+    app.rebuild_menu()
+
+
+def _refused_relogin(app, notes, num):
+    """The click's refusal, as the next tick shows it."""
+    app.on_sync_tick(None)
+    return notes == [(
+        "claude-swap", "Could not open the re-login",
+        f"Account {num} was removed or moved since the menu was drawn. Nothing was started.",
+    )]
+
+
+@pytest.mark.parametrize("drawn, stored", [
+    ("org-a", {"2": "org-b"}),
+    ("org-a", {"2": ""}),
+    ("org-a", {}),              # its record names no organization
+    ("", {"2": "org-b"}),
+])
+def test_a_relogin_of_the_same_address_in_another_organization_starts_nothing(app, relogins, notes, drawn, stored):
+    # The slot was given to another account since the row was drawn: the same
+    # address in another organization is one.
+    _draw_relogin_rows(app, {"1": "", "2": drawn, "3": ""})
+    app.switcher.roster_orgs = stored
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert _refused_relogin(app, notes, "2")
+
+
+@pytest.mark.parametrize("drawn, stored", [
+    ("org-b", {"2": "org-b"}),
+    ("", {}),                   # no organization: a record without the key,
+    ("", {"2": ""}),            # with an empty one,
+    ("", {"2": None}),          # and with a null
+])
+def test_a_relogin_of_the_same_account_in_its_organization_starts(app, relogins, notes, drawn, stored):
+    _draw_relogin_rows(app, {"1": "org-a", "2": drawn, "3": "org-c"})
+    app.switcher.roster_orgs = stored
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    assert notes == []
+
+
+def test_a_relogin_row_without_a_known_organization_goes_by_the_address(app, relogins, notes):
+    # The store's rule for a caller that never saw an organization.
+    _draw_relogin_rows(app, None)
+    app.switcher.roster_orgs = {"2": "org-b"}
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert [num for num, _cmd, _folder in relogins] == ["2"] and notes == []
+    app.switcher.roster = {**app.switcher.roster, "2": "new@example.com"}
+    _press_relogin(app, "2")
+    assert len(relogins) == 1
+    assert _refused_relogin(app, notes, "2")
+
+
+@pytest.mark.parametrize("second, third", [
+    (("b@example.com", ""), ("c@example.com", "")),
+    (("shared@example.com", "org-a"), ("shared@example.com", "org-b")),
+])
+def test_a_relogin_does_not_follow_an_account_to_another_slot(app, relogins, notes, second, third):
+    # Slots 2 and 3 were exchanged since the row was drawn. A rename follows
+    # its account; the re-login's command names a slot, and the person chose
+    # the row by its number.
+    _draw_relogin_rows(app, {"1": "", "2": second[1], "3": third[1]}, slot2=second[0], slot3=third[0])
+    app.switcher.roster = {"1": "a@example.com", "2": third[0], "3": second[0]}
+    app.switcher.roster_orgs = {"2": third[1], "3": second[1]}
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert _refused_relogin(app, notes, "2")
 
 
 def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, relogins, notes, monkeypatch):

@@ -1977,7 +1977,7 @@ def test_account_with_nothing_left_draws_no_pill(monkeypatch, usable):
 def _relogin_row(num, name, time_text, due):
     account = f"{num}  {name}"
     return menubar.ReloginRow(
-        num=num, email="user@example.com", account=account, time=time_text, spoken=account, due=due
+        num=num, email="user@example.com", org="", account=account, time=time_text, spoken=account, due=due
     )
 
 

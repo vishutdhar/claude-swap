@@ -1382,7 +1382,8 @@ class ReloginRow:
     """One account in the Re-login submenu, as ``relogin_rows`` orders them."""
 
     num: str
-    email: str  # with ``num``, the account a click on this row means
+    email: str
+    org: str | None  # with ``num`` and ``email``, the account a click means; None: not known
     account: str  # the left column: the slot number and ``account_identity``
     time: str  # the right column: "6d 14h", "needed", or "" with no time known
     spoken: str
@@ -1402,6 +1403,7 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
+    orgs = snap.get("orgs") or {}
     keyed = []
     for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
         if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
@@ -1420,7 +1422,7 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
         number = str(num)
         account = f"{number}  {account_identity(email, alias, names_only=names_only)}"
         row = ReloginRow(
-            num=number, email=email, account=account, time=time_text,
+            num=number, email=email, org=orgs.get(num), account=account, time=time_text,
             spoken=f"{account}, {note}" if note else account, due=due,
         )
         keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
@@ -3177,7 +3179,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 if row.divider_before:
                     menu.add(None)
                 item = rumps.MenuItem(
-                    f"{row.account}  {row.time}".rstrip(), callback=self._make_relogin(row.num, row.email)
+                    f"{row.account}  {row.time}".rstrip(),
+                    callback=self._make_relogin(row.num, row.email, row.org),
                 )
                 if title is not None:
                     item._menuitem.setAttributedTitle_(title)
@@ -3471,21 +3474,23 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # Opens on a worker thread; a failure surfaces via on_sync_tick.
             self._dashboard.start()
 
-        def _make_relogin(self, num, email):
+        def _make_relogin(self, num, email, org):
             def cb(_sender):
                 # Opens on a worker thread; a failure surfaces via on_sync_tick.
-                self._relogin.start(num, email)
+                self._relogin.start(num, email, org)
             return cb
 
-        def _open_relogin(self, num, email):
+        def _open_relogin(self, num, email, org):
             """Start the re-login of the account a row showed (the launcher's worker thread).
 
             The row is as old as the last rebuild, so the store is asked again
-            who holds the slot: nothing starts for an account that left it.
+            who holds the slot: nothing starts for an account that left it. A
+            rename follows its account to another slot; this does not, as the
+            command names the slot and the person chose the row by its number.
             The login itself checks who signed in; this menu writes nothing.
             """
             roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
-            if (roster.get(num) or {}).get("email") != email:
+            if not self.switcher._holds_identity(roster.get(num) or {}, email, org):
                 return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
             helper = self.settings.relogin_helper
             cmd, problem = relogin_command(

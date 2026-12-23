@@ -983,13 +983,14 @@ _NOW = 1_000_000.0
 _HOUR, _DAY = 3600.0, 86400.0
 
 
-def _login_row(num, left=None, alias=None, email=None, sentinel=None, kind="oauth", active=False):
+def _login_row(num, left=None, alias=None, email=None, sentinel=None, kind="oauth", active=False, org=""):
     """A slot as the store reports it, its sign-in ending ``left`` seconds from now."""
     acct = _FakeAcct(
         num, email or f"user{num}@example.com", active, _FakeEntry(sentinel=sentinel), alias=alias,
         login_expires_at=None if left is None else _NOW + left,
     )
     acct.kind = kind
+    acct.org_uuid = org
     return acct
 
 
@@ -1010,6 +1011,29 @@ def test_relogin_rows_name_the_account_as_the_rows_and_panels_do():
     assert [(r.num, r.email) for r in _relogin_rows(*accts)] == [
         ("1", "mon@example.com"), ("2", "tue@example.com"),
     ]
+
+
+def test_relogin_rows_carry_each_accounts_own_organization():
+    # Two slots can share an address: the organization tells them apart. The
+    # rows are in another order than the slots, so each must keep its own.
+    rows = _relogin_rows(
+        _login_row("1", 30 * _DAY, email="shared@example.com", org="org-a"),
+        _login_row("2", 6 * _DAY, email="shared@example.com", org="org-b"),
+        _login_row("3", 20 * _DAY, email="solo@example.com"),
+    )
+    assert [(r.num, r.email, r.org) for r in rows] == [
+        ("2", "shared@example.com", "org-b"),
+        ("3", "solo@example.com", ""),
+        ("1", "shared@example.com", "org-a"),
+    ]
+
+
+def test_a_relogin_row_says_when_its_organization_is_not_known():
+    # Not known (None) is not the same as an account with no organization ("").
+    snap = menubar._adapt_snapshot(_FakeSnap([_login_row("1", org="org-a")]))
+    del snap["orgs"]
+    (row,) = menubar.relogin_rows(snap, names_only=True, now=_NOW)
+    assert row.org is None
 
 
 @pytest.mark.parametrize("left, sentinel, shown, due, note", [
