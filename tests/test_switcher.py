@@ -1670,6 +1670,24 @@ class TestAliasExpectedIdentity:
         num, _ = switcher.set_alias("1", "home", expected_email="account2@example.com", expected_org="org-a")
         assert num == "2"
 
+    @pytest.mark.parametrize("record, org, same", [
+        ({"organizationUuid": "org-a"}, "org-a", True),
+        ({"organizationUuid": "org-b"}, "org-a", False),
+        ({"organizationUuid": "org-a"}, "", False),
+        ({"organizationUuid": ""}, "org-a", False),
+        ({}, "org-a", False),
+        ({}, "", True),                          # no organization, however it is written
+        ({"organizationUuid": ""}, "", True),
+        ({"organizationUuid": None}, "", True),
+        ({"organizationUuid": "org-a"}, None, True),  # never seen: the address alone
+        ({}, None, True),
+    ])
+    def test_the_rule_the_rename_and_the_relogin_share(self, record, org, same):
+        holds = ClaudeAccountSwitcher._holds_identity
+        assert holds({"email": "a@example.com", **record}, "a@example.com", org) is same
+        assert holds({"email": "b@example.com", **record}, "a@example.com", org) is False
+        assert holds({}, "a@example.com", org) is False  # an empty slot is nobody's
+
 
 class TestWriteJsonTempFiles:
     """``_write_json`` publishes through ``fsutil.atomic_write_text``: a fresh

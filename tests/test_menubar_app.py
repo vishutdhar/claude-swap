@@ -19,9 +19,11 @@ pytest.importorskip("AppKit")
 rumps = pytest.importorskip("rumps")
 
 import AppKit  # noqa: E402
+import objc  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
+from claude_swap.switcher import ClaudeAccountSwitcher  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -37,6 +39,20 @@ class _FakeSwitcher:
 
     def _get_current_account(self):
         return None
+
+    roster: dict = {}  # slot number -> address, as the store has them now
+    roster_orgs: dict = {}  # slot number -> organization; a slot left out has no such key
+
+    def _get_sequence_data(self):
+        accounts = {num: {"email": email} for num, email in self.roster.items()}
+        for num, org in self.roster_orgs.items():
+            accounts[num]["organizationUuid"] = org
+        return {"accounts": accounts}
+
+    _holds_identity = staticmethod(ClaudeAccountSwitcher._holds_identity)  # the store's own rule
+
+    def live_login_signed_out(self, num):
+        return False
 
     def switch_to(self, num):
         self.switched.append(num)
@@ -3520,7 +3536,8 @@ def test_without_the_daemon_the_health_row_keeps_upstream_s_three_states(rotatio
 _TOP_TAIL = [
     "", "Open dashboard\u2026",
     "", "Rotate to next", "Switch to best", "Next available",
-    "", "Add account", "Pause / resume account", "Rename account", "Remove account",
+    "", "Add account", "Pause / resume account", "Rename account", "Re-login account",
+    "Remove account",
     "Refresh current credentials", "Switch history",
     "", "Refresh now", "Settings", "Quit",
 ]
@@ -3546,3 +3563,741 @@ def test_the_top_level_order_under_external_rotation(rotation):
     # No health row: the accounts lead.
     assert [t.split("  ", 1)[0] for t in titles[:2]] == ["1", "2"]
     assert titles[2:] == _TOP_TAIL
+
+
+# --- Re-login account: the submenu -----------------------------------------------------
+#
+# Which rows, in which order and with which words is pinned in test_menubar.py
+# (relogin_rows); the titles' columns and colours in test_menubar_panel_view.py.
+# These pin the glue: the items the menu really holds.
+
+_RELOGIN = "Re-login account"
+_DAY = 86400.0
+_NOW = time.time()  # the one moment the logins below and the submenu's times are counted from
+_REAL_RELOGIN_ROWS = menubar.relogin_rows
+
+
+@pytest.fixture(autouse=True)
+def relogin_times_from_one_moment(monkeypatch):
+    """The submenu counts its times at ``_NOW``, however long the run takes.
+
+    Its row builder alone is given that moment. The app reads the same clock
+    for its panels, its health row and its refreshes, and they keep it.
+    """
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now: _REAL_RELOGIN_ROWS(snap, names_only=names_only, now=_NOW),
+    )
+
+
+def _login_entry(num, email, left=None, alias=None, active=False):
+    """A roster row whose sign-in ends ``left`` seconds after ``_NOW`` (None: not known)."""
+    expires_at = None if left is None else _NOW + left
+    return _entry_alias(num, email, alias, active=active) + (expires_at, False)
+
+
+def _relogin_snap():
+    return _snap(
+        _login_entry("1", "a@example.com", 6.6 * _DAY, alias="Mon", active=True),
+        _login_entry("2", "b@example.com", 20.6 * _DAY),
+        _login_entry("3", "c@example.com", None, alias="Wed"),
+    )
+
+
+def _relogin_items(app):
+    return list(_submenu(app, _RELOGIN).itemArray())
+
+
+def _relogin_items_as_shown(app):
+    """The items once AppKit has greyed those with nothing to do, as it does before a menu shows."""
+    AppKit.NSApplication.sharedApplication()  # AppKit asks the application; with none it greys every item
+    _submenu(app, _RELOGIN).update()
+    return _relogin_items(app)
+
+
+def test_relogin_submenu_lists_the_accounts_with_their_times(app):
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    items = _relogin_items(app)
+    assert [i.title() for i in items] == [
+        "1  Mon  (a@example.com)\t6d 14h", "", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)",
+    ]
+    assert [i.isSeparatorItem() for i in items] == [False, True, False, False]
+    rows = [i for i in items if not i.isSeparatorItem()]
+    assert [i.accessibilityTitle() for i in rows] == [
+        "1  Mon  (a@example.com), re-login in 6d 14h",
+        "2  b@example.com, re-login in 20d 14h",
+        "3  Wed  (c@example.com)",
+    ]
+    # Plain items with the system's highlight: no view, no picture, no checkmark.
+    assert [(i.view(), i.image(), i.state(), i.submenu()) for i in rows] == [(None, None, 0, None)] * 3
+
+
+@pytest.fixture
+def app_with_no_log_file(request, monkeypatch, tmp_path):
+    """``app`` with its log kept out of every file: ``(app, left_behind)``.
+
+    A test that builds a real switcher leaves that switcher's log file on the
+    logger the whole tool shares, so whatever logs later on the same worker
+    writes into that test's folder. ``left_behind`` is such a file, and stays
+    away as long as nothing reaches it. The handlers are off before the app
+    opens: its first reading fails and is logged. They come back after the test.
+    """
+    shared = logging.getLogger("claude-swap")
+    left_behind = tmp_path / "left-behind.log"
+    monkeypatch.setattr(shared, "handlers", [logging.FileHandler(left_behind, delay=True)])
+    monkeypatch.setattr(shared, "handlers", [])
+    return request.getfixturevalue("app"), left_behind
+
+
+def test_relogin_times_are_counted_when_the_menu_is_built(app_with_no_log_file, monkeypatch, caplog):
+    # The other tests replace the moment, so what the menu passes is pinned
+    # here. The menu is drawn again an hour after its last reading, and each
+    # account carries that time as its own reading's too: a time left that is
+    # counted from either would be an hour too long.
+    app, left_behind = app_with_no_log_file
+    monkeypatch.setattr(menubar, "_adapt_snapshot", lambda raw: raw)
+    read_at = time.time() - 3600
+    reading = _relogin_snap()
+    reading["accounts"] = [(*a[:7], read_at, *a[8:]) for a in reading["accounts"]]
+    app._snapshot_source = _Source(reading)
+    with monkeypatch.context() as an_hour_ago, caplog.at_level(logging.INFO, logger="claude-swap"):
+        an_hour_ago.setattr(time, "time", lambda: read_at)
+        app.refresh_async()
+        _wait_idle(app)
+    assert app._snapshot_at == read_at  # premise: the reading carries its own time
+    assert len([m for m in caplog.messages if m.startswith("usage ")]) == 3  # premise: it is logged
+    assert not left_behind.exists()
+    handed = []
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now: handed.append(([(a[0], a[7]) for a in snap["accounts"]], now)) or [],
+    )
+    before = time.time()
+    app.rebuild_menu()
+    ((accounts, moment),) = handed
+    assert accounts == [("1", read_at), ("2", read_at), ("3", read_at)]  # premise: so does each account
+    assert before <= moment <= time.time()
+
+
+def test_relogin_submenu_follows_show_names_only(app):
+    app.snapshot = _relogin_snap()
+    app.on_toggle_names_only(None)  # saves the setting and draws the menu again
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title().split("\t")[0] for i in rows] == ["1  Mon", "2  b@example.com", "3  Wed"]
+    assert rows[0].accessibilityTitle() == "1  Mon, re-login in 6d 14h"
+
+
+def test_the_relogin_helper_setting_survives_a_save_by_the_app(rotation):
+    app = rotation(relogin_helper="/opt/my tools/renew-login", show_names_only=False)
+    app.on_toggle_names_only(None)
+    saved = json.loads(rotation.settings_file.read_text(encoding="utf-8"))
+    assert (saved["relogin_helper"], saved["show_names_only"]) == ("/opt/my tools/renew-login", True)
+
+
+def test_relogin_titles_come_from_the_one_builder(app, monkeypatch):
+    # The capture script draws what this builder makes; the menu must hold it.
+    made = []
+    real = pv.relogin_titles
+    monkeypatch.setattr(pv, "relogin_titles", lambda rows: made.append(real(rows)) or made[-1])
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.attributedTitle() for i in rows] == made[-1]
+
+
+def test_relogin_rows_stay_readable_when_the_columns_cannot_be_made(app, monkeypatch):
+    # The whole menu is built in one go: a failure here must not empty it.
+    monkeypatch.setattr(pv, "relogin_titles", lambda _rows: (_ for _ in ()).throw(RuntimeError("no columns")))
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    assert [i.title() for i in _relogin_items(app)] == [
+        "1  Mon  (a@example.com)  6d 14h", "", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)",
+    ]
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
+    assert _root_titles(app)[-1] == "Quit"
+
+
+_SPOKEN_RELOGIN_ROWS = [
+    "1  Mon  (a@example.com), re-login in 6d 14h", "2  b@example.com, re-login in 20d 14h", "3  Wed  (c@example.com)",
+]
+
+
+def _spoken_relogin_rows(app):
+    return [i.accessibilityTitle() for i in _relogin_items(app) if not i.isSeparatorItem()]
+
+
+def _give_unusable_titles(monkeypatch, indices):
+    """The rows at ``indices`` get an object that is no title: AppKit raises on
+    it, as it would on a title it cannot use."""
+    real = pv.relogin_titles
+    monkeypatch.setattr(
+        pv, "relogin_titles", lambda rows: [object() if i in indices else t for i, t in enumerate(real(rows))]
+    )
+
+
+@pytest.mark.parametrize("refused, shown", [
+    ({0}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]),
+    ({1}, ["1  Mon  (a@example.com)\t6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+    ({0, 1, 2}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+])
+def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypatch, refused, shown):
+    _give_unusable_titles(monkeypatch, refused)
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == shown
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
+    assert _root_titles(app)[-1] == "Quit"
+    # It keeps a title it refused, and fails on it again as it lays the menu out.
+    assert [i for i, row in enumerate(rows) if row.attributedTitle() is None] == sorted(refused)
+    assert _submenu(app, _RELOGIN).size().width > 0
+
+
+class _StubbornItem(AppKit.NSMenuItem):
+    """A native item that fails on the title of some accounts and keeps what
+    it failed on: it cannot be given its plain title back either. Some spoken
+    texts it does not take. With no account named it takes and refuses titles
+    as AppKit does."""
+
+    refuses_title: frozenset = frozenset()  # the numbers of the accounts
+    refuses_spoken: frozenset = frozenset()  # the texts
+
+    def setAttributedTitle_(self, title):
+        if title is not None or not _StubbornItem.refuses_title:
+            objc.super(_StubbornItem, self).setAttributedTitle_(title)
+            if title is None or title.string().split("  ")[0] not in _StubbornItem.refuses_title:
+                return
+        raise ValueError("this title cannot be set")
+
+    def setAccessibilityTitle_(self, text):
+        if text in _StubbornItem.refuses_spoken:
+            raise ValueError("this text cannot be set")
+        objc.super(_StubbornItem, self).setAccessibilityTitle_(text)
+
+
+@pytest.fixture
+def stubborn(monkeypatch):
+    """Menu items that refuse what the test names: ``stubborn(title=..., spoken=...)``."""
+    def refuse(*, title=(), spoken=()):
+        monkeypatch.setattr(_StubbornItem, "refuses_title", frozenset(title))
+        monkeypatch.setattr(_StubbornItem, "refuses_spoken", frozenset(spoken))
+        monkeypatch.setattr(rumps.rumps, "NSMenuItem", _StubbornItem)
+    return refuse
+
+
+@pytest.mark.parametrize("refused, shown", [
+    ("1", ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]),
+    ("2", ["1  Mon  (a@example.com)\t6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+    ("123", ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+])
+def test_a_relogin_row_that_cannot_be_given_its_plain_title_back_is_made_again(app, relogins, stubborn, refused, shown):
+    stubborn(title=refused)
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == shown
+    assert [row.title()[0] for row in rows if row.attributedTitle() is None] == list(refused)
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
+    assert _root_titles(app)[-1] == "Quit"
+    for num in "123":
+        _press_relogin(app, num)
+    assert [(num, cmd) for num, cmd, _folder in relogins] == [(num, [*_OWN, "login", num]) for num in "123"]
+    # The item it replaces does not stay behind in rumps' registry.
+    registered = len(rumps.rumps.NSApp._ns_to_py_and_callback)
+    app.rebuild_menu()
+    assert len(rumps.rumps.NSApp._ns_to_py_and_callback) == registered
+
+
+@pytest.mark.parametrize("no_titles, refused_twice, shown", [
+    (set(), "", "1  Mon  (a@example.com)\t6d 14h"),
+    ({0}, "", "1  Mon  (a@example.com)  6d 14h"),
+    (set(), "1", "1  Mon  (a@example.com)  6d 14h"),
+], ids=["with its columns", "with its plain title", "made again"])
+def test_a_relogin_row_that_takes_no_spoken_text_loses_nothing_else(
+    app, relogins, monkeypatch, stubborn, caplog, no_titles, refused_twice, shown
+):
+    stubborn(title=refused_twice, spoken=_SPOKEN_RELOGIN_ROWS[:1])
+    _give_unusable_titles(monkeypatch, no_titles)
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        app.rebuild_menu()
+    assert ("Re-login row 1 is made again" in caplog.messages) is bool(refused_twice)  # premise: the path
+    # Premise: row 1 did refuse its spoken text, and no other row did.
+    assert [m for m in caplog.messages if "no spoken text" in m] == ["Re-login row 1 has no spoken text of its own"]
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == [shown, "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]
+    assert _spoken_relogin_rows(app)[1:] == _SPOKEN_RELOGIN_ROWS[1:]
+    assert _root_titles(app)[-1] == "Quit"
+    _press_relogin(app, "1")
+    assert [num for num, _cmd, _folder in relogins] == ["1"]
+
+
+@pytest.mark.parametrize("entries, extra", [
+    ([], {}),
+    ([_entry("1", "a@example.com")], {"api_keys": frozenset({"1"})}),
+    ([_entry("1", "setup-token-1@token.local")], {}),
+])
+def test_relogin_submenu_with_no_account_to_sign_in_is_one_greyed_row(app, entries, extra):
+    app.snapshot = {**_snap(*entries), **extra}
+    app.rebuild_menu()
+    (item,) = _relogin_items_as_shown(app)
+    assert item.title() == "No account to sign in"
+    assert item.action() is None and not item.isEnabled()
+
+
+# --- Re-login account: the click --------------------------------------------------------
+
+_OWN = ["/venv/bin/cswap"]
+
+
+@pytest.fixture
+def relogin_menu(app, monkeypatch):
+    """The app with three accounts in the store and in its menu."""
+    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
+    app.switcher.roster = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    return app
+
+
+@pytest.fixture
+def relogins(relogin_menu, monkeypatch):
+    """The re-logins the app opened: ``[(number, command, folder), ...]``. No window opens."""
+    opened = []
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here",
+        lambda num, cmd, folder: opened.append((num, cmd, folder)) or (True, "ok"),
+    )
+    return opened
+
+
+@pytest.fixture
+def notes(monkeypatch):
+    shown = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: shown.append(a))
+    return shown
+
+
+def _press_relogin(app, num, wait=True):
+    (item,) = [i for i in _relogin_items(app) if i.title().startswith(f"{num}  ")]
+    _press_menu_item(item)
+    deadline = time.monotonic() + 5
+    while wait and app._relogin.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not (wait and app._relogin.in_flight)
+
+
+def _usable_helper(tmp_path):
+    program = tmp_path / "my tools" / "renew-login"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    return program
+
+
+def test_every_relogin_row_can_be_clicked(app, relogins):
+    rows = [i for i in _relogin_items_as_shown(app) if not i.isSeparatorItem()]
+    assert len(rows) == 3
+    assert all(i.target() is not None and i.action() is not None and i.isEnabled() for i in rows)
+
+
+def test_clicking_a_relogin_row_opens_that_accounts_login(app, relogins, notes):
+    _press_relogin(app, "2")
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    app.on_sync_tick(None)
+    assert notes == []  # success says nothing
+
+
+def test_a_relogin_click_reaches_terminal_with_the_script_alone(relogin_menu, monkeypatch):
+    # The whole way down, with only the last step replaced: what would open.
+    ran = []
+
+    def run(argv, **_kw):
+        with open(argv[3], encoding="utf-8") as script:
+            ran.append((argv[:3], script.read()))
+        return type("Proc", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(menubar.subprocess, "run", run)
+    _press_relogin(relogin_menu, "2")
+    ((argv, script),) = ran
+    assert argv == ["open", "-b", "com.apple.Terminal"]
+    assert "printf '%s\\n' 'cswap: re-login of account 2'\n" in script
+    assert " /venv/bin/cswap login 2\n" in script
+
+
+def test_a_relogin_click_runs_the_helper_when_one_is_set(app, relogins, tmp_path):
+    program = _usable_helper(tmp_path)
+    app.settings.relogin_helper = str(program)
+    _press_relogin(app, "2")
+    _press_relogin(app, "1")  # the live account too, while it is signed in
+    assert [(num, cmd) for num, cmd, _folder in relogins] == [
+        ("2", [str(program), "2"]), ("1", [str(program), "1"]),
+    ]
+
+
+_BLANK_LOGIN = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+def _full_login(tag):
+    """A login that holds tokens; its sign-in ends 20.6 days after ``_NOW`` ("20d 14h")."""
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}", "expiresAt": 99999999999000,
+        "refreshTokenExpiresAt": int((_NOW + 20.6 * _DAY) * 1000),
+    }})
+
+
+def _live_login(switcher, email, login):
+    """``email`` is the account in use, with ``login`` in the live store."""
+    switcher._get_claude_config_path().write_text(
+        json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"u-{email}"}}), encoding="utf-8"
+    )
+    switcher._write_credentials(login)
+
+
+@pytest.fixture
+def relogin_store(real_app, monkeypatch, tmp_path):
+    """The app over a real store of accounts 1 and 2, with a usable helper set:
+    ``(app, switcher, helper, opened)``. No window opens; ``opened`` holds
+    what each click would have run, ``[(number, command), ...]``."""
+    app, switcher = real_app
+    data = switcher._get_sequence_data()
+    data["sequence"] = [1, 2]
+    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+        data["accounts"][num] = {
+            "email": email, "uuid": f"u-{email}", "organizationUuid": "", "organizationName": "", "added": "t",
+        }
+        switcher._write_account_credentials(num, email, _full_login(num))
+    switcher._write_json(switcher.sequence_file, data)
+    helper = str(_usable_helper(tmp_path))
+    app.settings.relogin_helper = helper
+    opened = []
+    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here", lambda num, cmd, _folder: opened.append((num, cmd)) or (True, "ok")
+    )
+    return app, switcher, helper, opened
+
+
+def _draw_from_store(app, switcher, tmp_path):
+    """The menu from the store as it is now; the right column of its Re-login rows by number."""
+    app.snapshot = menubar._adapt_snapshot(
+        switcher.accounts_snapshot(fetch=set()), marker_path=tmp_path / "no-marker"
+    )
+    app.rebuild_menu()
+    rows = [i.title() for i in _relogin_items(app) if not i.isSeparatorItem()]
+    return {title.split("  ")[0]: title.partition("\t")[2] for title in rows}
+
+
+@pytest.mark.parametrize("drawn, at_the_click, runs_the_helper", [
+    # The menu shows a time; the sign-in ended since. Only the tool's own
+    # command brings a blank live login back.
+    (("a@example.com", _full_login("live")), ("a@example.com", _BLANK_LOGIN), False),
+    # It shows "needed", and the person has signed in again since,
+    (("a@example.com", _BLANK_LOGIN), ("a@example.com", _full_login("live")), True),
+    # or another account is in use by now: account 1's live login is no more.
+    (("a@example.com", _BLANK_LOGIN), ("b@example.com", _full_login("live")), True),
+], ids=["signed out since", "signed in since", "another account since"])
+def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
+    relogin_store, tmp_path, drawn, at_the_click, runs_the_helper
+):
+    app, switcher, helper, opened = relogin_store
+    _live_login(switcher, *drawn)
+    times = _draw_from_store(app, switcher, tmp_path)
+    assert times["1"] == ("needed" if drawn[1] == _BLANK_LOGIN else "20d 14h")  # what the menu still shows
+    _live_login(switcher, *at_the_click)
+
+    _press_relogin(app, "1")
+    assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
+
+
+@pytest.mark.parametrize("signed_out, email, healthy", [
+    ("1", "a@example.com", "2"), ("2", "b@example.com", "1"),
+])
+def test_a_relogin_click_asks_about_the_account_that_was_clicked(
+    relogin_store, tmp_path, signed_out, email, healthy
+):
+    app, switcher, helper, opened = relogin_store
+    _live_login(switcher, email, _BLANK_LOGIN)
+    assert _draw_from_store(app, switcher, tmp_path) == {signed_out: "needed", healthy: "20d 14h"}
+
+    _press_relogin(app, healthy)
+    _press_relogin(app, signed_out)
+    assert opened == [(healthy, [helper, healthy]), (signed_out, [*_OWN, "login", signed_out])]
+
+
+def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store, tmp_path):
+    # Account 1 is in use and signed out. Account 2's stored login is the same
+    # blank text, so by its text alone the live login could be account 2's.
+    app, switcher, helper, opened = relogin_store
+    switcher._write_account_credentials("2", "b@example.com", _BLANK_LOGIN)
+    _live_login(switcher, "a@example.com", _BLANK_LOGIN)
+    _draw_from_store(app, switcher, tmp_path)
+
+    _press_relogin(app, "1")
+    _press_relogin(app, "2")
+    assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
+
+
+def _live_login_unread(_num):
+    raise menubar.ClaudeSwitchError("~/.claude.json exists but could not be parsed")
+
+
+@pytest.mark.parametrize("answer", [lambda _num: None, _live_login_unread], ids=["cannot tell", "raises"])
+def test_a_relogin_click_that_cannot_read_the_live_login_is_the_tools_own(
+    app, relogins, notes, tmp_path, monkeypatch, caplog, answer
+):
+    # Its command is right for every account; the helper's only for one that
+    # is not the signed-out live one.
+    app.settings.relogin_helper = str(_usable_helper(tmp_path))
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", answer)
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    assert notes == [] and caplog.records == []  # nothing is wrong with the helper, or with the click
+
+
+def test_a_relogin_click_without_a_helper_leaves_the_live_login_unread(app, relogins, monkeypatch):
+    # There is nothing to choose, so the keychain is not asked.
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
+    _press_relogin(app, "1")
+    assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "1"]]
+
+
+def test_an_unusable_helper_is_named_in_the_log_once_for_each_reason(app, relogins, tmp_path, caplog):
+    def warnings():
+        return [r.getMessage() for r in caplog.records if "relogin_helper" in r.getMessage()]
+
+    program = tmp_path / "my tools" / "renew-login"
+    app.settings.relogin_helper = str(program)
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        _press_relogin(app, "2")
+        _press_relogin(app, "3")
+        assert len(warnings()) == 1 and "no such file" in warnings()[0]
+        program.mkdir(parents=True)
+        _press_relogin(app, "2")
+        _press_relogin(app, "2")
+        assert len(warnings()) == 2 and "not a regular file" in warnings()[1]
+        app.settings.relogin_helper = "renew-login"  # another value: its own warning
+        _press_relogin(app, "2")
+        assert len(warnings()) == 3 and "not an absolute path" in warnings()[2]
+    assert {cmd[0] for _num, cmd, _folder in relogins} == set(_OWN)  # every click still started a login
+    assert len(relogins) == 5
+
+
+def test_each_unusable_helper_is_warned_of_once_with_its_value_and_its_reason(app, relogins, tmp_path, caplog):
+    locked = _usable_helper(tmp_path)
+    locked.chmod(0o644)
+    dangling = tmp_path / "link"
+    dangling.symlink_to(tmp_path / "gone")
+    unusable = [
+        (tmp_path / "missing", "no such file"),
+        (tmp_path / "missing too", "no such file"),  # another value for the same reason
+        (dangling, "no such file"),
+        (locked, "not executable"),
+    ]
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        for _ in range(2):  # the second time round the log has each already
+            for helper, _reason in unusable:
+                app.settings.relogin_helper = str(helper)
+                _press_relogin(app, "2")
+    assert [r.getMessage() for r in caplog.records] == [
+        f"relogin_helper {str(helper)!r} is not used ({reason}); running cswap login instead"
+        for helper, reason in unusable
+    ]
+    assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "2"]] * 8
+
+
+@pytest.mark.parametrize("roster", [
+    {"1": "a@example.com"},                                          # removed
+    {"1": "a@example.com", "2": "new@example.com"},                  # its slot holds another account
+    {},
+])
+def test_a_relogin_of_an_account_that_left_its_slot_starts_nothing(app, relogins, notes, roster):
+    app.switcher.roster = roster  # since the row was drawn
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert notes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    ((_app, title, message),) = notes
+    assert title == "Could not open the re-login"
+    assert message == "Account 2 was removed or moved since the menu was drawn. Nothing was started."
+    app.on_sync_tick(None)
+    assert len(notes) == 1
+
+
+def _draw_relogin_rows(app, orgs, **emails):
+    """The menu again, from a snapshot with these organizations (None: it carries none)."""
+    snap = _relogin_snap()
+    if orgs is not None:
+        snap["orgs"] = orgs
+    snap["accounts"] = [(e[0], emails.get(f"slot{e[0]}", e[1]), *e[2:]) for e in snap["accounts"]]
+    app.snapshot = snap
+    app.rebuild_menu()
+
+
+def _refused_relogin(app, notes, num):
+    """The click's refusal, as the next tick shows it."""
+    app.on_sync_tick(None)
+    return notes == [(
+        "claude-swap", "Could not open the re-login",
+        f"Account {num} was removed or moved since the menu was drawn. Nothing was started.",
+    )]
+
+
+@pytest.mark.parametrize("drawn, stored", [
+    ("org-a", {"2": "org-b"}),
+    ("org-a", {"2": ""}),
+    ("org-a", {}),              # its record names no organization
+    ("", {"2": "org-b"}),
+])
+def test_a_relogin_of_the_same_address_in_another_organization_starts_nothing(app, relogins, notes, drawn, stored):
+    # The slot was given to another account since the row was drawn: the same
+    # address in another organization is one.
+    _draw_relogin_rows(app, {"1": "", "2": drawn, "3": ""})
+    app.switcher.roster_orgs = stored
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert _refused_relogin(app, notes, "2")
+
+
+@pytest.mark.parametrize("drawn, stored", [
+    ("org-b", {"2": "org-b"}),
+    ("", {}),                   # no organization: a record without the key,
+    ("", {"2": ""}),            # with an empty one,
+    ("", {"2": None}),          # and with a null
+])
+def test_a_relogin_of_the_same_account_in_its_organization_starts(app, relogins, notes, drawn, stored):
+    _draw_relogin_rows(app, {"1": "org-a", "2": drawn, "3": "org-c"})
+    app.switcher.roster_orgs = stored
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    assert notes == []
+
+
+def test_a_relogin_row_without_a_known_organization_goes_by_the_address(app, relogins, notes):
+    # The store's rule for a caller that never saw an organization.
+    _draw_relogin_rows(app, None)
+    app.switcher.roster_orgs = {"2": "org-b"}
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert [num for num, _cmd, _folder in relogins] == ["2"] and notes == []
+    app.switcher.roster = {**app.switcher.roster, "2": "new@example.com"}
+    _press_relogin(app, "2")
+    assert len(relogins) == 1
+    assert _refused_relogin(app, notes, "2")
+
+
+@pytest.mark.parametrize("second, third", [
+    (("b@example.com", ""), ("c@example.com", "")),
+    (("shared@example.com", "org-a"), ("shared@example.com", "org-b")),
+])
+def test_a_relogin_does_not_follow_an_account_to_another_slot(app, relogins, notes, second, third):
+    # Slots 2 and 3 were exchanged since the row was drawn. A rename follows
+    # its account; the re-login's command names a slot, and the person chose
+    # the row by its number.
+    _draw_relogin_rows(app, {"1": "", "2": second[1], "3": third[1]}, slot2=second[0], slot3=third[0])
+    app.switcher.roster = {"1": "a@example.com", "2": third[0], "3": second[0]}
+    app.switcher.roster_orgs = {"2": third[1], "3": second[1]}
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert _refused_relogin(app, notes, "2")
+
+
+def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, relogins, notes, monkeypatch):
+    def torn():
+        raise menubar.ClaudeSwitchError("sequence.json exists but could not be parsed")
+
+    monkeypatch.setattr(app.switcher, "_get_sequence_data", torn)
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == []
+    assert notes == [("claude-swap", "Could not open the re-login", "sequence.json exists but could not be parsed")]
+
+
+@pytest.mark.parametrize("num", ["work", "02"])
+def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, notes, monkeypatch, num):
+    # Such a slot has no row; a start for it says so and opens no window. The
+    # worker runs once the start has returned, as on its own thread: the
+    # start's own guard is over by then, and what the worker lets out is lost.
+    app.switcher.roster = {**app.switcher.roster, num: "a@example.com"}
+    workers = []
+    monkeypatch.setattr(app._relogin, "_start_thread", workers.append)
+    assert app._relogin.start(num, "a@example.com", "") is True
+    workers.pop()()
+    assert app._relogin.in_flight is False  # free at once
+    assert relogins == []
+
+    _press_relogin(app, "2", wait=False)  # and the next click works
+    workers.pop()()
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+
+    refusal = ("claude-swap", "Could not open the re-login", f"'{num}' is not an account number. Nothing was started.")
+    assert notes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    assert notes == [refusal]
+    app.on_sync_tick(None)
+    assert notes == [refusal]
+
+
+def test_a_failed_relogin_window_is_one_notification_under_its_own_title(app, relogins, notes, monkeypatch):
+    monkeypatch.setattr(menubar, "open_relogin_from_here", lambda *_a: (False, "Terminal said no"))
+    monkeypatch.setattr(menubar, "_open_dashboard_from_here", lambda _folder: (False, "nor to this"))
+    _press_relogin(app, "2")
+    assert notes == []
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open the re-login", "Terminal said no")]
+    # Both launchers can fail between two ticks: each says so under its title.
+    _press_relogin(app, "2")
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    app.on_sync_tick(None)
+    assert notes[1:] == [
+        ("claude-swap", "Could not open dashboard", "nor to this"),
+        ("claude-swap", "Could not open the re-login", "Terminal said no"),
+    ]
+
+
+def test_two_failed_relogin_starts_before_a_tick_are_two_notifications(app, relogins, notes):
+    # Both rows are of accounts that left the store since the menu was drawn.
+    app.switcher.roster = {"1": "a@example.com"}
+    _press_relogin(app, "3")
+    _press_relogin(app, "2")
+    assert relogins == [] and notes == []
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "Could not open the re-login",
+         f"Account {num} was removed or moved since the menu was drawn. Nothing was started.")
+        for num in ("3", "2")
+    ]
+    app.on_sync_tick(None)
+    assert len(notes) == 2
+
+
+def test_a_second_relogin_click_is_dropped_while_the_first_window_opens(app, relogins, monkeypatch):
+    release, opened = threading.Event(), []
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here",
+        lambda num, *_a: opened.append(num) or release.wait(5) and (True, "ok"),
+    )
+    _press_relogin(app, "2", wait=False)
+    _press_relogin(app, "3", wait=False)
+    release.set()
+    deadline = time.monotonic() + 5
+    while app._relogin.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert opened == ["2"]
+    _press_relogin(app, "3")
+    assert opened == ["2", "3"]  # a later click works again
+
+
+def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, monkeypatch, tmp_path):
+    # Drawing the submenu and the ticks read no roster, judge no helper and say nothing.
+    monkeypatch.setattr(app.switcher, "_get_sequence_data", lambda: pytest.fail("the roster was read"))
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
+    monkeypatch.setattr(menubar, "relogin_helper_problem", lambda _path: pytest.fail("the helper was judged"))
+    app.settings.relogin_helper = str(tmp_path / "missing")
+    app.rebuild_menu()
+    app.on_sync_tick(None)
+    assert relogins == [] and notes == []

@@ -12,13 +12,16 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import signin
+from claude_swap import credentials, macos_keychain, signin
 from claude_swap.exceptions import (
     ConfigError,
     SignInError,
     SwitchError,
     ValidationError,
 )
+from claude_swap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
+from claude_swap.models import Platform
+from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 REQUIRE_CODE_INPUT = signin.require_code_input
@@ -489,6 +492,310 @@ def test_renewing_the_live_account_really_replaces_the_live_credential(
     assert live["oauthAccount"]["emailAddress"] == "a@example.com"
     assert live["numStartups"] == 7
     assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+@pytest.mark.parametrize(
+    "live_login",
+    [json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}}), ""],
+    ids=["both tokens emptied", "nothing stored"],
+)
+def test_renewing_the_signed_out_live_account_brings_the_live_login_back(
+    temp_home: Path, capsys, live_login
+):
+    """A refused refresh empties the live login and leaves the account's name
+    in the live config. The menu then reads the account as the one in use with
+    no credentials, and sends its re-login here: the new login must reach the
+    live store as well as the slot."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    before = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    assert before["1"].is_active and before["1"].usage.sentinel == USAGE_NO_CREDENTIALS
+    with patch.object(s, "_entry_token_dead", return_value=True):
+        marked = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    # A dead mark on the slot does not hide it behind "re-login needed".
+    assert marked["1"].usage.sentinel == USAGE_NO_CREDENTIALS
+    assert marked["2"].usage.sentinel == USAGE_RELOGIN_REQUIRED
+
+    _login(s, _sign_in(*A), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "a@example.com"
+    assert s._get_sequence_data()["activeAccountNumber"] == 1
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert "Claude Code now uses the new login" in capsys.readouterr().out
+    after = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    assert after["1"].is_active and after["1"].usage.sentinel is None
+
+
+# -- is the account in use signed out? (what the menu's re-login asks first) --
+
+_EMPTIED = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+def _signed_out(s: ClaudeAccountSwitcher) -> dict[str, bool | None]:
+    """The answer for each slot."""
+    return {num: s.live_login_signed_out(num) for num in s._get_sequence_data()["accounts"]}
+
+
+def _snapshot_says(s: ClaudeAccountSwitcher) -> dict[str, bool]:
+    """The same from the account snapshot, which goes by the live login's own
+    marks (its ids, then the stored login that holds its lineage) before the
+    config's name; the read at the click goes by the config's name. So for a
+    live login with no access token the two can name different slots: when the
+    login still carries another account's ids, for example. The snapshot has no
+    answer for "cannot tell" either."""
+    return {
+        a.number: a.is_active and a.usage.sentinel == USAGE_NO_CREDENTIALS
+        for a in s.accounts_snapshot(fetch=set()).accounts
+    }
+
+
+@pytest.mark.parametrize("live_login", [_EMPTIED, ""], ids=["both tokens emptied", "nothing stored"])
+def test_the_account_in_use_is_signed_out_while_its_live_login_is_blank(temp_home: Path, live_login):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live1"))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+    s._write_credentials(live_login)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": True, "2": False}
+
+    s._write_credentials(_creds("live-new"))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_the_signed_out_account_is_the_one_the_live_config_names(temp_home: Path):
+    """Another account is in use: its blank login says nothing of account 1."""
+    s = _switcher(temp_home, live=B, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": True}
+
+
+@pytest.mark.parametrize("live_login", [_EMPTIED, ""], ids=["both tokens emptied", "nothing stored"])
+def test_with_no_account_in_use_none_is_signed_out(temp_home: Path, live_login):
+    s = _switcher(temp_home, live=None, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_with_an_api_key_in_use_no_account_is_signed_out(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials("sk-ant-api03-key")  # the config still names account 1
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_a_dead_or_blank_stored_login_is_not_a_signed_out_live_one(temp_home: Path):
+    """Account 1 is struck dead and account 2's stored login is blank, while
+    the live login still holds account 1's token."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live1"))
+    s._write_account_credentials("2", "b@example.com", _EMPTIED)
+    with patch.object(s, "_entry_token_dead", return_value=True):
+        rows = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+        assert (rows["1"].usage.sentinel, rows["2"].usage.sentinel) == (
+            USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS,
+        )
+        assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+_EMPTIED_WITH_IDS_OF_B = json.dumps({"claudeAiOauth": {
+    "accessToken": "", "refreshToken": "", "expiresAt": 0, "accountUuid": "u-b", "organizationUuid": "org-b",
+}})
+
+
+@pytest.mark.parametrize("live_login, stored_2", [
+    (_EMPTIED, _EMPTIED), (_EMPTIED_WITH_IDS_OF_B, _creds("old2")),
+], ids=["another slot holds the same blank text", "the blank text names another account"])
+def test_a_blank_live_login_is_the_named_accounts_whatever_its_text(temp_home: Path, live_login, stored_2):
+    """The views go by the login over the config's label, which is right for a
+    login that holds a token and says nothing of one that holds none."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    s._write_account_credentials("2", "b@example.com", stored_2)
+    assert s.current_account_number() == "2"  # premise: by its text it is account 2's
+    assert _signed_out(s) == {"1": True, "2": False}
+
+
+@pytest.mark.parametrize("num, account", [("1", A), ("2", B)])
+@pytest.mark.parametrize("live, answers", [
+    (A, {"1": True, "2": False}),
+    ((*A[:2], ""), {"1": True, "2": False}),
+    ((*A[:2], "u-a-other"), {"1": None, "2": False}),
+    (B, {"1": False, "2": True}),
+    (None, {"1": False, "2": False}),
+], ids=["account 1", "account 1 with no id", "its address under another id", "account 2", "no account"])
+def test_the_signed_out_account_is_the_one_whose_sign_in_writes_the_live_login(
+    temp_home: Path, live, answers, num, account
+):
+    """What the answer is for: only `cswap login N` for that account brings
+    the live login back, and for any other it leaves the live login blank.
+    False runs the menu's helper and None does not, so each is pinned as it is."""
+    s = _switcher(temp_home, live=live, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    answer = s.live_login_signed_out(num)
+
+    _login(s, _sign_in(*account), num)
+
+    assert s._read_account_credentials(num, account[0]) == _creds("new")
+    assert s._read_active_credentials().value == (_creds("new") if answers[num] else _EMPTIED)
+    assert answer is answers[num]
+
+
+@pytest.mark.parametrize("returned_id", [A[2], ""], ids=["the sign-in returns the id", "the sign-in returns none"])
+def test_a_slot_with_no_account_id_is_the_one_the_live_config_names(temp_home: Path, returned_id):
+    """The matrix above takes the id out of the config; here the slot has none.
+    An id that one side alone carries rules nothing out, so the address and the
+    organization decide, as they do for the sign-in. With no id from the sign-in
+    either, the live config is the only one that carries an id."""
+    s = _switcher(temp_home, stored=((1, (*A[:2], "")), (2, B)))
+    s._write_credentials(_EMPTIED)
+    answer = s.live_login_signed_out("1")
+
+    _login(s, _sign_in(*A[:2], returned_id), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    assert answer is True
+
+
+def test_an_address_in_use_under_another_account_id_cannot_be_told(temp_home: Path):
+    """The sign-in is compared by the account id it returns, not by the one the
+    slot stores. One that returns none is taken for the live account's, so the
+    live login is written here and is not with the slot's own id (above)."""
+    s = _switcher(temp_home, live=(*A[:2], "u-a-other"), stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    answer = s.live_login_signed_out("1")
+
+    _login(s, _sign_in(*A[:2], ""), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    assert answer is None
+
+
+def test_a_live_login_with_a_refresh_token_alone_is_signed_out(temp_home: Path):
+    """The snapshot's rule asks for the access token alone; the read at the
+    click has no second rule of its own."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(json.dumps({"claudeAiOauth": {
+        "accessToken": "", "refreshToken": "rt-live1", "expiresAt": 99999999999000}}))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": True, "2": False}
+
+
+def test_the_signed_out_account_is_told_by_its_organization_too(temp_home: Path):
+    """One person's accounts in two organizations share the address and the
+    account id: the organization alone tells them apart."""
+    in_b = ("a@example.com", "org-b", "u-a")
+    s = _switcher(temp_home, live=in_b, stored=((1, A), (2, in_b)))
+    s._write_credentials(_EMPTIED)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": True}
+
+
+@pytest.mark.parametrize("live, num, without, answer", [
+    (A, "2", (), False),
+    (C, "1", (), False),
+    (None, "1", (), False),
+    ((*A[:2], "u-a-other"), "1", (), None),
+    (A, "1", ("organizationUuid",), None),
+], ids=[
+    "another account", "an account with no slot", "no account", "its address under another id", "a record to migrate",
+])
+def test_the_live_login_is_read_only_when_it_decides(
+    temp_home: Path, monkeypatch, live, num, without, answer
+):
+    """What the live config and the roster settle asks nothing of the Keychain."""
+    s = _switcher(temp_home, live=live, stored=((1, A), (2, B)))
+    data = s._get_sequence_data()
+    for field in without:
+        del data["accounts"][num][field]
+    s._write_json(s.sequence_file, data)
+    monkeypatch.setattr(s, "_read_active_credentials", lambda: pytest.fail("the live login was read"))
+    assert s.live_login_signed_out(num) is answer
+
+
+def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    get_credentials_path().mkdir()  # a read that fails on every system
+    assert s.live_login_signed_out("1") is None
+    assert s.live_login_signed_out("2") is False  # not the account in use, whatever the login holds
+
+
+@pytest.mark.parametrize("in_the_file", [None, _creds("behind"), _EMPTIED], ids=["no file", "a login", "a blank one"])
+def test_a_keychain_that_does_not_answer_leaves_the_live_login_unknown(
+    temp_home: Path, monkeypatch, in_the_file
+):
+    """Claude Code writes its renewed logins to the Keychain alone there, so
+    a login in the file does not show that the account is signed in."""
+    def locked(*_args, **_kwargs):
+        raise macos_keychain.KeychainError("keychain is locked")
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.platform = Platform.MACOS
+    if in_the_file is not None:
+        get_credentials_path().write_text(in_the_file, encoding="utf-8")
+    monkeypatch.setattr(credentials, "_ACTIVE_READ_RETRY_DELAY", 0)
+    monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+    assert s.live_login_signed_out("1") is None
+    assert s.live_login_signed_out("2") is False
+
+
+def test_a_live_config_that_cannot_be_read_is_an_error_not_an_answer(temp_home: Path):
+    """Read as "no account in use", it would call a signed-out account fine."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    s._get_claude_config_path().write_text('{"oauthAccount": {', encoding="utf-8")
+    with pytest.raises(ConfigError, match="could not be parsed"):
+        s.live_login_signed_out("1")
+
+
+def test_a_record_to_migrate_is_judged_before_the_live_config_is_read(temp_home: Path):
+    """No config could settle such a record, so none is read for it, and one
+    that cannot be read is no error. For the complete record beside it, it is."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    data = s._get_sequence_data()
+    del data["accounts"]["1"]["organizationUuid"]
+    s._write_json(s.sequence_file, data)
+    config, read_json = s._get_claude_config_path(), s._read_json
+    config.write_text('{"oauthAccount": {', encoding="utf-8")
+
+    def all_but_the_config(path, **kwargs):  # the roster comes through the same reader
+        return pytest.fail("the live config was read") if path == config else read_json(path, **kwargs)
+
+    with patch.object(s, "_read_json", all_but_the_config):
+        with pytest.raises(pytest.fail.Exception, match="the live config was read"):
+            s.live_login_signed_out("2")  # premise: this is the reader the config comes through
+        assert s.live_login_signed_out("1") is None
+    with pytest.raises(ConfigError, match="could not be parsed"):
+        s.live_login_signed_out("2")
+
+
+def test_asking_whether_the_account_in_use_is_signed_out_writes_nothing(
+    temp_home: Path, block_real_keychain
+):
+    """Not even what a snapshot pass writes. The roster is one that pass
+    rewrites: account 2 has no organisation key yet."""
+    def stored() -> tuple[dict, dict]:
+        files = {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in temp_home.rglob("*") if path.is_file()
+        }
+        return files, dict(block_real_keychain.data)
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    data = s._get_sequence_data()
+    del data["accounts"]["2"]["organizationUuid"]
+    s._write_json(s.sequence_file, data)
+
+    before = stored()
+    assert s.live_login_signed_out("1") is True
+    # An account whose record cannot be compared yet is neither one.
+    assert s.live_login_signed_out("2") is None
+    assert stored() == before
+    s.accounts_snapshot(fetch=set())
+    assert stored() != before  # the pass this read stands in for does write
 
 
 def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(

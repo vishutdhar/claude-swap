@@ -607,6 +607,24 @@ class TestSnapshotSource:
         assert usage.sentinel == USAGE_RELOGIN_REQUIRED
         assert usage.fetched_at == 100.0
 
+    @pytest.mark.parametrize("dead", [USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS])
+    def test_a_late_dead_verdict_gives_way_to_a_newer_reading(self, tmp_path, dead):
+        # A pass that began before the newer reading and ended after it: its
+        # own time says that it is behind, whatever it reports.
+        newer = make_account(1, active=True, entry=make_usage_at(200.0, pct=80.0))
+        late = make_account(
+            1, active=True, entry=make_usage_at(100.0, pct=10.0, sentinel=dead)
+        )
+        fake, source = self._source(tmp_path, [newer])
+
+        source.take()
+        fake._accounts = [late]
+        usage = source.take(store_only=True).accounts[0].usage
+
+        assert usage.sentinel is None
+        assert usage.fetched_at == 200.0
+        assert usage.last_good["five_hour"]["pct"] == 80.0
+
     def test_expired_sentinel_still_rides_a_read_with_no_reading(self, tmp_path):
         # Token expired is not a dead login: it retries on its own and is
         # held until a newer reading lands, as before.

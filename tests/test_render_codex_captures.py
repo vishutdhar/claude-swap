@@ -4,7 +4,7 @@
 collect it; these tests import it and pin where it may write and what its
 scenes show. Every write case runs against a stand-in captures folder under
 ``tmp_path``, and every refusal happens before anything is drawn. The scene
-cases read the panels a scene builds and draw nothing.
+cases read what a scene builds and draw nothing.
 """
 
 from __future__ import annotations
@@ -268,3 +268,78 @@ def test_login_dead_scene_is_the_red_note_alone(scene):
     (panel,) = scene("claude-login-dead")
     assert (panel.num, panel.state_words) == ("5", ())
     assert _rows(panel) == [("", "", "re-login needed", True)]
+
+
+# --- the Re-login submenu --------------------------------------------------------------
+
+
+def test_relogin_scene_shows_each_kind_of_row(scene):
+    # Built by the menu's own row builder from a typed roster: a dead login
+    # and a due one, the divider, three others, then one with no time known.
+    rows = scene("relogin-submenu")
+    assert all(isinstance(row, menubar.ReloginRow) for row in rows)
+    assert [(row.account, row.time, row.due, row.divider_before) for row in rows] == [
+        ("5  fifth", "needed", True, False),
+        ("1  work", "6d 14h", True, False),
+        ("2  spare", "20d 15h", False, True),
+        ("4  fourth", "22d 10h", False, False),
+        ("3  third", "25d 4h", False, False),
+        ("6  sixth", "", False, False),
+    ]
+
+
+def test_capture_refuses_a_scene_it_does_not_have(root):
+    _refused(["render", str(root / "new"), "relogin-submenu", "no-such-scene"])
+    assert not (root / "new").exists()
+
+
+def test_capture_draws_the_named_scene_alone_in_light_and_dark(root):
+    pytest.importorskip("AppKit")
+    out = root / "new"
+    assert captures.main(["render", str(out), "relogin-submenu"]) == 0
+    pictures = sorted(out.iterdir())
+    assert [p.name for p in pictures] == ["relogin-submenu-dark.png", "relogin-submenu-light.png"]
+    assert all(p.read_bytes().startswith(b"\x89PNG") for p in pictures)
+    assert pictures[0].read_bytes() != pictures[1].read_bytes()
+
+
+@pytest.mark.parametrize("name", ["relogin-submenu", "codex-highlighted"])  # one of each of the two drawings
+def test_a_capture_that_cannot_be_written_ends_the_run_with_an_error(root, capsys, name):
+    pytest.importorskip("AppKit")
+    in_the_way = root / "new" / f"{name}-dark.png"
+    in_the_way.mkdir(parents=True)
+    _refused(["render", str(root / "new"), name])
+    assert in_the_way.is_dir()
+    assert capsys.readouterr().out == ""  # no path is named as a picture that was made
+
+
+@pytest.mark.parametrize("appearance", ["darkAqua", "aqua"])
+def test_the_relogin_capture_holds_the_account_and_the_time_of_every_row(tmp_path, monkeypatch, appearance):
+    pytest.importorskip("AppKit")
+    from AppKit import NSColor, NSForegroundColorAttributeName
+
+    from claude_swap import menubar_panel_view as pv
+
+    rows = captures.relogin_submenu()
+    real, path = pv.relogin_titles, tmp_path / "submenu.png"
+
+    def picture(row=None, unseen=None):
+        """The submenu with this part of one row's text drawn in no colour: the same panel, without it."""
+        titles = [title.mutableCopy() for title in real(rows)]
+        if row is not None:
+            start, end, _step = unseen.indices(titles[row].length())
+            titles[row].addAttribute_value_range_(
+                NSForegroundColorAttributeName, NSColor.clearColor(), (start, end - start)
+            )
+        monkeypatch.setattr(pv, "relogin_titles", lambda _rows: titles)
+        captures.draw_submenu(rows, str(path), appearance)
+        return path.read_bytes()
+
+    whole = picture()
+    assert picture() == whole  # one drawing gives one picture, so a difference is the text's
+    assert [bool(row.time) for row in rows] == [True] * 5 + [False]
+    for i, row in enumerate(rows):
+        columns = len(row.account)  # where the left one ends
+        assert picture(i, slice(columns)) != whole, f"the account of {row.account}"
+        if row.time:
+            assert picture(i, slice(columns, None)) != whole, f"the time of {row.account}"

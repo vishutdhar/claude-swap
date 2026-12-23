@@ -977,6 +977,205 @@ def test_run_without_rumps_raises_clean_error(monkeypatch):
         menubar.run(switcher=None)
 
 
+# --- the Re-login submenu's rows ---------------------------------------------------
+
+_NOW = 1_000_000.0
+_HOUR, _DAY = 3600.0, 86400.0
+
+
+def _login_row(num, left=None, alias=None, email=None, sentinel=None, kind="oauth", active=False, org=""):
+    """A slot as the store reports it, its sign-in ending ``left`` seconds from now."""
+    acct = _FakeAcct(
+        num, email or f"user{num}@example.com", active, _FakeEntry(sentinel=sentinel), alias=alias,
+        login_expires_at=None if left is None else _NOW + left,
+    )
+    acct.kind = kind
+    acct.org_uuid = org
+    return acct
+
+
+def _relogin_rows(*accts, names_only=True):
+    return menubar.relogin_rows(menubar._adapt_snapshot(_FakeSnap(accts)), names_only=names_only, now=_NOW)
+
+
+def test_relogin_rows_name_the_account_as_the_rows_and_panels_do():
+    accts = [
+        _login_row("1", 30 * _DAY, alias="Mon", email="mon@example.com"),
+        _login_row("2", 31 * _DAY, email="tue@example.com"),
+    ]
+    assert [r.account for r in _relogin_rows(*accts, names_only=True)] == ["1  Mon", "2  tue@example.com"]
+    assert [r.account for r in _relogin_rows(*accts, names_only=False)] == [
+        "1  Mon  (mon@example.com)", "2  tue@example.com",
+    ]
+    # What a click needs to know the account again, whatever the row shows.
+    assert [(r.num, r.email) for r in _relogin_rows(*accts)] == [
+        ("1", "mon@example.com"), ("2", "tue@example.com"),
+    ]
+
+
+def test_relogin_rows_carry_each_accounts_own_organization():
+    # Two slots can share an address: the organization tells them apart. The
+    # rows are in another order than the slots, so each must keep its own.
+    rows = _relogin_rows(
+        _login_row("1", 30 * _DAY, email="shared@example.com", org="org-a"),
+        _login_row("2", 6 * _DAY, email="shared@example.com", org="org-b"),
+        _login_row("3", 20 * _DAY, email="solo@example.com"),
+    )
+    assert [(r.num, r.email, r.org) for r in rows] == [
+        ("2", "shared@example.com", "org-b"),
+        ("3", "solo@example.com", ""),
+        ("1", "shared@example.com", "org-a"),
+    ]
+
+
+def test_a_relogin_row_says_when_its_organization_is_not_known():
+    # Not known (None) is not the same as an account with no organization ("").
+    snap = menubar._adapt_snapshot(_FakeSnap([_login_row("1", org="org-a")]))
+    del snap["orgs"]
+    (row,) = menubar.relogin_rows(snap, names_only=True, now=_NOW)
+    assert row.org is None
+
+
+@pytest.mark.parametrize("left, sentinel, shown, due, note", [
+    (6 * _DAY + 14 * _HOUR, None, "6d 14h", True, "re-login in 6d 14h"),
+    (20 * _DAY + 15 * _HOUR, None, "20d 15h", False, "re-login in 20d 15h"),
+    (5 * _HOUR + 12 * 60, None, "5h 12m", True, "re-login in 5h 12m"),
+    (45 * 60, None, "45m", True, "re-login in 45m"),
+    (7 * _DAY - 1, None, "6d 23h", True, "re-login in 6d 23h"),
+    (7 * _DAY, None, "7d 0h", True, "re-login in 7d 0h"),      # the last moment counted as due
+    (7 * _DAY + 1, None, "7d 0h", False, "re-login in 7d 0h"),  # and the first that is not
+    (0.0, None, "needed", True, "re-login needed"),
+    (-60.0, None, "needed", True, "re-login needed"),
+    (20 * _DAY, "re-login needed", "needed", True, "re-login needed"),  # dead, whatever its time says
+    (None, "re-login needed", "needed", True, "re-login needed"),
+    (None, "no credentials", "needed", True, "re-login needed"),        # dead too: a blanked login
+    (None, None, "", False, None),
+    (None, "token expired", "", False, None),                           # not dead: it renews by itself
+])
+def test_relogin_row_time_state_and_spoken_text(left, sentinel, shown, due, note):
+    (row,) = _relogin_rows(_login_row("4", left, alias="Fri", sentinel=sentinel))
+    assert (row.time, row.due, row.divider_before) == (shown, due, False)
+    assert row.spoken == ("4  Fri" if note is None else f"4  Fri, {note}")
+
+
+@pytest.mark.parametrize("left", [
+    6 * _DAY, 7 * _DAY - 1, 7 * _DAY, 45 * 60, 0.0, -60.0, 7 * _DAY + 1, 20 * _DAY,
+])
+def test_a_relogin_row_is_due_exactly_when_the_panels_note_says_so(left):
+    # The divider and the note under an account carry one fact.
+    (row,) = _relogin_rows(_login_row("1", left))
+    note = oauth.format_login_expiry(_NOW + left, False, _NOW)
+    assert row.due == (note is not None)
+    if note is not None:
+        assert row.spoken.endswith(f", {note}")
+
+
+def test_relogin_rows_leave_out_what_cannot_be_signed_in_again():
+    # The two kinds ``cswap login`` refuses.
+    rows = _relogin_rows(
+        _login_row("1", 3 * _DAY),
+        _login_row("2", kind="api_key", sentinel=USAGE_API_KEY),
+        _login_row("3", kind="api_key", sentinel="no credentials"),  # its key is gone: still no sign-in
+        _login_row("4", 3 * _DAY, email="setup-token-4@token.local"),
+        _login_row("5", email="setup@example.com"),  # added from a token, with an account of its own
+    )
+    assert [r.num for r in rows] == ["1", "5"]
+
+
+def test_a_paused_account_keeps_its_relogin_row():
+    # Paused is out of the rotation, not signed out: its sign-in ends as any other's.
+    paused = _login_row("2", 3 * _DAY, alias="Tue")
+    paused.disabled = True
+    rows = _relogin_rows(_login_row("1", 20 * _DAY), paused)
+    assert [(r.account, r.time, r.due) for r in rows] == [
+        ("2  Tue", "3d 0h", True), ("1  user1@example.com", "20d 0h", False),
+    ]
+
+
+_NOT_SLOT_NUMBERS = [
+    "work", "", "-2", "2.0", " 2", "2\n",
+    "\u0662", "\u00b2",  # digits, not ASCII
+    "02", "010", "0", "00",  # the tool numbers its slots from 1 and writes no leading zero
+]
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_relogin_rows_leave_out_a_slot_number_the_tool_does_not_write(num):
+    # A roster edited by hand: ``cswap login work`` would look for an alias.
+    assert [r.num for r in _relogin_rows(_login_row(num, 3 * _DAY), _login_row("2", 4 * _DAY))] == ["2"]
+    assert _relogin_rows(_login_row(num, sentinel="no credentials")) == []
+
+
+def test_a_slot_number_with_a_leading_zero_does_not_disturb_the_order_of_the_rows():
+    # The rows go by the length of the number, then by its text, which is the
+    # order of numbers only without leading zeros: "02" would follow 9.
+    rows = _relogin_rows(*(_login_row(n, 4 * _DAY) for n in ("10", "9", "02", "2")))
+    assert [r.num for r in rows] == ["2", "9", "10"]
+
+
+def test_a_relogin_rows_account_text_is_one_line():
+    # The tool's own rename drops these; a roster edited by hand can hold
+    # them, and the row's one tab is the one before its time.
+    alias, email = "Mon\tday\r\n\x1b\u2028work", "fri\n@example.com"
+    (row,) = _relogin_rows(_login_row("4", 20 * _DAY, alias=alias, email=email), names_only=False)
+    assert row.account == "4  Mon day work  (fri @example.com)"
+    assert row.spoken == "4  Mon day work  (fri @example.com), re-login in 20d 0h"
+    assert row.email == email  # what the click compares with the store
+    assert menubar.account_identity(email, alias) == f"{alias}  ({email})"  # the rest of the menu is as it was
+
+
+def test_relogin_rows_of_no_account_are_none():
+    assert _relogin_rows() == []
+    assert _relogin_rows(_login_row("1", kind="api_key")) == []
+    assert menubar.relogin_rows(menubar.EMPTY_SNAPSHOT, names_only=True, now=_NOW) == []
+
+
+def test_relogin_rows_put_the_most_urgent_first():
+    rows = _relogin_rows(
+        _login_row("1"),                                   # no time known
+        _login_row("2", 25 * _DAY),
+        _login_row("3", 6 * _DAY),
+        _login_row("4", -3 * _DAY),                        # passed
+        _login_row("5", 20 * _DAY),
+        _login_row("6", 2 * _HOUR),
+        _login_row("7", sentinel="re-login needed"),       # dead
+    )
+    assert [r.num for r in rows] == ["4", "7", "6", "3", "5", "2", "1"]
+
+
+def test_relogin_rows_that_are_equal_follow_the_slot_number():
+    # A dead login and a passed time are equally urgent, however long ago; 10
+    # comes after 9, as a number does.
+    dead = [_login_row(n, sentinel="no credentials") for n in ("10", "2")] + [
+        _login_row("9", -90 * _DAY), _login_row("1", -1.0),
+    ]
+    same = [_login_row(n, 20 * _DAY) for n in ("12", "8", "11")]
+    unknown = [_login_row(n) for n in ("14", "7", "13")]
+    rows = _relogin_rows(*unknown, *same, *dead)
+    assert [r.num for r in rows] == ["1", "2", "9", "10", "8", "11", "12", "7", "13", "14"]
+
+
+@pytest.mark.parametrize("lefts, divider_at", [
+    ([2 * _DAY, 20 * _DAY, 21 * _DAY], "2"),
+    ([2 * _DAY, 3 * _DAY, None], "3"),          # no time known is not due
+    ([-1.0, 6 * _DAY, 7 * _DAY + 60], "3"),
+    ([2 * _DAY, 3 * _DAY], None),               # every row is due
+    ([20 * _DAY, 21 * _DAY, None], None),       # none is
+    ([2 * _DAY], None),
+    ([None], None),
+])
+def test_relogin_divider_only_between_two_groups_that_have_a_row(lefts, divider_at):
+    rows = _relogin_rows(*(_login_row(str(i), left) for i, left in enumerate(lefts, 1)))
+    assert [r.num for r in rows if r.divider_before] == ([] if divider_at is None else [divider_at])
+
+
+def test_adapt_snapshot_names_the_api_key_slots():
+    snap = menubar._adapt_snapshot(_FakeSnap([
+        _login_row("1"), _login_row("2", kind="api_key"), _FakeAcct("3", "c@example.com", False, _FakeEntry()),
+    ]))
+    assert snap["api_keys"] == {"2"}
+
+
 # --- open dashboard -------------------------------------------------------------
 
 def _no_which(_name):
@@ -2098,6 +2297,341 @@ def test_a_slow_clean_dashboard_does_not_count_as_waiting(tmp_path: Path):
     assert err == ""
 
 
+# --- the launcher's second job: an account's re-login ----------------------------
+#
+# The mechanism (quoting, environment, self-removal, sweep, worker) is the
+# dashboard's, pinned above. These pin what the job brings: its texts, its file
+# name and the pause after every end.
+
+_RELOGIN_CMD = ["/opt/my tools/cswap", "login", "2"]
+
+
+def _relogin_script(tmp_path: Path, cmd, cwd: Path, num="2") -> Path:
+    """A re-login's script on disk, made as the launcher makes it."""
+    opened = []
+    backup = tmp_path / "backup dir"
+    backup.mkdir(exist_ok=True)
+    ok, _msg = menubar.open_in_terminal(
+        menubar.relogin_job(num), [str(part) for part in cmd], backup, str(cwd), env=_MENU_ENV,
+        run=lambda argv, **kw: opened.append(Path(argv[3])) or _Proc(0),
+    )
+    assert ok is True
+    return opened[0]
+
+
+def test_relogin_script_exact_text():
+    script = menubar.terminal_script(menubar.relogin_job("2"), _RELOGIN_CMD, env=_ENV_NONE, cwd="/w d")
+    assert script == (
+        "#!/bin/sh\n"
+        'rm -f -- "$0"\n'
+        "printf '%s\\n' 'cswap: re-login of account 2'\n"
+        "if cd '/w d'; then\n"
+        "    /usr/bin/env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR"
+        " -u XDG_DATA_HOME -u PYTHONPATH '/opt/my tools/cswap' login 2\n"
+        "    relogin_status=$?\n"
+        '    if [ "$relogin_status" -ne 0 ]; then\n'
+        "        printf '%s\\n' \"cswap: the re-login exited with status $relogin_status.\" >&2\n"
+        "    fi\n"
+        "else\n"
+        "    printf '%s\\n' 'cswap: cannot open the re-login from /w d "
+        "(Terminal may not have access to it).' >&2\n"
+        "fi\n"
+        "printf '%s\\n' 'Press Return to close this window.' >&2\n"
+        "read -r _ || :\n"
+    )
+
+
+def test_relogin_script_quotes_an_account_number_that_is_no_number():
+    # The number is the roster's key. Whatever a hand-edited roster holds, it
+    # reaches the shell as one quoted word, in the command and in the text.
+    odd = "2; touch '/x'"
+    script = menubar.terminal_script(
+        menubar.relogin_job(odd), ["/bin/cswap", "login", odd], env=_ENV_NONE, cwd="/w"
+    )
+    lines = script.splitlines()
+    assert shlex.split(lines[2]) == ["printf", "%s\\n", f"cswap: re-login of account {odd}"]
+    assert shlex.split(lines[4])[-3:] == ["/bin/cswap", "login", odd]
+
+
+def test_relogin_script_file_has_its_own_name(tmp_path: Path):
+    script = _relogin_script(tmp_path, _RELOGIN_CMD, tmp_path)
+    assert script.name.startswith(f"open-relogin.{os.getpid()}.") and script.name.endswith(".command")
+    if os.name == "posix":  # Windows has no owner, group and other bits to set
+        assert stat.S_IMODE(script.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh", "dash"])
+def test_relogin_script_file_runs_the_command_with_the_menu_bars_profile(tmp_path: Path, shell):
+    shell_path = _shell(shell)
+    exe = _fake_exe(tmp_path / "bin dir")
+    cwd = tmp_path / _AWKWARD_CWD
+    cwd.mkdir()
+    script = _relogin_script(tmp_path, [exe, "login", "2"], cwd)
+    proc = _run_script(shell_path, script, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == "cswap: re-login of account 2"  # said before the command says anything
+    assert f"cwd={os.path.realpath(cwd)}" in lines
+    assert "args=login 2" in lines
+    assert "CLAUDE_CONFIG_DIR=profiles/work" in lines
+    assert not any(l.startswith("CLAUDE_SECURESTORAGE_CONFIG_DIR=") for l in lines)
+    assert f"HOME={_MENU_HOME}" in lines
+    assert proc.stderr == "Press Return to close this window.\n"
+    assert not script.exists()  # the script removed itself
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells")
+@pytest.mark.parametrize("exit_code, said", [
+    (0, ""),
+    (1, "cswap: the re-login exited with status 1.\n"),
+    (130, "cswap: the re-login exited with status 130.\n"),
+])
+def test_relogin_script_waits_for_return_after_every_end(tmp_path: Path, exit_code, said):
+    # After success too: a profile that closes the window when the shell exits
+    # would otherwise take the result with it.
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    exe = _fake_exe(tmp_path / "bin dir", exit_code=exit_code)
+    waited, err = _pauses(tmp_path, _relogin_script(tmp_path, [exe, "login", "2"], cwd))
+    assert waited
+    assert err == said + "Press Return to close this window.\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells")
+def test_relogin_script_waits_for_return_when_it_cannot_enter_the_folder(tmp_path: Path):
+    exe = _fake_exe(tmp_path / "bin dir")
+    missing = tmp_path / "missing"
+    waited, err = _pauses(tmp_path, _relogin_script(tmp_path, [exe, "login", "2"], missing))
+    assert waited
+    assert f"cswap: cannot open the re-login from {missing} " in err
+    assert err.count("Press Return to close this window.") == 1
+
+
+def test_open_in_terminal_names_the_re_login_when_its_script_cannot_be_written(tmp_path: Path):
+    ran = []
+    ok, msg = menubar.open_in_terminal(
+        menubar.relogin_job("2"), _RELOGIN_CMD, tmp_path / "gone", "/w",
+        run=lambda *a, **k: ran.append(a) or _Proc(0),
+    )
+    assert ok is False
+    assert msg.startswith("Could not write the re-login launcher script: ")
+    assert ran == []
+
+
+def test_sweep_knows_both_jobs_names_and_no_other(tmp_path: Path, monkeypatch):
+    # Which pid lives is answered here, so this holds on every system; the
+    # probe itself is pinned above.
+    monkeypatch.setattr(menubar, "_pid_alive", lambda pid: pid != 4242)
+    stale = ["open-dashboard.4242.x.command", "open-relogin.4242.x.command"]
+    kept = [
+        "open-dashboard.4243.x.command",  # their menu bars still run
+        "open-relogin.4243.x.command",
+        "open-relogin.abc.command",       # no pid
+        "open-relogin.4242.x.txt",        # another suffix
+        "open-relogins.4242.x.command",   # other prefixes
+        "open-anything.4242.x.command",
+        "relogin.4242.x.command",
+    ]
+    for name in stale + kept:
+        (tmp_path / name).write_text("x\n")
+    assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(kept)
+
+
+@pytest.mark.parametrize("prefix", ["open-dashboard.", "open-relogin."])
+def test_sweep_takes_only_a_name_of_the_launchers_own_form(tmp_path: Path, monkeypatch, prefix):
+    # A person's own file can start like a launcher and hold a number.
+    monkeypatch.setattr(menubar, "_pid_alive", lambda pid: pid != 4242)
+    made = menubar.create_terminal_script(tmp_path, "x\n", prefix)
+    own_form = made.name.replace(f"{prefix}{os.getpid()}.", f"{prefix}4242.")
+    made.rename(tmp_path / own_form)
+    malformed = [
+        f"{prefix}4242.command",           # no middle part
+        f"{prefix}4242..command",          # an empty one
+        f"{prefix}4242.my.notes.command",  # one with a dot
+        f"{prefix}04242.x.command",        # a pid as no launcher writes it
+    ]
+    for name in malformed:
+        (tmp_path / name).write_text("mine\n")
+        assert menubar._launcher_pid(name) is None
+    assert menubar._launcher_pid(own_form) == 4242
+    assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(malformed)
+
+
+def test_open_relogin_sweeps_then_opens_from_the_menu_bars_folder(monkeypatch, tmp_path: Path):
+    order = []
+    monkeypatch.setattr(
+        menubar, "sweep_stale_dashboard_scripts", lambda directory: order.append(("sweep", directory)) or 0
+    )
+    monkeypatch.setattr(
+        menubar, "open_in_terminal",
+        lambda job, cmd, script_dir, cwd, env=None: order.append((job, cmd, script_dir, cwd, env)) or (True, "ok"),
+    )
+    monkeypatch.setattr(menubar, "dashboard_env", lambda: {"CLAUDE_CONFIG_DIR": "/x"})
+    monkeypatch.setattr(menubar, "dashboard_cwd", lambda: "/menu/cwd")
+    assert menubar.open_relogin_from_here("2", _RELOGIN_CMD, tmp_path) == (True, "ok")
+    assert order == [
+        ("sweep", tmp_path),
+        (menubar.relogin_job("2"), _RELOGIN_CMD, tmp_path, "/menu/cwd", {"CLAUDE_CONFIG_DIR": "/x"}),
+    ]
+
+
+def test_open_relogin_refuses_without_a_working_directory(monkeypatch, tmp_path: Path):
+    opened = []
+    monkeypatch.setattr(menubar, "open_in_terminal", lambda *a, **k: opened.append(1) or (True, "ok"))
+    monkeypatch.setattr(menubar, "dashboard_cwd", lambda: None)
+    assert menubar.open_relogin_from_here("2", _RELOGIN_CMD, tmp_path) == (False, menubar.DASHBOARD_CWD_GONE)
+    assert opened == []
+
+
+def test_a_launcher_hands_the_click_to_its_worker_and_fails_under_its_jobs_title():
+    threads, logger, seen = _ManualThreads(), _Logger(), []
+    launcher = menubar.TerminalLauncher(
+        logger, menubar.RELOGIN_JOB,
+        lambda num, email: seen.append((num, email)) or (False, "Terminal said no"), threads,
+    )
+    assert launcher.start("2", "b@example.com") is True
+    assert launcher.start("3", "c@example.com") is False  # one window at a time
+    assert seen == []  # the click returned before anything ran
+    threads.run_all()
+    assert seen == [("2", "b@example.com")]
+    assert launcher.job.open_failed == "Could not open the re-login"
+    assert logger.warnings == ["Could not open the re-login: Terminal said no"]
+    assert launcher.take_error() == "Terminal said no"
+    assert launcher.take_error() is None
+    assert launcher.start("3", "c@example.com") is True  # a later click works again
+
+
+def test_a_launcher_hands_over_every_failure_in_the_order_they_happened():
+    # Two starts can both fail before the main thread asks.
+    threads = _ManualThreads()
+    launcher = menubar.TerminalLauncher(
+        _Logger(), menubar.RELOGIN_JOB, lambda num: (False, f"no window for {num}"), threads,
+    )
+    for num in ("2", "3"):
+        assert launcher.start(num) is True
+        threads.run_all()
+    assert [launcher.take_error() for _ in range(3)] == ["no window for 2", "no window for 3", None]
+
+
+# --- which command renews an account ------------------------------------------------
+
+@pytest.fixture
+def launched_as(tmp_path: Path, monkeypatch) -> str:
+    """This process was started by an installed cswap; its absolute path."""
+    exe = str(tmp_path / "venv" / "bin" / "cswap")
+    monkeypatch.setattr(sys, "argv", [exe, "menubar"])
+    return exe
+
+
+def _helper(folder: Path, mode: int = 0o755) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    program = folder / "renew-login"
+    program.write_text("#!/bin/sh\n")
+    program.chmod(mode)
+    return program
+
+
+def _own_command(launched_as: str, num: str = "2") -> list[str]:
+    return [launched_as, "login", num]
+
+
+@pytest.mark.parametrize("argv0, found", [
+    ("/venv/bin/cswap", None),
+    ("cswap", "bin/cswap"),              # a bare name is looked up, never left to Terminal's PATH
+    ("/venv/lib/claude_swap/__main__.py", "/other/cswap"),
+    ("/x/python", "/opt/bin/cswap"),
+    ("/x/python", None),
+])
+def test_the_re_login_and_the_dashboard_run_the_same_cswap(argv0, found):
+    where = {"argv0": argv0, "which": lambda _name: found, "python": "/py"}
+    own = menubar.cswap_executable(**where)
+    assert menubar.dashboard_executable(**where) == [*own, "watch"]
+    if own[0] != "/py":
+        assert os.path.isabs(own[0])
+
+
+def test_relogin_command_is_this_installs_own_login_by_default(launched_as):
+    assert menubar.relogin_command("2", "", live_signed_out=False) == (_own_command(launched_as), None)
+
+
+def test_relogin_command_is_the_helper_when_one_is_set_and_usable(launched_as, tmp_path: Path):
+    program = str(_helper(tmp_path / "my tools"))
+    assert menubar.relogin_command("2", program, live_signed_out=False) == ([program, "2"], None)
+
+
+def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(launched_as, tmp_path: Path, monkeypatch):
+    # Only the tool's own command writes the live login. The helper is not
+    # looked at, so there is nothing to say about it either.
+    looked_at = []
+    real = menubar.relogin_helper_problem
+    monkeypatch.setattr(menubar, "relogin_helper_problem", lambda path: looked_at.append(path) or real(path))
+    usable, missing = str(_helper(tmp_path / "my tools")), str(tmp_path / "missing")
+    for helper in (usable, missing, ""):
+        for signed_out in (True, None):  # None: not known, so it may be
+            assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (
+                _own_command(launched_as), None,
+            )
+    assert looked_at == []
+    menubar.relogin_command("2", missing, live_signed_out=False)
+    assert looked_at == [missing]  # premise: a click that could run the helper does look
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_no_relogin_command_is_built_for_a_number_the_tool_does_not_write(launched_as, tmp_path: Path, num):
+    for helper in ("", str(_helper(tmp_path / "my tools"))):
+        for signed_out in (True, False, None):
+            with pytest.raises(ValueError, match="is not an account number. Nothing was started."):
+                menubar.relogin_command(num, helper, live_signed_out=signed_out)
+
+
+def test_relogin_command_falls_back_and_says_why_the_helper_is_not_usable(launched_as, tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _helper(tmp_path / "tools")
+    for helper, reason in [
+        (os.path.join("tools", "renew-login"), "not an absolute path"),  # though it is there
+        ("renew-login", "not an absolute path"),
+        ("~/renew-login", "not an absolute path"),
+        (str(tmp_path / "missing"), "no such file"),
+        (f"{tmp_path}{os.sep}bad\0name", "no such file"),
+        (str(tmp_path / "tools"), "not a regular file"),
+    ]:
+        assert menubar.relogin_command("2", helper, live_signed_out=False) == (_own_command(launched_as), reason)
+
+
+def test_relogin_helper_that_may_not_be_executed_is_not_usable(launched_as, tmp_path: Path):
+    program = str(_helper(tmp_path / "tools", mode=0o644))
+    # Windows has no execute bit: there the system says yes for every file,
+    # and the helper counts as usable.
+    if sys.platform == "win32":
+        assert menubar.relogin_command("2", program, live_signed_out=False) == ([program, "2"], None)
+    else:
+        assert menubar.relogin_command("2", program, live_signed_out=False) == (
+            _own_command(launched_as), "not executable",
+        )
+
+
+def test_relogin_helper_may_be_a_link_to_a_program(launched_as, tmp_path: Path):
+    link = tmp_path / "renew"
+    try:
+        link.symlink_to(_helper(tmp_path / "tools"))
+    except OSError:
+        pytest.skip("this account may not make symlinks (Windows without developer mode)")
+    assert menubar.relogin_command("2", str(link), live_signed_out=False) == ([str(link), "2"], None)
+    (tmp_path / "tools" / "renew-login").unlink()  # and the link leads nowhere
+    assert menubar.relogin_command("2", str(link), live_signed_out=False) == (
+        _own_command(launched_as), "no such file",
+    )
+
+
+def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
+    helper = str(tmp_path / "tools" / "renew-login")
+    assert menubar.relogin_command("2", helper, live_signed_out=False)[1] == "no such file"
+    _helper(tmp_path / "tools")
+    assert menubar.relogin_command("2", helper, live_signed_out=False) == ([helper, "2"], None)
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"
@@ -2967,6 +3501,27 @@ def test_settings_ignore_wrong_type_external_rotation_keys(tmp_path: Path):
     s = menubar.MenuBarSettings.load(path)
     assert (s.external_rotation_label, s.external_rotation_summary) == ("", "")
     assert s.auto_switch_enabled is True  # a valid neighbour is kept
+
+
+def test_settings_relogin_helper_is_empty_by_default_and_kept_as_written(tmp_path: Path):
+    path = tmp_path / "menubar_settings.json"
+    assert menubar.MenuBarSettings().relogin_helper == ""
+    menubar.MenuBarSettings().save(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["relogin_helper"] == ""
+    # Kept whatever it holds: what is usable is decided at a click, and a save
+    # must not lose a program that is away for the moment.
+    path.write_text(json.dumps({"relogin_helper": "/opt/my tools/renew-login"}), encoding="utf-8")
+    menubar.MenuBarSettings.load(path).save(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["relogin_helper"] == "/opt/my tools/renew-login"
+
+
+@pytest.mark.parametrize("value", [["/opt/renew-login"], 7, None, True, {"path": "/opt/renew-login"}])
+def test_settings_relogin_helper_of_the_wrong_type_is_empty(tmp_path: Path, value):
+    path = tmp_path / "menubar_settings.json"
+    path.write_text(json.dumps({"relogin_helper": value, "show_names_only": True}), encoding="utf-8")
+    s = menubar.MenuBarSettings.load(path)
+    assert s.relogin_helper == ""
+    assert s.show_names_only is True  # a valid neighbour is kept
 
 
 @pytest.mark.parametrize("label", [

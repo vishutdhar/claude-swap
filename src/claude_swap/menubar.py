@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
@@ -47,7 +47,12 @@ from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
 from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.process_detection import is_pid_alive
-from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
+from claude_swap.switcher import (
+    SENTINEL_NOTES,
+    TOKEN_PLACEHOLDER_DOMAIN,
+    USAGE_RELOGIN_REQUIRED,
+    sentinel_note,
+)
 
 ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
@@ -130,6 +135,9 @@ class MenuBarSettings:
     # While its plist is installed the menu bar never runs its own engine.
     external_rotation_label: str = ""  # the daemon's launchd label; empty is none
     external_rotation_summary: str = ""  # what it does, for the Settings menu (display only)
+    # A program that renews one account when called as ``<program> N``: an
+    # absolute path (``relogin_command``). Empty runs ``cswap login N``.
+    relogin_helper: str = ""
 
     @classmethod
     def load(cls, path: Path) -> "MenuBarSettings":
@@ -1293,6 +1301,7 @@ EMPTY_SNAPSHOT: dict = {
     "orgs": {},  # account number -> organization uuid ("" = personal)
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
     "dead_logins": frozenset(),  # numbers of the slots whose login is dead
+    "api_keys": frozenset(),  # numbers of the slots that hold an API key
 }
 
 
@@ -1351,27 +1360,161 @@ def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
         "dead_logins": frozenset(
             acc.number for acc in snap.accounts if acc.usage.sentinel in DEAD_LOGIN_SENTINELS
         ),
+        # By the slot's stored kind, which ``cswap login`` refuses by.
+        "api_keys": frozenset(
+            acc.number for acc in snap.accounts if getattr(acc, "kind", "oauth") == "api_key"
+        ),
     }
 
 
-# ---- open dashboard -------------------------------------------------------------
+# ---- the Re-login submenu's rows --------------------------------------------------
+
+@dataclass(frozen=True)
+class ReloginRow:
+    """One account in the Re-login submenu, as ``relogin_rows`` orders them."""
+
+    num: str
+    email: str
+    org: str | None  # with ``num`` and ``email``, the account a click means; None: not known
+    account: str  # the left column: the slot number and ``account_identity``
+    time: str  # the right column: "6d 14h", "needed", or "" with no time known
+    spoken: str
+    due: bool  # the sign-in is over, or ends within ``oauth.LOGIN_DUE_WITHIN_S``
+    divider_before: bool = False  # the first row that is not due, after one that is
+
+
+# What would break a name out of its line, or take the row's one tab: the
+# control characters, the tab and the line breaks among them, and Unicode's
+# own two line breaks.
+_LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def _is_ascii_digits(text: str) -> bool:
+    """Plain ASCII digits; ``str.isdigit`` alone takes other scripts' digits too."""
+    return text.isascii() and text.isdigit()
+
+
+def _is_slot_number(text: str) -> bool:
+    """A slot number in the one form the tool writes: plain digits with no leading zero.
+
+    The tool numbers its slots from 1 (``_get_next_account_number``; a slot
+    named by the user is refused below 1), so ``0`` is none either.
+    """
+    return _is_ascii_digits(text) and not text.startswith("0")
+
+
+def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
+    """The accounts that can be signed in again, the most urgent first.
+
+    Sign-ins that are over (a dead login, a time that has passed) lead, then
+    the known times in order, then the accounts with no time known; the slot
+    number settles a tie. ``due`` is the judgement of the note under an
+    account's panel (``oauth.login_time_left``), so the divider and the notes
+    agree. The two kinds ``cswap login`` refuses are left out: an API key, and
+    an account added from a token that has only a placeholder address. So is a
+    slot of a roster edited by hand whose number is not in the form the tool
+    writes (``_is_slot_number``, ``relogin_command``).
+    A stored name is shown on one line, whatever it holds.
+    """
+    dead = snap.get("dead_logins") or ()
+    api_keys = snap.get("api_keys") or ()
+    orgs = snap.get("orgs") or {}
+    keyed = []
+    for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
+        number = str(num)
+        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
+            continue
+        expires_at = extra[0] if extra else None
+        left = None if expires_at is None else expires_at - now
+        if num in dead or (left is not None and left <= 0):
+            time_text, note, due, urgency = "needed", "re-login needed", True, (0, 0.0)
+        elif left is None:
+            time_text, note, due, urgency = "", "", False, (2, 0.0)
+        else:
+            time_text = oauth.format_countdown(left)
+            note = f"re-login in {time_text}"
+            due = oauth.login_time_left(expires_at, False, now) is not None
+            urgency = (1, left)
+        name = _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
+        account = f"{number}  {name}"
+        row = ReloginRow(
+            num=number, email=email, org=orgs.get(num), account=account, time=time_text,
+            spoken=f"{account}, {note}" if note else account, due=due,
+        )
+        keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
+    rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]
+    for i in range(1, len(rows)):
+        if rows[i - 1].due and not rows[i].due:
+            rows[i] = replace(rows[i], divider_before=True)
+    return rows
+
+
+# ---- a command in a Terminal window: the dashboard, a re-login --------------------
 #
 # A menu can only show rows of text; the Textual dashboard (``cswap watch``)
 # already draws the usage bars, so the menu bar opens it in a Terminal window
-# rather than re-implementing it. It writes a small launcher script under the
-# backup directory and asks Terminal to open that file: no command line passes
+# rather than re-implementing it. A re-login needs a terminal too: it is a
+# prompt. The menu bar writes a small launcher script under the backup
+# directory and asks Terminal to open that file: no command line passes
 # through the login shell's quoting, and ``open`` needs no Automation
 # permission.
+#
+# One mechanism serves both. A ``TerminalJob`` brings what differs: the texts,
+# the file name's prefix and when the window waits for Return. The command
+# search, the environment, the working directory and the sweep are the same for
+# every job; those that say "dashboard" in their names are not the dashboard's
+# alone.
 
 DASHBOARD_NAMES: tuple[str, ...] = ("cswap", "claude-swap")
 # One launcher file per click, named by mkstemp: two menu bars sharing a
 # backup directory can never overwrite each other's script. The name is
-# "open-dashboard.<pid>.<random>.command", where <pid> is the menu bar that
+# "<the job's prefix><pid>.<random>.command", where <pid> is the menu bar that
 # created it, so a later sweep can tell whose file it is without a clock.
 DASHBOARD_SCRIPT_PREFIX = "open-dashboard."
+RELOGIN_SCRIPT_PREFIX = "open-relogin."
 DASHBOARD_SCRIPT_SUFFIX = ".command"
 TERMINAL_BUNDLE_ID = "com.apple.Terminal"  # by id, so a renamed Terminal.app resolves
 OPEN_TIMEOUT = 30  # seconds
+
+
+@dataclass(frozen=True)
+class TerminalJob:
+    """What one use of the Terminal launcher says, and how its window ends."""
+
+    prefix: str  # of the script's file name, the final dot included
+    name: str  # what the menu bar's own messages call it
+    subject: str  # what the script's messages call it
+    status_var: str  # the shell variable for the exit status; "status" is read-only in zsh
+    open_failed: str  # the log line and the notification's title when no window opened
+    intro: str = ""  # a line the script prints before the command
+    remedy: str = ""  # the end of the script's failure messages
+    always_waits: bool = False  # wait for Return after success too, not only after a failure
+
+
+DASHBOARD_JOB = TerminalJob(
+    prefix=DASHBOARD_SCRIPT_PREFIX,
+    name="dashboard",
+    subject="the dashboard",
+    status_var="dashboard_status",
+    open_failed="Could not open dashboard",
+    remedy=" Run: cswap watch",
+)
+# The result of a sign-in must stay readable whatever the Terminal profile
+# does with a finished window, so this one waits after success as well.
+RELOGIN_JOB = TerminalJob(
+    prefix=RELOGIN_SCRIPT_PREFIX,
+    name="re-login",
+    subject="the re-login",
+    status_var="relogin_status",
+    open_failed="Could not open the re-login",
+    always_waits=True,
+)
+TERMINAL_JOBS: tuple[TerminalJob, ...] = (DASHBOARD_JOB, RELOGIN_JOB)  # the sweep knows each prefix
+
+
+def relogin_job(num: str) -> TerminalJob:
+    """The re-login of account ``num``: its window says whose it is."""
+    return replace(RELOGIN_JOB, intro=f"cswap: re-login of account {num}")
 
 
 def _is_package_main(path: str) -> bool:
@@ -1382,12 +1525,12 @@ def _is_package_main(path: str) -> bool:
     )
 
 
-def dashboard_executable(
+def cswap_executable(
     argv0: str | None = None,
     which=shutil.which,
     python: str = sys.executable,
 ) -> list[str]:
-    """Argv for the watch dashboard, using the cswap that launched this process.
+    """Argv that runs the cswap that launched this process, its subcommand to follow.
 
     Reusing the launching executable keeps pipx, uv tool, and venv installs on
     their own build instead of whatever ``cswap`` happens to be first on PATH.
@@ -1402,17 +1545,69 @@ def dashboard_executable(
     arg = sys.argv[0] if argv0 is None else argv0
     if arg and os.path.basename(arg) in DASHBOARD_NAMES:
         if os.path.dirname(arg):
-            return [os.path.abspath(arg), "watch"]
+            return [os.path.abspath(arg)]
         found = which(arg)  # bare name: abspath would anchor it to the cwd
         if found:
-            return [os.path.abspath(found), "watch"]
+            return [os.path.abspath(found)]
     if arg and _is_package_main(arg):
-        return [python, "-P", "-m", "claude_swap", "watch"]
+        return [python, "-P", "-m", "claude_swap"]
     for name in DASHBOARD_NAMES:
         found = which(name)
         if found:
-            return [os.path.abspath(found), "watch"]
-    return [python, "-P", "-m", "claude_swap", "watch"]
+            return [os.path.abspath(found)]
+    return [python, "-P", "-m", "claude_swap"]
+
+
+def dashboard_executable(
+    argv0: str | None = None,
+    which=shutil.which,
+    python: str = sys.executable,
+) -> list[str]:
+    """Argv for the watch dashboard, of the cswap that launched this process."""
+    return [*cswap_executable(argv0, which, python), "watch"]
+
+
+def relogin_helper_problem(path: str) -> str | None:
+    """Why ``path`` cannot be run as the re-login helper; None when it can.
+
+    A helper is an absolute path to a regular file that the user may execute.
+    """
+    if not os.path.isabs(path):
+        return "not an absolute path"
+    if not os.path.exists(path):
+        return "no such file"
+    if not os.path.isfile(path):
+        return "not a regular file"
+    if not os.access(path, os.X_OK):
+        return "not executable"
+    return None
+
+
+def relogin_command(
+    num: str, helper: str, *, live_signed_out: bool | None
+) -> tuple[list[str], str | None]:
+    """Argv that renews account ``num``, and why a set ``helper`` is not the one that does.
+
+    The tool's own ``cswap login N``, unless ``helper`` (the ``relogin_helper``
+    setting) names a usable program, which is called as ``<program> N``. For
+    the live account while it is signed out it is always the tool's own:
+    only that command writes the live login as well as the saved one. The
+    same when ``live_signed_out`` is None, not known: the tool's command is
+    right for every account, the helper only for one known not to be that.
+
+    Raises ValueError for a ``num`` that is no slot number as the tool writes
+    one (``_is_slot_number``): ``cswap login`` would read a word there as an
+    alias or an address, and so sign in some other account. The launcher
+    shows the message, as it does any failure.
+    """
+    if not _is_slot_number(num):
+        raise ValueError(f"{num!r} is not an account number. Nothing was started.")
+    problem = None
+    if helper and live_signed_out is False:
+        problem = relogin_helper_problem(helper)
+        if problem is None:
+            return [helper, num], None
+    return [*cswap_executable(), "login", num], problem
 
 
 # Environment variables that decide which profile, data directory, and copy of
@@ -1477,23 +1672,24 @@ def _indent(text: str, prefix: str) -> str:
     return "".join(prefix + line + "\n" for line in text.splitlines())
 
 
-def dashboard_script(
+def terminal_script(
+    job: TerminalJob,
     cmd: list[str],
     env: dict[str, str | None] | None,
     cwd: str,
 ) -> str:
-    """The launcher script Terminal runs to open the dashboard.
+    """The launcher script Terminal runs for ``job``.
 
-    It deletes itself first (the shell keeps reading its open copy), enters
-    the menu bar's working directory, and runs ``env -u ... K=v ... <cmd>``
-    in the foreground. It does not ``exec``: it stays behind so that when
-    the dashboard cannot start or exits with an error, it can say so. Both
-    that case and a directory Terminal cannot enter (a privacy-protected
-    folder, say) print a message and wait for Return, because Terminal runs
-    the file as ``<file> ; exit;`` and a profile set to close the window when
-    the shell exits would otherwise hide it. The script never calls ``exit``.
-
-    The status variable is not named ``status``: that is read-only in zsh.
+    It deletes itself first (the shell keeps reading its open copy), prints
+    the job's intro if it has one, enters the menu bar's working directory,
+    and runs ``env -u ... K=v ... <cmd>`` in the foreground. It does not
+    ``exec``: it stays behind so that when the command cannot start or exits
+    with an error, it can say so. Both that case and a directory Terminal
+    cannot enter (a privacy-protected folder, say) print a message and wait
+    for Return, because Terminal runs the file as ``<file> ; exit;`` and a
+    profile set to close the window when the shell exits would otherwise hide
+    it. A job that ``always_waits`` has its one pause at the end, after a
+    clean exit as well. The script never calls ``exit``.
 
     env takes its first ``NAME=value`` operand as an assignment, so a program
     path containing ``=`` is run through ``/bin/sh -c 'exec "$0" "$@"'``
@@ -1507,28 +1703,36 @@ def dashboard_script(
             argv = ["/bin/sh", "-c", 'exec "$0" "$@"', *argv]
         argv = [ENV_PROGRAM, *(arg for key in unset for arg in ("-u", key)), *assigned, *argv]
     cd_message = (
-        f"cswap: cannot open the dashboard from {cwd} "
-        "(Terminal may not have access to it). Run: cswap watch"
+        f"cswap: cannot open {job.subject} from {cwd} "
+        f"(Terminal may not have access to it).{job.remedy}"
     )
+    after_failure = "" if job.always_waits else _PAUSE
     return (
         "#!/bin/sh\n"
         'rm -f -- "$0"\n'
-        f"if cd {shlex.quote(cwd)}; then\n"
+        + (f"printf '%s\\n' {shlex.quote(job.intro)}\n" if job.intro else "")
+        + f"if cd {shlex.quote(cwd)}; then\n"
         f"    {' '.join(shlex.quote(part) for part in argv)}\n"
-        "    dashboard_status=$?\n"
-        '    if [ "$dashboard_status" -ne 0 ]; then\n'
-        "        printf '%s\\n' \"cswap: the dashboard exited with status"
-        " $dashboard_status. Run: cswap watch\" >&2\n"
-        + _indent(_PAUSE, "        ")
+        f"    {job.status_var}=$?\n"
+        f'    if [ "${job.status_var}" -ne 0 ]; then\n'
+        f"        printf '%s\\n' \"cswap: {job.subject} exited with status"
+        f" ${job.status_var}.{job.remedy}\" >&2\n"
+        + _indent(after_failure, "        ")
         + "    fi\n"
         "else\n"
         f"    printf '%s\\n' {shlex.quote(cd_message)} >&2\n"
-        + _indent(_PAUSE, "    ")
+        + _indent(after_failure, "    ")
         + "fi\n"
+        + (_PAUSE if job.always_waits else "")
     )
 
 
-def create_dashboard_script(directory: Path, text: str) -> Path:
+def dashboard_script(cmd: list[str], env: dict[str, str | None] | None, cwd: str) -> str:
+    """The launcher script Terminal runs to open the dashboard."""
+    return terminal_script(DASHBOARD_JOB, cmd, env, cwd)
+
+
+def create_terminal_script(directory: Path, text: str, prefix: str) -> Path:
     """Write ``text`` to a new, uniquely named owner-only executable.
 
     mkstemp picks a name no other creation collides with, so the name is
@@ -1538,7 +1742,7 @@ def create_dashboard_script(directory: Path, text: str) -> Path:
     """
     fd, name = tempfile.mkstemp(
         dir=directory,
-        prefix=f"{DASHBOARD_SCRIPT_PREFIX}{os.getpid()}.",
+        prefix=f"{prefix}{os.getpid()}.",
         suffix=DASHBOARD_SCRIPT_SUFFIX,
     )
     try:
@@ -1551,19 +1755,30 @@ def create_dashboard_script(directory: Path, text: str) -> Path:
     return Path(name)
 
 
+def create_dashboard_script(directory: Path, text: str) -> Path:
+    """``create_terminal_script`` under the dashboard's file name."""
+    return create_terminal_script(directory, text, DASHBOARD_JOB.prefix)
+
+
 PID_MAX = 2**31 - 1  # pid_t is a signed 32-bit int
 
 
 def _launcher_pid(name: str) -> int | None:
-    """The creating pid from a launcher script name, or None if it has none.
+    """The creating pid from a launcher script name, or None for any other name.
 
-    Only plain ASCII digits up to PID_MAX count; anything else is not a pid
-    this sweep can reason about.
+    A launcher's name is the prefix of a job, the pid, a dot, mkstemp's
+    random part, which holds no dot, and the suffix. A name that differs in
+    any of it is someone's own file. Only plain ASCII digits with no leading
+    zero, as the launcher writes its pid, and up to PID_MAX count; anything
+    else is not a pid this sweep can reason about.
     """
-    if not (name.startswith(DASHBOARD_SCRIPT_PREFIX) and name.endswith(DASHBOARD_SCRIPT_SUFFIX)):
+    prefix = next((job.prefix for job in TERMINAL_JOBS if name.startswith(job.prefix)), None)
+    if prefix is None or not name.endswith(DASHBOARD_SCRIPT_SUFFIX):
         return None
-    segment = name[len(DASHBOARD_SCRIPT_PREFIX):].split(".", 1)[0]
-    if not (segment.isascii() and segment.isdigit()):
+    segment, _, middle = name[len(prefix):-len(DASHBOARD_SCRIPT_SUFFIX)].partition(".")
+    if not middle or "." in middle:
+        return None
+    if not _is_ascii_digits(segment) or segment.startswith("0"):
         return None
     pid = int(segment)
     return pid if pid <= PID_MAX else None
@@ -1585,15 +1800,15 @@ def _pid_alive(pid: int) -> bool:
 
 
 def sweep_stale_dashboard_scripts(directory: Path) -> int:
-    """Delete launcher scripts left by menu bars that are no longer running.
+    """Delete launcher scripts, of any job, left by menu bars that are no longer running.
 
     A script normally deletes itself when Terminal runs it, but ``open`` can
     succeed while Terminal never runs the file (quit mid-launch, a cancelled
     dialog), and the menu bar that made it may then quit. Each name carries
     the creating pid; a file is removed only when that process is gone, so a
     running instance's pending launch is never touched, whatever the clock
-    does. Names without a parsable pid, and anything that is not a regular
-    file, are left alone. Returns how many were removed. Never raises: an
+    does. Names of any other form (``_launcher_pid``), and anything that is
+    not a regular file, are left alone. Returns how many were removed. Never raises: an
     unexpected error on one entry is logged at debug and the sweep goes on.
     """
     try:
@@ -1627,24 +1842,27 @@ def _remove_quietly(path) -> None:
         pass
 
 
-def open_dashboard_terminal(
+def open_in_terminal(
+    job: TerminalJob,
     cmd: list[str],
     script_dir: Path,
     cwd: str,
     env: dict[str, str | None] | None = None,
     run=None,
-    create=create_dashboard_script,
+    create=None,
 ) -> tuple[bool, str]:
-    """Write a launcher script and open it in Terminal. Returns (ok, message).
+    """Write ``job``'s launcher script for ``cmd`` and open it in Terminal. Returns (ok, message).
 
     Never raises. When ``open`` fails, nothing will run the script, so it is
     removed here; otherwise the script removes itself. ``run`` defaults to
-    ``subprocess.run``, looked up at call time.
+    ``subprocess.run``, looked up at call time, and ``create`` to
+    ``create_terminal_script`` under the job's file name.
     """
+    create = create or (lambda directory, text: create_terminal_script(directory, text, job.prefix))
     try:
-        script_path = create(script_dir, dashboard_script(cmd, env=env, cwd=cwd))
+        script_path = create(script_dir, terminal_script(job, cmd, env=env, cwd=cwd))
     except OSError as exc:
-        return False, f"Could not write the dashboard launcher script: {exc}"
+        return False, f"Could not write the {job.name} launcher script: {exc}"
     run = run or subprocess.run
     try:
         proc = run(
@@ -1667,66 +1885,91 @@ def open_dashboard_terminal(
         _remove_quietly(script_path)
         reason = (proc.stderr or "").strip().splitlines()
         return False, (reason[-1][:200] if reason else f"open exited with status {proc.returncode}")
-    return True, "Opened dashboard in Terminal"
+    return True, f"Opened {job.name} in Terminal"
 
 
-def _open_dashboard_from_here(script_dir: Path) -> tuple[bool, str]:
-    """Open the dashboard with this process's install, profile, and cwd.
+def open_dashboard_terminal(
+    cmd: list[str],
+    script_dir: Path,
+    cwd: str,
+    env: dict[str, str | None] | None = None,
+    run=None,
+    create=create_dashboard_script,
+) -> tuple[bool, str]:
+    """``open_in_terminal`` for the dashboard."""
+    return open_in_terminal(DASHBOARD_JOB, cmd, script_dir, cwd, env=env, run=run, create=create)
 
-    Runs on the launcher's worker thread. Stale scripts from launches
-    Terminal never ran are swept first, before this launch creates its own.
+
+def _open_from_here(script_dir: Path, open_terminal) -> tuple[bool, str]:
+    """``open_terminal(cwd)`` from the menu bar's working directory.
+
+    Runs on a launcher's worker thread. Stale scripts from launches Terminal
+    never ran are swept first, before this launch creates its own.
     """
     sweep_stale_dashboard_scripts(script_dir)
     cwd = dashboard_cwd()
     if cwd is None:
         return False, DASHBOARD_CWD_GONE  # fail closed rather than drop the cd
-    return open_dashboard_terminal(
-        dashboard_executable(), script_dir, cwd, env=dashboard_env()
+    return open_terminal(cwd)
+
+
+def _open_dashboard_from_here(script_dir: Path) -> tuple[bool, str]:
+    """Open the dashboard with this process's install, profile, and cwd."""
+    return _open_from_here(
+        script_dir,
+        lambda cwd: open_dashboard_terminal(dashboard_executable(), script_dir, cwd, env=dashboard_env()),
     )
 
 
-class DashboardLauncher:
-    """Opens the dashboard on a worker thread so the menu never freezes.
+def open_relogin_from_here(num: str, cmd: list[str], script_dir: Path) -> tuple[bool, str]:
+    """Run ``cmd``, the re-login of account ``num``, with this process's profile and cwd."""
+    return _open_from_here(
+        script_dir,
+        lambda cwd: open_in_terminal(relogin_job(num), cmd, script_dir, cwd, env=dashboard_env()),
+    )
+
+
+class TerminalLauncher:
+    """Opens a job's window on a worker thread so the menu never freezes.
 
     rumps runs click handlers on the main thread, so writing the launcher
     script and waiting on ``open`` (up to OPEN_TIMEOUT) inline would stall
     every menu action and timer. Mirrors the refresh
-    worker: an in-flight flag drops repeat clicks, the worker only rebinds a
-    plain attribute, and the main-thread sync tick collects any failure with
-    :meth:`take_error` to show it.
+    worker: an in-flight flag drops repeat clicks, the worker only stores a
+    failure, and the main-thread sync tick collects every one with
+    :meth:`take_error` to show it under ``job.open_failed``.
+
+    ``open_fn`` runs on the worker with whatever the click gave
+    :meth:`start`, and returns ``(ok, message)``.
     """
 
-    def __init__(self, logger, script_dir=None, open_fn=None, start_thread=None):
+    def __init__(self, logger, job: TerminalJob, open_fn, start_thread=None):
         self._logger = logger
-        if open_fn is None:
-            if script_dir is None:
-                raise ValueError("DashboardLauncher needs script_dir or open_fn")
-            script_dir = Path(script_dir)
-            open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
+        self.job = job
         self._open = open_fn
         self._start_thread = start_thread or (
             lambda target: threading.Thread(target=target, daemon=True).start()
         )
         self._lock = threading.Lock()
-        self._error: str | None = None
+        self._errors: list[str] = []  # in the order they happened, until the tick takes them
         self.in_flight = False
 
-    def start(self) -> bool:
-        """Begin opening the dashboard; False if an open is already running."""
+    def start(self, *args) -> bool:
+        """Begin opening the window; False if an open is already running."""
         if self.in_flight:
             return False
         self.in_flight = True
         try:
-            self._start_thread(self._run)
+            self._start_thread(lambda: self._run(*args))
         except Exception as exc:
             self.in_flight = False
             self._fail(str(exc) or type(exc).__name__)
         return True
 
-    def _run(self) -> None:
+    def _run(self, *args) -> None:
         try:
             try:
-                ok, message = self._open()
+                ok, message = self._open(*args)
             except Exception as exc:  # the helper returns errors; this is a backstop
                 ok, message = False, str(exc) or type(exc).__name__
             if not ok:
@@ -1735,15 +1978,30 @@ class DashboardLauncher:
             self.in_flight = False
 
     def _fail(self, message: str) -> None:
-        self._logger.warning("Could not open dashboard: %s", message)
+        self._logger.warning("%s: %s", self.job.open_failed, message)
         with self._lock:
-            self._error = message
+            self._errors.append(message)
 
     def take_error(self) -> str | None:
-        """Return and clear the pending failure message (main thread)."""
+        """Return and clear the oldest pending failure message (main thread).
+
+        Two starts can both fail between two ticks: call it until it gives
+        None, so that each failure is told.
+        """
         with self._lock:
-            error, self._error = self._error, None
-        return error
+            return self._errors.pop(0) if self._errors else None
+
+
+class DashboardLauncher(TerminalLauncher):
+    """The launcher of the dashboard, whose scripts go to ``script_dir``."""
+
+    def __init__(self, logger, script_dir=None, open_fn=None, start_thread=None):
+        if open_fn is None:
+            if script_dir is None:
+                raise ValueError("DashboardLauncher needs script_dir or open_fn")
+            script_dir = Path(script_dir)
+            open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
+        super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
 
 
 def _take_worker_snapshot(
@@ -1980,6 +2238,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._health_item = None
             self._health_attention = False
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
+            self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
+            self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
             # never replace them.
@@ -2420,9 +2680,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._start_owed_read(fresh)
             elif self._press_pending and not self._refreshing:
                 self._refresh_finished()  # its hop has not landed yet, or never will
-            dashboard_error = self._dashboard.take_error()
-            if dashboard_error:
-                rumps.notification("claude-swap", "Could not open dashboard", dashboard_error)
+            for launcher in (self._dashboard, self._relogin):
+                while (error := launcher.take_error()) is not None:
+                    rumps.notification("claude-swap", launcher.job.open_failed, error)
             self._refresh_health_row()
 
         def _health(self, *, snap=None):
@@ -2702,6 +2962,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._add_menu(rumps),
                 self._disable_menu(rumps, snap=snap),
                 self._rename_menu(rumps, snap, codex),
+                self._relogin_menu(rumps, snap=snap),
                 self._remove_menu(rumps, snap=snap),
                 rumps.MenuItem("Refresh current credentials", callback=self.on_refresh_creds),
                 self._history_menu(rumps),
@@ -2932,6 +3193,62 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     account_identity(CODEX_NAME, self._codex_alias()), callback=self._make_codex_rename()
                 ))
             return menu
+
+        def _relogin_menu(self, rumps, *, snap):
+            """One row for each account that can be signed in again (``relogin_rows``)."""
+            menu = rumps.MenuItem("Re-login account")
+            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time())
+            if not rows:
+                menu.add(rumps.MenuItem("No account to sign in", callback=None))
+                return menu
+            try:
+                from claude_swap import menubar_panel_view as pv
+
+                titles = pv.relogin_titles(rows)
+            except Exception:
+                self.switcher._logger.debug("Re-login rows have no right column; plain titles", exc_info=True)
+                titles = [None] * len(rows)
+            for row, title in zip(rows, titles):
+                if row.divider_before:
+                    menu.add(None)
+                menu.add(self._relogin_item(rumps, row, title))
+            return menu
+
+        def _relogin_item(self, rumps, row, title):
+            """The menu item of one Re-login row; ``title`` None: its plain title.
+
+            The old menu is gone by now, so what AppKit refuses here costs
+            this row its columns or its spoken text and nothing else.
+            """
+            def plain():
+                return rumps.MenuItem(
+                    f"{row.account}  {row.time}".rstrip(),
+                    callback=self._make_relogin(row.num, row.email, row.org),
+                )
+
+            logger = self.switcher._logger
+            item = plain()
+            if title is not None:
+                try:
+                    item._menuitem.setAttributedTitle_(title)
+                except Exception:
+                    logger.debug("Re-login row %s has no right column; plain title", row.num, exc_info=True)
+                    try:
+                        # AppKit holds on to a title it refused and fails on
+                        # it again as it lays the menu out; None brings the
+                        # plain title back.
+                        item._menuitem.setAttributedTitle_(None)
+                    except Exception:
+                        logger.debug("Re-login row %s is made again", row.num, exc_info=True)
+                        # Never in a menu, so no purge would find it there.
+                        registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
+                        registry.pop(item._menuitem, None)
+                        item = plain()
+            try:
+                item._menuitem.setAccessibilityTitle_(row.spoken)
+            except Exception:
+                logger.debug("Re-login row %s has no spoken text of its own", row.num, exc_info=True)
+            return item
 
         def _make_codex_rename(self):
             def cb(_sender):
@@ -3218,6 +3535,49 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
         def on_open_dashboard(self, _sender):
             # Opens on a worker thread; a failure surfaces via on_sync_tick.
             self._dashboard.start()
+
+        def _make_relogin(self, num, email, org):
+            def cb(_sender):
+                # Opens on a worker thread; a failure surfaces via on_sync_tick.
+                self._relogin.start(num, email, org)
+            return cb
+
+        def _open_relogin(self, num, email, org):
+            """Start the re-login of the account a row showed (the launcher's worker thread).
+
+            The row is as old as the last rebuild, so the store is asked again
+            who holds the slot: nothing starts for an account that left it. A
+            rename follows its account to another slot; this does not, as the
+            command names the slot and the person chose the row by its number.
+            Which program runs is asked of the store as well, for the same
+            reason: a login is blanked just when a sign-in ends. The login
+            itself checks who signed in; this menu writes nothing.
+            """
+            roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
+            if not self.switcher._holds_identity(roster.get(num) or {}, email, org):
+                return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+            helper = self.settings.relogin_helper
+            cmd, problem = relogin_command(
+                num, helper, live_signed_out=self._live_signed_out(num) if helper else None
+            )
+            if problem and (helper, problem) not in self._relogin_warned:
+                self._relogin_warned.add((helper, problem))
+                self.switcher._logger.warning(
+                    "relogin_helper %r is not used (%s); running cswap login instead", helper, problem
+                )
+            return open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+
+        def _live_signed_out(self, num):
+            """Whether account ``num`` is the one in use and signed out, as the
+            store has it now; None when that cannot be told."""
+            try:
+                return self.switcher.live_login_signed_out(num)
+            except Exception as e:
+                # The class alone: a message could quote what was read.
+                self.switcher._logger.debug(
+                    "The live login of account %s could not be read: %s", num, type(e).__name__
+                )
+                return None
 
         def on_refresh_creds(self, _sender):
             if self.switcher._get_current_account() is None:
