@@ -19,6 +19,7 @@ pytest.importorskip("AppKit")
 rumps = pytest.importorskip("rumps")
 
 import AppKit  # noqa: E402
+import objc  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
@@ -3684,6 +3685,70 @@ def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypat
     # It keeps a title it refused, and fails on it again as it lays the menu out.
     assert [i for i, row in enumerate(rows) if row.attributedTitle() is None] == sorted(refused)
     assert _submenu(app, _RELOGIN).size().width > 0
+
+
+class _StubbornItem(AppKit.NSMenuItem):
+    """A native item that fails on the title of some accounts and keeps what
+    it failed on: it cannot be given its plain title back either. Some spoken
+    texts it does not take."""
+
+    refuses_title: frozenset = frozenset()  # the numbers of the accounts
+    refuses_spoken: frozenset = frozenset()  # the texts
+
+    def setAttributedTitle_(self, title):
+        if title is not None:
+            objc.super(_StubbornItem, self).setAttributedTitle_(title)
+            if title.string().split("  ")[0] not in _StubbornItem.refuses_title:
+                return
+        raise ValueError("this title cannot be set")
+
+    def setAccessibilityTitle_(self, text):
+        if text in _StubbornItem.refuses_spoken:
+            raise ValueError("this text cannot be set")
+        objc.super(_StubbornItem, self).setAccessibilityTitle_(text)
+
+
+@pytest.fixture
+def stubborn(monkeypatch):
+    """Menu items that refuse what the test names: ``stubborn(title=..., spoken=...)``."""
+    def refuse(*, title=(), spoken=()):
+        monkeypatch.setattr(_StubbornItem, "refuses_title", frozenset(title))
+        monkeypatch.setattr(_StubbornItem, "refuses_spoken", frozenset(spoken))
+        monkeypatch.setattr(rumps.rumps, "NSMenuItem", _StubbornItem)
+    return refuse
+
+
+@pytest.mark.parametrize("refused, shown", [
+    ("1", ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]),
+    ("2", ["1  Mon  (a@example.com)\t6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+    ("123", ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
+])
+def test_a_relogin_row_that_cannot_be_given_its_plain_title_back_is_made_again(app, relogins, stubborn, refused, shown):
+    stubborn(title=refused)
+    app.rebuild_menu()
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert [i.title() for i in rows] == shown
+    assert [row.title()[0] for row in rows if row.attributedTitle() is None] == list(refused)
+    assert _spoken_relogin_rows(app) == _SPOKEN_RELOGIN_ROWS
+    assert _root_titles(app)[-1] == "Quit"
+    for num in "123":
+        _press_relogin(app, num)
+    assert [(num, cmd) for num, cmd, _folder in relogins] == [(num, [*_OWN, "login", num]) for num in "123"]
+    # The item it replaces does not stay behind in rumps' registry.
+    registered = len(rumps.rumps.NSApp._ns_to_py_and_callback)
+    app.rebuild_menu()
+    assert len(rumps.rumps.NSApp._ns_to_py_and_callback) == registered
+
+
+@pytest.mark.parametrize("title", ["", "1"], ids=["with its columns", "made again"])
+def test_a_relogin_row_that_takes_no_spoken_text_leaves_the_rest_of_the_menu(app, relogins, stubborn, title):
+    stubborn(title=title, spoken=_SPOKEN_RELOGIN_ROWS[:1])
+    app.rebuild_menu()
+    assert [i.title().split("  ")[0] for i in _relogin_items(app) if not i.isSeparatorItem()] == ["1", "2", "3"]
+    assert _spoken_relogin_rows(app)[1:] == _SPOKEN_RELOGIN_ROWS[1:]
+    assert _root_titles(app)[-1] == "Quit"
+    _press_relogin(app, "1")
+    assert [num for num, _cmd, _folder in relogins] == ["1"]
 
 
 @pytest.mark.parametrize("entries, extra", [

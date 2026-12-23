@@ -3199,24 +3199,44 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             for row, title in zip(rows, titles):
                 if row.divider_before:
                     menu.add(None)
-                item = rumps.MenuItem(
+                menu.add(self._relogin_item(rumps, row, title))
+            return menu
+
+        def _relogin_item(self, rumps, row, title):
+            """The menu item of one Re-login row; ``title`` None: its plain title.
+
+            The old menu is gone by now, so what AppKit refuses here costs
+            this row its columns or its spoken text and nothing else.
+            """
+            def plain():
+                return rumps.MenuItem(
                     f"{row.account}  {row.time}".rstrip(),
                     callback=self._make_relogin(row.num, row.email, row.org),
                 )
+
+            logger = self.switcher._logger
+            item = plain()
+            if title is not None:
                 try:
-                    if title is not None:
-                        item._menuitem.setAttributedTitle_(title)
+                    item._menuitem.setAttributedTitle_(title)
                 except Exception:
-                    # AppKit holds on to a title it refused and fails on it
-                    # again as it lays the menu out; None brings the plain
-                    # title back.
-                    item._menuitem.setAttributedTitle_(None)
-                    self.switcher._logger.debug(
-                        "Re-login row %s has no right column; plain title", row.num, exc_info=True
-                    )
+                    logger.debug("Re-login row %s has no right column; plain title", row.num, exc_info=True)
+                    try:
+                        # AppKit holds on to a title it refused and fails on
+                        # it again as it lays the menu out; None brings the
+                        # plain title back.
+                        item._menuitem.setAttributedTitle_(None)
+                    except Exception:
+                        logger.debug("Re-login row %s is made again", row.num, exc_info=True)
+                        # Never in a menu, so no purge would find it there.
+                        registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
+                        registry.pop(item._menuitem, None)
+                        item = plain()
+            try:
                 item._menuitem.setAccessibilityTitle_(row.spoken)
-                menu.add(item)
-            return menu
+            except Exception:
+                logger.debug("Re-login row %s has no spoken text of its own", row.num, exc_info=True)
+            return item
 
         def _make_codex_rename(self):
             def cb(_sender):
