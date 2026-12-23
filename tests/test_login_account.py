@@ -749,14 +749,22 @@ def test_a_live_config_that_cannot_be_read_is_an_error_not_an_answer(temp_home: 
 
 
 def test_a_record_to_migrate_is_judged_before_the_live_config_is_read(temp_home: Path):
-    """No config could settle such a record, so a config that cannot be read
-    is no error for it. For the complete record beside it, it is one."""
+    """No config could settle such a record, so none is read for it, and one
+    that cannot be read is no error. For the complete record beside it, it is."""
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     data = s._get_sequence_data()
     del data["accounts"]["1"]["organizationUuid"]
     s._write_json(s.sequence_file, data)
-    s._get_claude_config_path().write_text('{"oauthAccount": {', encoding="utf-8")
-    assert s.live_login_signed_out("1") is None
+    config, read_json = s._get_claude_config_path(), s._read_json
+    config.write_text('{"oauthAccount": {', encoding="utf-8")
+
+    def all_but_the_config(path, **kwargs):  # the roster comes through the same reader
+        return pytest.fail("the live config was read") if path == config else read_json(path, **kwargs)
+
+    with patch.object(s, "_read_json", all_but_the_config):
+        with pytest.raises(pytest.fail.Exception, match="the live config was read"):
+            s.live_login_signed_out("2")  # premise: this is the reader the config comes through
+        assert s.live_login_signed_out("1") is None
     with pytest.raises(ConfigError, match="could not be parsed"):
         s.live_login_signed_out("2")
 
