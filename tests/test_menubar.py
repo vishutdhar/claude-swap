@@ -977,6 +977,136 @@ def test_run_without_rumps_raises_clean_error(monkeypatch):
         menubar.run(switcher=None)
 
 
+# --- the Re-login submenu's rows ---------------------------------------------------
+
+_NOW = 1_000_000.0
+_HOUR, _DAY = 3600.0, 86400.0
+
+
+def _login_row(num, left=None, alias=None, email=None, sentinel=None, kind="oauth", active=False):
+    """A slot as the store reports it, its sign-in ending ``left`` seconds from now."""
+    acct = _FakeAcct(
+        num, email or f"user{num}@example.com", active, _FakeEntry(sentinel=sentinel), alias=alias,
+        login_expires_at=None if left is None else _NOW + left,
+    )
+    acct.kind = kind
+    return acct
+
+
+def _relogin_rows(*accts, names_only=True):
+    return menubar.relogin_rows(menubar._adapt_snapshot(_FakeSnap(accts)), names_only=names_only, now=_NOW)
+
+
+def test_relogin_rows_name_the_account_as_the_rows_and_panels_do():
+    accts = [
+        _login_row("1", 30 * _DAY, alias="Mon", email="mon@example.com"),
+        _login_row("2", 31 * _DAY, email="tue@example.com"),
+    ]
+    assert [r.account for r in _relogin_rows(*accts, names_only=True)] == ["1  Mon", "2  tue@example.com"]
+    assert [r.account for r in _relogin_rows(*accts, names_only=False)] == [
+        "1  Mon  (mon@example.com)", "2  tue@example.com",
+    ]
+    # What a click needs to know the account again, whatever the row shows.
+    assert [(r.num, r.email) for r in _relogin_rows(*accts)] == [
+        ("1", "mon@example.com"), ("2", "tue@example.com"),
+    ]
+
+
+@pytest.mark.parametrize("left, sentinel, shown, due, note", [
+    (6 * _DAY + 14 * _HOUR, None, "6d 14h", True, "re-login in 6d 14h"),
+    (20 * _DAY + 15 * _HOUR, None, "20d 15h", False, "re-login in 20d 15h"),
+    (5 * _HOUR + 12 * 60, None, "5h 12m", True, "re-login in 5h 12m"),
+    (45 * 60, None, "45m", True, "re-login in 45m"),
+    (7 * _DAY, None, "7d 0h", True, "re-login in 7d 0h"),      # the last moment counted as due
+    (7 * _DAY + 1, None, "7d 0h", False, "re-login in 7d 0h"),  # and the first that is not
+    (0.0, None, "needed", True, "re-login needed"),
+    (-60.0, None, "needed", True, "re-login needed"),
+    (20 * _DAY, "re-login needed", "needed", True, "re-login needed"),  # dead, whatever its time says
+    (None, "re-login needed", "needed", True, "re-login needed"),
+    (None, "no credentials", "needed", True, "re-login needed"),        # dead too: a blanked login
+    (None, None, "", False, None),
+    (None, "token expired", "", False, None),                           # not dead: it renews by itself
+])
+def test_relogin_row_time_state_and_spoken_text(left, sentinel, shown, due, note):
+    (row,) = _relogin_rows(_login_row("4", left, alias="Fri", sentinel=sentinel))
+    assert (row.time, row.due, row.divider_before) == (shown, due, False)
+    assert row.spoken == ("4  Fri" if note is None else f"4  Fri, {note}")
+
+
+@pytest.mark.parametrize("left", [6 * _DAY, 7 * _DAY, 45 * 60, 0.0, -60.0, 7 * _DAY + 1, 20 * _DAY])
+def test_a_relogin_row_is_due_exactly_when_the_panels_note_says_so(left):
+    # The divider and the note under an account carry one fact.
+    (row,) = _relogin_rows(_login_row("1", left))
+    note = oauth.format_login_expiry(_NOW + left, False, _NOW)
+    assert row.due == (note is not None)
+    if note is not None:
+        assert row.spoken.endswith(f", {note}")
+
+
+def test_relogin_rows_leave_out_what_cannot_be_signed_in_again():
+    # The two kinds ``cswap login`` refuses.
+    rows = _relogin_rows(
+        _login_row("1", 3 * _DAY),
+        _login_row("2", kind="api_key", sentinel=USAGE_API_KEY),
+        _login_row("3", kind="api_key", sentinel="no credentials"),  # its key is gone: still no sign-in
+        _login_row("4", 3 * _DAY, email="setup-token-4@token.local"),
+        _login_row("5", email="setup@example.com"),  # added from a token, with an account of its own
+    )
+    assert [r.num for r in rows] == ["1", "5"]
+
+
+def test_relogin_rows_of_no_account_are_none():
+    assert _relogin_rows() == []
+    assert _relogin_rows(_login_row("1", kind="api_key")) == []
+    assert menubar.relogin_rows(menubar.EMPTY_SNAPSHOT, names_only=True, now=_NOW) == []
+
+
+def test_relogin_rows_put_the_most_urgent_first():
+    rows = _relogin_rows(
+        _login_row("1"),                                   # no time known
+        _login_row("2", 25 * _DAY),
+        _login_row("3", 6 * _DAY),
+        _login_row("4", -3 * _DAY),                        # passed
+        _login_row("5", 20 * _DAY),
+        _login_row("6", 2 * _HOUR),
+        _login_row("7", sentinel="re-login needed"),       # dead
+    )
+    assert [r.num for r in rows] == ["4", "7", "6", "3", "5", "2", "1"]
+
+
+def test_relogin_rows_that_are_equal_follow_the_slot_number():
+    # A dead login and a passed time are equally urgent, however long ago; 10
+    # comes after 9, as a number does.
+    dead = [_login_row(n, sentinel="no credentials") for n in ("10", "2")] + [
+        _login_row("9", -90 * _DAY), _login_row("1", -1.0),
+    ]
+    same = [_login_row(n, 20 * _DAY) for n in ("12", "8", "11")]
+    unknown = [_login_row(n) for n in ("14", "7", "13")]
+    rows = _relogin_rows(*unknown, *same, *dead)
+    assert [r.num for r in rows] == ["1", "2", "9", "10", "8", "11", "12", "7", "13", "14"]
+
+
+@pytest.mark.parametrize("lefts, divider_at", [
+    ([2 * _DAY, 20 * _DAY, 21 * _DAY], "2"),
+    ([2 * _DAY, 3 * _DAY, None], "3"),          # no time known is not due
+    ([-1.0, 6 * _DAY, 7 * _DAY + 60], "3"),
+    ([2 * _DAY, 3 * _DAY], None),               # every row is due
+    ([20 * _DAY, 21 * _DAY, None], None),       # none is
+    ([2 * _DAY], None),
+    ([None], None),
+])
+def test_relogin_divider_only_between_two_groups_that_have_a_row(lefts, divider_at):
+    rows = _relogin_rows(*(_login_row(str(i), left) for i, left in enumerate(lefts, 1)))
+    assert [r.num for r in rows if r.divider_before] == ([] if divider_at is None else [divider_at])
+
+
+def test_adapt_snapshot_names_the_api_key_slots():
+    snap = menubar._adapt_snapshot(_FakeSnap([
+        _login_row("1"), _login_row("2", kind="api_key"), _FakeAcct("3", "c@example.com", False, _FakeEntry()),
+    ]))
+    assert snap["api_keys"] == {"2"}
+
+
 # --- open dashboard -------------------------------------------------------------
 
 def _no_which(_name):

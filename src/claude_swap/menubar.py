@@ -47,7 +47,12 @@ from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
 from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.process_detection import is_pid_alive
-from claude_swap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, sentinel_note
+from claude_swap.switcher import (
+    SENTINEL_NOTES,
+    TOKEN_PLACEHOLDER_DOMAIN,
+    USAGE_RELOGIN_REQUIRED,
+    sentinel_note,
+)
 
 ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
@@ -1293,6 +1298,7 @@ EMPTY_SNAPSHOT: dict = {
     "orgs": {},  # account number -> organization uuid ("" = personal)
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
     "dead_logins": frozenset(),  # numbers of the slots whose login is dead
+    "api_keys": frozenset(),  # numbers of the slots that hold an API key
 }
 
 
@@ -1351,7 +1357,67 @@ def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
         "dead_logins": frozenset(
             acc.number for acc in snap.accounts if acc.usage.sentinel in DEAD_LOGIN_SENTINELS
         ),
+        # By the slot's stored kind, which ``cswap login`` refuses by.
+        "api_keys": frozenset(
+            acc.number for acc in snap.accounts if getattr(acc, "kind", "oauth") == "api_key"
+        ),
     }
+
+
+# ---- the Re-login submenu's rows --------------------------------------------------
+
+@dataclass(frozen=True)
+class ReloginRow:
+    """One account in the Re-login submenu, as ``relogin_rows`` orders them."""
+
+    num: str
+    email: str  # with ``num``, the account a click on this row means
+    account: str  # the left column: the slot number and ``account_identity``
+    time: str  # the right column: "6d 14h", "needed", or "" with no time known
+    spoken: str
+    due: bool  # the sign-in is over, or ends within ``oauth.LOGIN_DUE_WITHIN_S``
+    divider_before: bool = False  # the first row that is not due, after one that is
+
+
+def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
+    """The accounts that can be signed in again, the most urgent first.
+
+    Sign-ins that are over (a dead login, a time that has passed) lead, then
+    the known times in order, then the accounts with no time known; the slot
+    number settles a tie. ``due`` is the judgement of the note under an
+    account's panel (``oauth.login_time_left``), so the divider and the notes
+    agree. The two kinds ``cswap login`` refuses are left out: an API key, and
+    an account added from a token that has only a placeholder address.
+    """
+    dead = snap.get("dead_logins") or ()
+    api_keys = snap.get("api_keys") or ()
+    keyed = []
+    for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
+        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+            continue
+        expires_at = extra[0] if extra else None
+        left = None if expires_at is None else expires_at - now
+        if num in dead or (left is not None and left <= 0):
+            time_text, note, due, urgency = "needed", "re-login needed", True, (0, 0.0)
+        elif left is None:
+            time_text, note, due, urgency = "", "", False, (2, 0.0)
+        else:
+            time_text = oauth.format_countdown(left)
+            note = f"re-login in {time_text}"
+            due = oauth.login_time_left(expires_at, False, now) is not None
+            urgency = (1, left)
+        number = str(num)
+        account = f"{number}  {account_identity(email, alias, names_only=names_only)}"
+        row = ReloginRow(
+            num=number, email=email, account=account, time=time_text,
+            spoken=f"{account}, {note}" if note else account, due=due,
+        )
+        keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
+    rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]
+    for i in range(1, len(rows)):
+        if rows[i - 1].due and not rows[i].due:
+            rows[i] = replace(rows[i], divider_before=True)
+    return rows
 
 
 # ---- a command in a Terminal window: the dashboard, a re-login --------------------
