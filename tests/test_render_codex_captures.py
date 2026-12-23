@@ -301,3 +301,40 @@ def test_capture_draws_the_named_scene_alone_in_light_and_dark(root):
     assert [p.name for p in pictures] == ["relogin-submenu-dark.png", "relogin-submenu-light.png"]
     assert all(p.read_bytes().startswith(b"\x89PNG") for p in pictures)
     assert pictures[0].read_bytes() != pictures[1].read_bytes()
+
+
+@pytest.mark.parametrize("name", ["relogin-submenu", "codex-highlighted"])  # one of each of the two drawings
+def test_a_capture_that_cannot_be_written_ends_the_run_with_an_error(root, capsys, name):
+    pytest.importorskip("AppKit")
+    in_the_way = root / "new" / f"{name}-dark.png"
+    in_the_way.mkdir(parents=True)
+    _refused(["render", str(root / "new"), name])
+    assert in_the_way.is_dir()
+    assert capsys.readouterr().out == ""  # no path is named as a picture that was made
+
+
+@pytest.mark.parametrize("appearance", ["darkAqua", "aqua"])
+def test_the_relogin_capture_holds_the_text_of_every_row(tmp_path, monkeypatch, appearance):
+    pytest.importorskip("AppKit")
+    from AppKit import NSColor, NSForegroundColorAttributeName
+
+    from claude_swap import menubar_panel_view as pv
+
+    rows = captures.relogin_submenu()
+    real, path = pv.relogin_titles, tmp_path / "submenu.png"
+
+    def picture(unseen=()):
+        """The submenu with the text of these rows drawn in no colour: the same panel, without it."""
+        titles = [title.mutableCopy() for title in real(rows)]
+        for i in unseen:
+            titles[i].addAttribute_value_range_(
+                NSForegroundColorAttributeName, NSColor.clearColor(), (0, titles[i].length())
+            )
+        monkeypatch.setattr(pv, "relogin_titles", lambda _rows: titles)
+        captures.draw_submenu(rows, str(path), appearance)
+        return path.read_bytes()
+
+    whole = picture()
+    assert picture() == whole  # one drawing gives one picture, so a difference is the text's
+    for i in range(len(rows)):
+        assert picture(unseen=[i]) != whole, rows[i].account

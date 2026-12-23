@@ -1036,6 +1036,12 @@ def render_png(panels, path: str, appearance: str = "darkAqua", highlighted: boo
         container.cacheDisplayInRect_toBitmapImageRep_(container.bounds(), rep)
     finally:
         NSAppearance.setCurrentAppearance_(previous)
-    data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {})
-    data.writeToFile_atomically_(path, True)
+    write_png(rep, path)
     return (layout.width, total)
+
+
+def write_png(rep, path: str) -> None:
+    """Write a drawing to ``path``; OSError when it cannot be, which AppKit only answers with NO."""
+    data = rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {})
+    if data is None or not data.writeToFile_atomically_(path, True):
+        raise OSError(f"could not write {path}")

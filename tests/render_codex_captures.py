@@ -10,8 +10,9 @@ dark, to OUT_DIR; with scenes named (``SCENES``), those alone.
 OUT_DIR is
 ~/Code/cswap-captures/codex-block or a folder inside it, and nothing else:
 any other folder, or one that leads out of it through a symlink, is
-refused before anything is drawn. A fixed clock and example accounts, so
-two runs of one drawing give the same pictures.
+refused before anything is drawn. A picture that cannot be written ends the
+run with an error. A fixed clock and example accounts, so two runs of one
+drawing give the same pictures.
 """
 
 from __future__ import annotations
@@ -209,9 +210,8 @@ def draw_submenu(rows, path: str, appearance: str) -> None:
     layout and wording.
     """
     from AppKit import (
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath, NSBitmapImageFileTypePNG,
-        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSForegroundColorAttributeName, NSGraphicsContext,
-        NSMenu, NSMenuItem,
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath, NSBitmapImageRep,
+        NSCalibratedRGBColorSpace, NSColor, NSForegroundColorAttributeName, NSGraphicsContext, NSMenu, NSMenuItem,
     )
     from Foundation import NSMakeRect
 
@@ -276,7 +276,7 @@ def draw_submenu(rows, path: str, appearance: str) -> None:
     finally:
         NSGraphicsContext.restoreGraphicsState()
         NSAppearance.setCurrentAppearance_(previous)
-    rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
+    pv.write_png(rep, path)
 
 
 def codex(credits=2, alias=None, names_only=False, windows=None, reading=True):
@@ -363,10 +363,13 @@ def main(argv: list[str]) -> int:
     AppKit.NSApplication.sharedApplication()
     for path, name, appearance in jobs:
         build, highlighted = SCENES[name]
-        if name in SUBMENUS:
-            draw_submenu(build(), str(path), appearance)
-        else:
-            pv.render_png(build(), str(path), appearance, highlighted=highlighted)
+        try:
+            if name in SUBMENUS:
+                draw_submenu(build(), str(path), appearance)
+            else:
+                pv.render_png(build(), str(path), appearance, highlighted=highlighted)
+        except OSError as exc:
+            raise SystemExit(str(exc)) from exc
         print(path)
     return 0
 
