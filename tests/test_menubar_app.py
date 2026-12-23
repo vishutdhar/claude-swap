@@ -4137,20 +4137,27 @@ def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, re
 
 @pytest.mark.parametrize("num", ["work", "02"])
 def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, notes, monkeypatch, num):
-    # Such a slot has no row; a start for it says so and opens no window.
+    # Such a slot has no row; a start for it says so and opens no window. The
+    # worker runs once the start has returned, as on its own thread: the
+    # start's own guard is over by then, and what the worker lets out is lost.
     app.switcher.roster = {**app.switcher.roster, num: "a@example.com"}
-    monkeypatch.setattr(app._relogin, "_start_thread", lambda run: run())  # done when the start returns
+    workers = []
+    monkeypatch.setattr(app._relogin, "_start_thread", workers.append)
     assert app._relogin.start(num, "a@example.com", "") is True
+    workers.pop()()
     assert app._relogin.in_flight is False  # free at once
     assert relogins == []
 
-    _press_relogin(app, "2")  # and the next click works
+    _press_relogin(app, "2", wait=False)  # and the next click works
+    workers.pop()()
     assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+
+    refusal = ("claude-swap", "Could not open the re-login", f"'{num}' is not an account number. Nothing was started.")
+    assert notes == []  # the worker only stores it; the main thread shows it
     app.on_sync_tick(None)
+    assert notes == [refusal]
     app.on_sync_tick(None)
-    assert notes == [
-        ("claude-swap", "Could not open the re-login", f"'{num}' is not an account number. Nothing was started."),
-    ]
+    assert notes == [refusal]
 
 
 def test_a_failed_relogin_window_is_one_notification_under_its_own_title(app, relogins, notes, monkeypatch):
