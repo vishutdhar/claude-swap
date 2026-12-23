@@ -2851,6 +2851,46 @@ class ClaudeAccountSwitcher:
         account = data.get("accounts", {}).get(slot, {})
         return account.get("email", ""), account.get("organizationUuid", "") or ""
 
+    def live_login_signed_out(self, account_num: str) -> bool | None:
+        """Whether slot ``account_num`` is the account in use with no
+        credentials in the live login; ``None`` when that cannot be told.
+
+        What the account snapshot says of an active row whose sentinel is
+        ``USAGE_NO_CREDENTIALS``, for one slot and by the same two rules
+        (:meth:`_active_slot`, :meth:`_static_usage_sentinel`). For a caller
+        that acts on the answer now, so backups are read fresh. A snapshot
+        pass writes (it migrates an old roster, clears stale strikes and
+        stores poll plans); this writes nothing and fetches nothing.
+
+        ``None`` when the live login could not be read. A Keychain failure
+        that the login file covered counts as one: the file can be behind the
+        Keychain, so a token in it does not show that the account is signed
+        in. ``None`` too for a record without an organization key, which only
+        the migration can compare. Raises ConfigError when the roster or the
+        live config exists and cannot be read.
+        """
+        data = self._get_sequence_data() or {}
+        record = data.get("accounts", {}).get(str(account_num)) or {}
+        if "organizationUuid" not in record:
+            return None
+        identity = self._identity_triple_of(
+            self._read_json(self._get_claude_config_path(), strict=True)
+        )
+        if identity is None:
+            return False
+        slot, active = self._active_slot(data, identity[:2], cached=False)
+        if slot != str(account_num):
+            return False
+        if active is None:
+            active = self._read_active_credentials()
+        self._record_active_verdict(active)  # _static_usage_sentinel reads it
+        sentinel = self._static_usage_sentinel(
+            (account_num, record.get("email", ""), "", "", True, active.value or "", "")
+        )
+        if active.degraded or sentinel == USAGE_KEYCHAIN_UNAVAILABLE:
+            return None
+        return sentinel == USAGE_NO_CREDENTIALS
+
     def has_live_login(self) -> bool:
         """Whether ``~/.claude.json`` carries any live account identity."""
         return self._get_current_account() is not None

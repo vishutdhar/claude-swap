@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import signin
+from claude_swap import credentials, macos_keychain, signin
 from claude_swap.exceptions import (
     ConfigError,
     SignInError,
@@ -20,6 +20,8 @@ from claude_swap.exceptions import (
     ValidationError,
 )
 from claude_swap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
+from claude_swap.models import Platform
+from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 REQUIRE_CODE_INPUT = signin.require_code_input
@@ -525,6 +527,120 @@ def test_renewing_the_signed_out_live_account_brings_the_live_login_back(
     assert "Claude Code now uses the new login" in capsys.readouterr().out
     after = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
     assert after["1"].is_active and after["1"].usage.sentinel is None
+
+
+# -- is the account in use signed out? (what the menu's re-login asks first) --
+
+_EMPTIED = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+def _signed_out(s: ClaudeAccountSwitcher) -> dict[str, bool | None]:
+    """The answer for each slot."""
+    return {num: s.live_login_signed_out(num) for num in s._get_sequence_data()["accounts"]}
+
+
+def _snapshot_says(s: ClaudeAccountSwitcher) -> dict[str, bool]:
+    """The same from the account snapshot, whose verdict it must be."""
+    return {
+        a.number: a.is_active and a.usage.sentinel == USAGE_NO_CREDENTIALS
+        for a in s.accounts_snapshot(fetch=set()).accounts
+    }
+
+
+@pytest.mark.parametrize("live_login", [_EMPTIED, ""], ids=["both tokens emptied", "nothing stored"])
+def test_the_account_in_use_is_signed_out_while_its_live_login_is_blank(temp_home: Path, live_login):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live1"))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+    s._write_credentials(live_login)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": True, "2": False}
+
+    s._write_credentials(_creds("live-new"))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_the_signed_out_account_is_the_one_the_live_config_names(temp_home: Path):
+    """Another account is in use: its blank login says nothing of account 1."""
+    s = _switcher(temp_home, live=B, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": True}
+
+
+@pytest.mark.parametrize("live_login", [_EMPTIED, ""], ids=["both tokens emptied", "nothing stored"])
+def test_with_no_account_in_use_none_is_signed_out(temp_home: Path, live_login):
+    s = _switcher(temp_home, live=None, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_with_an_api_key_in_use_no_account_is_signed_out(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials("sk-ant-api03-key")  # the config still names account 1
+    assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
+def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    get_credentials_path().mkdir()  # a read that fails on every system
+    assert s.live_login_signed_out("1") is None
+    assert s.live_login_signed_out("2") is False  # not the account in use, whatever the login holds
+
+
+@pytest.mark.parametrize("in_the_file", [None, _creds("behind"), _EMPTIED], ids=["no file", "a login", "a blank one"])
+def test_a_keychain_that_does_not_answer_leaves_the_live_login_unknown(
+    temp_home: Path, monkeypatch, in_the_file
+):
+    """Claude Code writes its renewed logins to the Keychain alone there, so
+    a login in the file does not show that the account is signed in."""
+    def locked(*_args, **_kwargs):
+        raise macos_keychain.KeychainError("keychain is locked")
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.platform = Platform.MACOS
+    if in_the_file is not None:
+        get_credentials_path().write_text(in_the_file, encoding="utf-8")
+    monkeypatch.setattr(credentials, "_ACTIVE_READ_RETRY_DELAY", 0)
+    monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+    assert s.live_login_signed_out("1") is None
+    assert s.live_login_signed_out("2") is False
+
+
+def test_a_live_config_that_cannot_be_read_is_an_error_not_an_answer(temp_home: Path):
+    """Read as "no account in use", it would call a signed-out account fine."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    s._get_claude_config_path().write_text('{"oauthAccount": {', encoding="utf-8")
+    with pytest.raises(ConfigError, match="could not be parsed"):
+        s.live_login_signed_out("1")
+
+
+def test_asking_whether_the_account_in_use_is_signed_out_writes_nothing(
+    temp_home: Path, block_real_keychain
+):
+    """Not even what a snapshot pass writes. The roster is one that pass
+    rewrites: account 2 has no organisation key yet."""
+    def stored() -> tuple[dict, dict]:
+        files = {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in temp_home.rglob("*") if path.is_file()
+        }
+        return files, dict(block_real_keychain.data)
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    data = s._get_sequence_data()
+    del data["accounts"]["2"]["organizationUuid"]
+    s._write_json(s.sequence_file, data)
+
+    before = stored()
+    assert s.live_login_signed_out("1") is True
+    # An account whose record cannot be compared yet is neither one.
+    assert s.live_login_signed_out("2") is None
+    assert stored() == before
+    s.accounts_snapshot(fetch=set())
+    assert stored() != before  # the pass this read stands in for does write
 
 
 def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
