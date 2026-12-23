@@ -2857,25 +2857,33 @@ class ClaudeAccountSwitcher:
 
         True means that ``cswap login N`` for this slot is what brings the
         live login back, so the account in use is judged as that command
-        judges it (:meth:`_store_sign_in`): the one the live config names,
-        by address and organization, and by account id when both sides carry
-        one. Views go by the login itself first (:meth:`_active_slot`). That
-        is right for a login that holds a token; a blank one says nothing of
-        whose it is, and a slot whose stored login is the same blank text
-        would be taken for it. What counts as no credentials is the
-        snapshot's rule (:meth:`_static_usage_sentinel`).
+        judges it (:meth:`_store_sign_in`): the one the live config names, by
+        address and organization. Views go by the login itself first
+        (:meth:`_active_slot`). That is right for a login that holds a token;
+        a blank one says nothing of whose it is, and a slot whose stored
+        login is the same blank text would be taken for it. What counts as no
+        credentials is the snapshot's rule (:meth:`_static_usage_sentinel`):
+        no access token, whatever else the login holds.
+
+        False when the config names no account or another one, and when the
+        live login holds an access token or is an API key.
+
+        ``None`` in three cases. The slot's record has no organization key,
+        which only the migration can compare. The config names this address
+        and organization under another account id than the slot stores: that
+        command goes by the id the sign-in returns, and takes a sign-in
+        without one for the live account's, so nobody knows yet whether it
+        writes the live login. Or the live login could not be read. A
+        Keychain failure that the login file covered counts as one: the file
+        can be behind the Keychain, so a token in it does not show that the
+        account is signed in. In the first two cases, and for an account the
+        config does not name, the live login is not read at all.
 
         For a caller that acts on the answer now. A snapshot pass writes (it
         migrates an old roster, clears stale strikes and stores poll plans);
         this writes nothing to the store, the Keychain or the config, and
-        fetches nothing.
-
-        ``None`` when the live login could not be read. A Keychain failure
-        that the login file covered counts as one: the file can be behind the
-        Keychain, so a token in it does not show that the account is signed
-        in. ``None`` too for a record without an organization key, which only
-        the migration can compare. Raises ConfigError when the roster or the
-        live config exists and cannot be read.
+        fetches nothing. Raises ConfigError when the roster or the live
+        config exists and cannot be read.
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num)) or {}
@@ -2888,7 +2896,7 @@ class ClaudeAccountSwitcher:
             return False
         own_id = (record.get("uuid") or "").strip()
         if named[2] and own_id and named[2] != own_id:
-            return False
+            return None
         active = self._read_active_credentials()
         self._record_active_verdict(active)  # _static_usage_sentinel reads it
         sentinel = self._static_usage_sentinel(

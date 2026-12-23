@@ -614,15 +614,19 @@ def test_a_blank_live_login_is_the_named_accounts_whatever_its_text(temp_home: P
 
 
 @pytest.mark.parametrize("num, account", [("1", A), ("2", B)])
-@pytest.mark.parametrize(
-    "live", [A, (*A[:2], ""), (*A[:2], "u-a-other"), B, None],
-    ids=["account 1", "account 1 with no id", "its address under another id", "account 2", "no account"],
-)
+@pytest.mark.parametrize("live, answers", [
+    (A, {"1": True, "2": False}),
+    ((*A[:2], ""), {"1": True, "2": False}),
+    ((*A[:2], "u-a-other"), {"1": None, "2": False}),
+    (B, {"1": False, "2": True}),
+    (None, {"1": False, "2": False}),
+], ids=["account 1", "account 1 with no id", "its address under another id", "account 2", "no account"])
 def test_the_signed_out_account_is_the_one_whose_sign_in_writes_the_live_login(
-    temp_home: Path, live, num, account
+    temp_home: Path, live, answers, num, account
 ):
     """What the answer is for: only `cswap login N` for that account brings
-    the live login back, and for any other it leaves the live login blank."""
+    the live login back, and for any other it leaves the live login blank.
+    False runs the menu's helper and None does not, so each is pinned as it is."""
     s = _switcher(temp_home, live=live, stored=((1, A), (2, B)))
     s._write_credentials(_EMPTIED)
     answer = s.live_login_signed_out(num)
@@ -630,7 +634,23 @@ def test_the_signed_out_account_is_the_one_whose_sign_in_writes_the_live_login(
     _login(s, _sign_in(*account), num)
 
     assert s._read_account_credentials(num, account[0]) == _creds("new")
-    assert s._read_active_credentials().value == (_creds("new") if answer else _EMPTIED)
+    assert s._read_active_credentials().value == (_creds("new") if answers[num] else _EMPTIED)
+    assert answer is answers[num]
+
+
+def test_an_address_in_use_under_another_account_id_cannot_be_told(temp_home: Path):
+    """The sign-in is compared by the account id it returns, not by the one the
+    slot stores. One that returns none is taken for the live account's, so the
+    live login is written here and is not with the slot's own id (above)."""
+    s = _switcher(temp_home, live=(*A[:2], "u-a-other"), stored=((1, A), (2, B)))
+    s._write_credentials(_EMPTIED)
+    answer = s.live_login_signed_out("1")
+
+    _login(s, _sign_in(*A[:2], ""), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    assert answer is None
 
 
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
