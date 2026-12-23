@@ -642,15 +642,17 @@ def test_the_signed_out_account_is_the_one_whose_sign_in_writes_the_live_login(
     assert answer is answers[num]
 
 
-def test_a_slot_with_no_account_id_is_the_one_the_live_config_names(temp_home: Path):
+@pytest.mark.parametrize("returned_id", [A[2], ""], ids=["the sign-in returns the id", "the sign-in returns none"])
+def test_a_slot_with_no_account_id_is_the_one_the_live_config_names(temp_home: Path, returned_id):
     """The matrix above takes the id out of the config; here the slot has none.
     An id that one side alone carries rules nothing out, so the address and the
-    organization decide, as they do for the sign-in."""
+    organization decide, as they do for the sign-in. With no id from the sign-in
+    either, the live config is the only one that carries an id."""
     s = _switcher(temp_home, stored=((1, (*A[:2], "")), (2, B)))
     s._write_credentials(_EMPTIED)
     answer = s.live_login_signed_out("1")
 
-    _login(s, _sign_in(*A), "1")
+    _login(s, _sign_in(*A[:2], returned_id), "1")
 
     assert s._read_account_credentials("1", "a@example.com") == _creds("new")
     assert s._read_active_credentials().value == _creds("new")
