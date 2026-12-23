@@ -4015,6 +4015,22 @@ def test_a_failed_relogin_window_is_one_notification_under_its_own_title(app, re
     ]
 
 
+def test_two_failed_relogin_starts_before_a_tick_are_two_notifications(app, relogins, notes):
+    # Both rows are of accounts that left the store since the menu was drawn.
+    app.switcher.roster = {"1": "a@example.com"}
+    _press_relogin(app, "3")
+    _press_relogin(app, "2")
+    assert relogins == [] and notes == []
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "Could not open the re-login",
+         f"Account {num} was removed or moved since the menu was drawn. Nothing was started.")
+        for num in ("3", "2")
+    ]
+    app.on_sync_tick(None)
+    assert len(notes) == 2
+
+
 def test_a_second_relogin_click_is_dropped_while_the_first_window_opens(app, relogins, monkeypatch):
     release, opened = threading.Event(), []
     monkeypatch.setattr(

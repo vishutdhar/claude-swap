@@ -2457,6 +2457,18 @@ def test_a_launcher_hands_the_click_to_its_worker_and_fails_under_its_jobs_title
     assert launcher.start("3", "c@example.com") is True  # a later click works again
 
 
+def test_a_launcher_hands_over_every_failure_in_the_order_they_happened():
+    # Two starts can both fail before the main thread asks.
+    threads = _ManualThreads()
+    launcher = menubar.TerminalLauncher(
+        _Logger(), menubar.RELOGIN_JOB, lambda num: (False, f"no window for {num}"), threads,
+    )
+    for num in ("2", "3"):
+        assert launcher.start(num) is True
+        threads.run_all()
+    assert [launcher.take_error() for _ in range(3)] == ["no window for 2", "no window for 3", None]
+
+
 # --- which command renews an account ------------------------------------------------
 
 @pytest.fixture

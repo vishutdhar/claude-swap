@@ -1903,8 +1903,8 @@ class TerminalLauncher:
     rumps runs click handlers on the main thread, so writing the launcher
     script and waiting on ``open`` (up to OPEN_TIMEOUT) inline would stall
     every menu action and timer. Mirrors the refresh
-    worker: an in-flight flag drops repeat clicks, the worker only rebinds a
-    plain attribute, and the main-thread sync tick collects any failure with
+    worker: an in-flight flag drops repeat clicks, the worker only stores a
+    failure, and the main-thread sync tick collects every one with
     :meth:`take_error` to show it under ``job.open_failed``.
 
     ``open_fn`` runs on the worker with whatever the click gave
@@ -1919,7 +1919,7 @@ class TerminalLauncher:
             lambda target: threading.Thread(target=target, daemon=True).start()
         )
         self._lock = threading.Lock()
-        self._error: str | None = None
+        self._errors: list[str] = []  # in the order they happened, until the tick takes them
         self.in_flight = False
 
     def start(self, *args) -> bool:
@@ -1948,13 +1948,16 @@ class TerminalLauncher:
     def _fail(self, message: str) -> None:
         self._logger.warning("%s: %s", self.job.open_failed, message)
         with self._lock:
-            self._error = message
+            self._errors.append(message)
 
     def take_error(self) -> str | None:
-        """Return and clear the pending failure message (main thread)."""
+        """Return and clear the oldest pending failure message (main thread).
+
+        Two starts can both fail between two ticks: call it until it gives
+        None, so that each failure is told.
+        """
         with self._lock:
-            error, self._error = self._error, None
-        return error
+            return self._errors.pop(0) if self._errors else None
 
 
 class DashboardLauncher(TerminalLauncher):
@@ -2646,8 +2649,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             elif self._press_pending and not self._refreshing:
                 self._refresh_finished()  # its hop has not landed yet, or never will
             for launcher in (self._dashboard, self._relogin):
-                error = launcher.take_error()
-                if error:
+                while (error := launcher.take_error()) is not None:
                     rumps.notification("claude-swap", launcher.job.open_failed, error)
             self._refresh_health_row()
 
