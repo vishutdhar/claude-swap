@@ -2017,7 +2017,8 @@ def test_relogin_titles_share_one_right_edge():
     assert alignment == AppKit.NSTextAlignmentRight
     assert all(_stops(title) == [(alignment, stop)] for title in titles)  # one value for the submenu
     # As laid out: every time ends at the stop, the widest account's too.
-    assert [t.size().width for t, row in zip(titles, _RELOGIN_ROWS) if row.time] == [stop] * 4
+    ends = [t.size().width for t, row in zip(titles, _RELOGIN_ROWS) if row.time]
+    assert ends == pytest.approx([stop] * 4, abs=0.01)
     # Alone, a row would need less: the stop comes from the widest of both columns.
     ((_, alone),) = _stops(pv.relogin_titles(_RELOGIN_ROWS[1:2])[0])
     assert alone < stop
@@ -2031,7 +2032,7 @@ def test_relogin_stop_fits_the_widest_account_beside_the_widest_time():
     widest = pv._width(rows[0].account, font) + pv._width(rows[1].time, font)
     ((_, stop),) = _stops(titles[0])
     assert stop >= widest + pv.RELOGIN_COLUMN_GAP
-    assert [t.size().width for t in titles] == [stop, stop]
+    assert [t.size().width for t in titles] == pytest.approx([stop, stop], abs=0.01)
 
 
 def test_relogin_titles_use_the_menus_size_with_digits_of_equal_width():

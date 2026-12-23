@@ -19,7 +19,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap.json_output import USAGE_NO_CREDENTIALS
+from claude_swap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 REQUIRE_CODE_INPUT = signin.require_code_input
@@ -508,6 +508,11 @@ def test_renewing_the_signed_out_live_account_brings_the_live_login_back(
     s._write_credentials(live_login)
     before = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
     assert before["1"].is_active and before["1"].usage.sentinel == USAGE_NO_CREDENTIALS
+    with patch.object(s, "_entry_token_dead", return_value=True):
+        marked = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    # A dead mark on the slot does not hide it behind "re-login needed".
+    assert marked["1"].usage.sentinel == USAGE_NO_CREDENTIALS
+    assert marked["2"].usage.sentinel == USAGE_RELOGIN_REQUIRED
 
     _login(s, _sign_in(*A), "1")
 

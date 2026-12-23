@@ -25,7 +25,7 @@ The submenu has a row for each account that `cswap login` can renew, with the ti
 
 A click opens a Terminal window that runs `cswap login N` for that account. The window waits for Return at the end, after success too. If another account has taken the slot since the menu was drawn, or none is there, nothing starts and a notification says so.
 
-`relogin_helper` in `menubar_settings.json` can name a program of your own that renews an account when called as `<program> N`. It must be the absolute path of a file you may execute; a click then runs it in place of `cswap login N`. Two cases keep `cswap login N`: a path that is not usable (the log says why), and the account Claude Code is using while its login is signed out, because only `cswap login` also writes the login Claude Code uses. Write the setting while the menu bar is not running: a running one keeps its settings in memory and saves them over the file at the next change.
+`relogin_helper` in `menubar_settings.json` can name a program of your own that renews an account when called as `<program> N`. It must be the absolute path of a file you may execute; a click then runs it in place of `cswap login N`. Two cases keep `cswap login N`: a path that is not usable (the log says why), and the account in use while its live login is signed out, because only `cswap login` writes the live login as well as the saved one. Write the setting while the menu bar is not running: a running one keeps its settings in memory and saves them over the file at the next change.
 
 ## The wrapper app
 

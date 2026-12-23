@@ -2474,7 +2474,7 @@ def test_relogin_command_falls_back_and_says_why_the_helper_is_not_usable(launch
         ("renew-login", "not an absolute path"),
         ("~/renew-login", "not an absolute path"),
         (str(tmp_path / "missing"), "no such file"),
-        (str(tmp_path / "bad\0name"), "no such file"),
+        (f"{tmp_path}{os.sep}bad\0name", "no such file"),
         (str(tmp_path / "tools"), "not a regular file"),
     ]:
         assert menubar.relogin_command("2", helper, live_signed_out=False) == (_own_command(launched_as), reason)
