@@ -690,10 +690,13 @@ def test_the_signed_out_account_is_told_by_its_organization_too(temp_home: Path)
 
 @pytest.mark.parametrize("live, num, without, answer", [
     (A, "2", (), False),
+    (C, "1", (), False),
     (None, "1", (), False),
     ((*A[:2], "u-a-other"), "1", (), None),
     (A, "1", ("organizationUuid",), None),
-], ids=["another account", "no account", "its address under another id", "a record to migrate"])
+], ids=[
+    "another account", "an account with no slot", "no account", "its address under another id", "a record to migrate",
+])
 def test_the_live_login_is_read_only_when_it_decides(
     temp_home: Path, monkeypatch, live, num, without, answer
 ):
@@ -741,6 +744,19 @@ def test_a_live_config_that_cannot_be_read_is_an_error_not_an_answer(temp_home: 
     s._get_claude_config_path().write_text('{"oauthAccount": {', encoding="utf-8")
     with pytest.raises(ConfigError, match="could not be parsed"):
         s.live_login_signed_out("1")
+
+
+def test_a_record_to_migrate_is_judged_before_the_live_config_is_read(temp_home: Path):
+    """No config could settle such a record, so a config that cannot be read
+    is no error for it. For the complete record beside it, it is one."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    data = s._get_sequence_data()
+    del data["accounts"]["1"]["organizationUuid"]
+    s._write_json(s.sequence_file, data)
+    s._get_claude_config_path().write_text('{"oauthAccount": {', encoding="utf-8")
+    assert s.live_login_signed_out("1") is None
+    with pytest.raises(ConfigError, match="could not be parsed"):
+        s.live_login_signed_out("2")
 
 
 def test_asking_whether_the_account_in_use_is_signed_out_writes_nothing(
