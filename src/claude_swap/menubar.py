@@ -45,7 +45,7 @@ from claude_swap.fsutil import atomic_write_text
 from claude_swap.locking import FileLock
 from claude_swap.models import clean_alias_text, normalize_alias
 from claude_swap.printer import warning
-from claude_swap.json_output import DEAD_LOGIN_SENTINELS, USAGE_NO_CREDENTIALS
+from claude_swap.json_output import DEAD_LOGIN_SENTINELS
 from claude_swap.process_detection import is_pid_alive
 from claude_swap.switcher import (
     SENTINEL_NOTES,
@@ -1302,7 +1302,6 @@ EMPTY_SNAPSHOT: dict = {
     "holds": {},  # the rotation guard's holds (read_hold_marker); None when unreadable
     "dead_logins": frozenset(),  # numbers of the slots whose login is dead
     "api_keys": frozenset(),  # numbers of the slots that hold an API key
-    "signed_out_live": None,  # the live account's number while its login holds no token
 }
 
 
@@ -1364,13 +1363,6 @@ def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
         # By the slot's stored kind, which ``cswap login`` refuses by.
         "api_keys": frozenset(
             acc.number for acc in snap.accounts if getattr(acc, "kind", "oauth") == "api_key"
-        ),
-        "signed_out_live": next(
-            (
-                acc.number for acc in snap.accounts
-                if acc.is_active and acc.usage.sentinel == USAGE_NO_CREDENTIALS
-            ),
-            None,
         ),
     }
 
@@ -1567,16 +1559,20 @@ def relogin_helper_problem(path: str) -> str | None:
     return None
 
 
-def relogin_command(num: str, helper: str, *, live_signed_out: bool) -> tuple[list[str], str | None]:
+def relogin_command(
+    num: str, helper: str, *, live_signed_out: bool | None
+) -> tuple[list[str], str | None]:
     """Argv that renews account ``num``, and why a set ``helper`` is not the one that does.
 
     The tool's own ``cswap login N``, unless ``helper`` (the ``relogin_helper``
     setting) names a usable program, which is called as ``<program> N``. For
     the live account while it is signed out it is always the tool's own:
-    only that command writes the live login as well as the saved one.
+    only that command writes the live login as well as the saved one. The
+    same when ``live_signed_out`` is None, not known: the tool's command is
+    right for every account, the helper only for one known not to be that.
     """
     problem = None
-    if helper and not live_signed_out:
+    if helper and live_signed_out is False:
         problem = relogin_helper_problem(helper)
         if problem is None:
             return [helper, num], None
@@ -3487,14 +3483,16 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             who holds the slot: nothing starts for an account that left it. A
             rename follows its account to another slot; this does not, as the
             command names the slot and the person chose the row by its number.
-            The login itself checks who signed in; this menu writes nothing.
+            Which program runs is asked of the store as well, for the same
+            reason: a login is blanked just when a sign-in ends. The login
+            itself checks who signed in; this menu writes nothing.
             """
             roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
             if not self.switcher._holds_identity(roster.get(num) or {}, email, org):
                 return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
             helper = self.settings.relogin_helper
             cmd, problem = relogin_command(
-                num, helper, live_signed_out=self.snapshot.get("signed_out_live") == num
+                num, helper, live_signed_out=self._live_signed_out(num) if helper else None
             )
             if problem and (helper, problem) not in self._relogin_warned:
                 self._relogin_warned.add((helper, problem))
@@ -3502,6 +3500,18 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     "relogin_helper %r is not used (%s); running cswap login instead", helper, problem
                 )
             return open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+
+        def _live_signed_out(self, num):
+            """Whether account ``num`` is the one in use and signed out, as the
+            store has it now; None when that cannot be told."""
+            try:
+                return self.switcher.live_login_signed_out(num)
+            except Exception as e:
+                # The class alone: a message could quote what was read.
+                self.switcher._logger.debug(
+                    "The live login of account %s could not be read: %s", num, type(e).__name__
+                )
+                return None
 
         def on_refresh_creds(self, _sender):
             if self.switcher._get_current_account() is None:

@@ -2487,7 +2487,10 @@ def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(lau
     # Only the tool's own command writes the live login. The helper is not
     # looked at, so there is nothing to say about it either.
     for helper in (str(_helper(tmp_path / "my tools")), str(tmp_path / "missing"), ""):
-        assert menubar.relogin_command("2", helper, live_signed_out=True) == (_own_command(launched_as), None)
+        for signed_out in (True, None):  # None: not known, so it may be
+            assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (
+                _own_command(launched_as), None,
+            )
 
 
 def test_relogin_command_falls_back_and_says_why_the_helper_is_not_usable(launched_as, tmp_path: Path, monkeypatch):
@@ -2530,20 +2533,6 @@ def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
     assert menubar.relogin_command("2", helper, live_signed_out=False)[1] == "no such file"
     _helper(tmp_path / "tools")
     assert menubar.relogin_command("2", helper, live_signed_out=False) == ([helper, "2"], None)
-
-
-@pytest.mark.parametrize("active, sentinel, live", [
-    (True, "no credentials", "2"),
-    (True, "re-login needed", None),   # dead in its slot; the live login still holds a token
-    (True, None, None),
-    (False, "no credentials", None),   # signed out, but not the account in use
-])
-def test_adapt_snapshot_names_the_live_account_only_while_it_is_signed_out(active, sentinel, live):
-    other = _FakeAcct("1", "a@example.com", not active, _FakeEntry())
-    snap = menubar._adapt_snapshot(_FakeSnap([
-        other, _FakeAcct("2", "b@example.com", active, _FakeEntry(sentinel=sentinel)),
-    ]))
-    assert snap["signed_out_live"] == live
 
 
 def test_adapt_snapshot_records_each_accounts_organization():

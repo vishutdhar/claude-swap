@@ -50,6 +50,9 @@ class _FakeSwitcher:
 
     _holds_identity = staticmethod(ClaudeAccountSwitcher._holds_identity)  # the store's own rule
 
+    def live_login_signed_out(self, num):
+        return False
+
     def switch_to(self, num):
         self.switched.append(num)
 
@@ -3747,13 +3750,89 @@ def test_a_relogin_click_runs_the_helper_when_one_is_set(app, relogins, tmp_path
     ]
 
 
-def test_a_relogin_of_the_signed_out_live_account_is_the_tools_own(app, relogins, tmp_path):
-    # Read when the row is clicked, not when it was drawn: the account was
-    # signed out since.
-    app.settings.relogin_helper = str(_usable_helper(tmp_path))
-    app.snapshot = {**app.snapshot, "signed_out_live": "1"}
+_BLANK_LOGIN = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+def _full_login(tag):
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}", "expiresAt": 99999999999000,
+    }})
+
+
+def _live_login(switcher, email, login):
+    """``email`` is the account in use, with ``login`` in the live store."""
+    switcher._get_claude_config_path().write_text(
+        json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"u-{email}"}}), encoding="utf-8"
+    )
+    switcher._write_credentials(login)
+
+
+@pytest.mark.parametrize("drawn, at_the_click, runs_the_helper", [
+    # The menu shows a time; the sign-in ended since. Only the tool's own
+    # command brings a blank live login back.
+    (("a@example.com", _full_login("live")), ("a@example.com", _BLANK_LOGIN), False),
+    # It shows "needed", and the person has signed in again since,
+    (("a@example.com", _BLANK_LOGIN), ("a@example.com", _full_login("live")), True),
+    # or another account is in use by now: account 1's live login is no more.
+    (("a@example.com", _BLANK_LOGIN), ("b@example.com", _full_login("live")), True),
+], ids=["signed out since", "signed in since", "another account since"])
+def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
+    real_app, monkeypatch, tmp_path, drawn, at_the_click, runs_the_helper
+):
+    app, switcher = real_app
+    data = switcher._get_sequence_data()
+    data["sequence"] = [1, 2]
+    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+        data["accounts"][num] = {
+            "email": email, "uuid": f"u-{email}", "organizationUuid": "", "organizationName": "", "added": "t",
+        }
+        switcher._write_account_credentials(num, email, _full_login(num))
+    switcher._write_json(switcher.sequence_file, data)
+    program = str(_usable_helper(tmp_path))
+    app.settings.relogin_helper = program
+    opened = []
+    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here", lambda num, cmd, _folder: opened.append((num, cmd)) or (True, "ok")
+    )
+
+    _live_login(switcher, *drawn)
+    app.snapshot = menubar._adapt_snapshot(
+        switcher.accounts_snapshot(fetch=set()), marker_path=tmp_path / "no-marker"
+    )
+    app.rebuild_menu()
+    (row,) = [i for i in _relogin_items(app) if i.title().startswith("1  ")]
+    assert row.title().endswith("\tneeded") == (drawn[1] == _BLANK_LOGIN)  # what the menu still shows
+    _live_login(switcher, *at_the_click)
+
     _press_relogin(app, "1")
-    assert relogins == [("1", [*_OWN, "login", "1"], app.switcher.backup_dir)]
+    assert opened == [("1", [program, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
+
+
+def _live_login_unread(_num):
+    raise menubar.ClaudeSwitchError("~/.claude.json exists but could not be parsed")
+
+
+@pytest.mark.parametrize("answer", [lambda _num: None, _live_login_unread], ids=["cannot tell", "raises"])
+def test_a_relogin_click_that_cannot_read_the_live_login_is_the_tools_own(
+    app, relogins, notes, tmp_path, monkeypatch, caplog, answer
+):
+    # Its command is right for every account; the helper's only for one that
+    # is not the signed-out live one.
+    app.settings.relogin_helper = str(_usable_helper(tmp_path))
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", answer)
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    assert notes == [] and caplog.records == []  # nothing is wrong with the helper, or with the click
+
+
+def test_a_relogin_click_without_a_helper_leaves_the_live_login_unread(app, relogins, monkeypatch):
+    # There is nothing to choose, so the keychain is not asked.
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
+    _press_relogin(app, "1")
+    assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "1"]]
 
 
 def test_an_unusable_helper_is_named_in_the_log_once_for_each_reason(app, relogins, tmp_path, caplog):
@@ -3924,6 +4003,7 @@ def test_a_second_relogin_click_is_dropped_while_the_first_window_opens(app, rel
 def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, monkeypatch, tmp_path):
     # Drawing the submenu and the ticks read no roster, judge no helper and say nothing.
     monkeypatch.setattr(app.switcher, "_get_sequence_data", lambda: pytest.fail("the roster was read"))
+    monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
     monkeypatch.setattr(menubar, "relogin_helper_problem", lambda _path: pytest.fail("the helper was judged"))
     app.settings.relogin_helper = str(tmp_path / "missing")
     app.rebuild_menu()

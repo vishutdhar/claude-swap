@@ -580,6 +580,20 @@ def test_with_an_api_key_in_use_no_account_is_signed_out(temp_home: Path):
     assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
 
 
+def test_a_dead_or_blank_stored_login_is_not_a_signed_out_live_one(temp_home: Path):
+    """Account 1 is struck dead and account 2's stored login is blank, while
+    the live login still holds account 1's token."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live1"))
+    s._write_account_credentials("2", "b@example.com", _EMPTIED)
+    with patch.object(s, "_entry_token_dead", return_value=True):
+        rows = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+        assert (rows["1"].usage.sentinel, rows["2"].usage.sentinel) == (
+            USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS,
+        )
+        assert _signed_out(s) == _snapshot_says(s) == {"1": False, "2": False}
+
+
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     get_credentials_path().mkdir()  # a read that fails on every system
