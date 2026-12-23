@@ -3798,6 +3798,8 @@ def test_a_relogin_row_that_takes_no_spoken_text_loses_nothing_else(
     with caplog.at_level(logging.DEBUG, logger="claude-swap"):
         app.rebuild_menu()
     assert ("Re-login row 1 is made again" in caplog.messages) is bool(refused_twice)  # premise: the path
+    # Premise: row 1 did refuse its spoken text, and no other row did.
+    assert [m for m in caplog.messages if "no spoken text" in m] == ["Re-login row 1 has no spoken text of its own"]
     rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
     assert [i.title() for i in rows] == [shown, "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]
     assert _spoken_relogin_rows(app)[1:] == _SPOKEN_RELOGIN_ROWS[1:]
