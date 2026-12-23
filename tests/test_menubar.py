@@ -1079,6 +1079,27 @@ def test_relogin_rows_leave_out_what_cannot_be_signed_in_again():
     assert [r.num for r in rows] == ["1", "5"]
 
 
+_NOT_SLOT_NUMBERS = ["work", "", "-2", "2.0", " 2", "2\n", "\u0662", "\u00b2"]  # the last two: digits, not ASCII
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_relogin_rows_leave_out_a_slot_whose_number_is_not_digits(num):
+    # A roster edited by hand: ``cswap login work`` would look for an alias.
+    assert [r.num for r in _relogin_rows(_login_row(num, 3 * _DAY), _login_row("2", 4 * _DAY))] == ["2"]
+    assert _relogin_rows(_login_row(num, sentinel="no credentials")) == []
+
+
+def test_a_relogin_rows_account_text_is_one_line():
+    # The tool's own rename drops these; a roster edited by hand can hold
+    # them, and the row's one tab is the one before its time.
+    alias, email = "Mon\tday\r\n\x1b\u2028work", "fri\n@example.com"
+    (row,) = _relogin_rows(_login_row("4", 20 * _DAY, alias=alias, email=email), names_only=False)
+    assert row.account == "4  Mon day work  (fri @example.com)"
+    assert row.spoken == "4  Mon day work  (fri @example.com), re-login in 20d 0h"
+    assert row.email == email  # what the click compares with the store
+    assert menubar.account_identity(email, alias) == f"{alias}  ({email})"  # the rest of the menu is as it was
+
+
 def test_relogin_rows_of_no_account_are_none():
     assert _relogin_rows() == []
     assert _relogin_rows(_login_row("1", kind="api_key")) == []
@@ -2523,6 +2544,14 @@ def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(lau
             assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (
                 _own_command(launched_as), None,
             )
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_no_relogin_command_is_built_for_a_number_that_is_not_digits(launched_as, tmp_path: Path, num):
+    for helper in ("", str(_helper(tmp_path / "my tools"))):
+        for signed_out in (True, False, None):
+            with pytest.raises(ValueError, match="is not an account number. Nothing was started."):
+                menubar.relogin_command(num, helper, live_signed_out=signed_out)
 
 
 def test_relogin_command_falls_back_and_says_why_the_helper_is_not_usable(launched_as, tmp_path: Path, monkeypatch):

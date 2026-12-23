@@ -3996,6 +3996,20 @@ def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, re
     assert notes == [("claude-swap", "Could not open the re-login", "sequence.json exists but could not be parsed")]
 
 
+def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, notes):
+    # Such a slot has no row; a start for it says so and opens no window.
+    app.switcher.roster = {"work": "a@example.com"}
+    app._relogin.start("work", "a@example.com", "")
+    deadline = time.monotonic() + 5
+    while app._relogin.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    app.on_sync_tick(None)
+    assert relogins == []
+    assert notes == [
+        ("claude-swap", "Could not open the re-login", "'work' is not an account number. Nothing was started."),
+    ]
+
+
 def test_a_failed_relogin_window_is_one_notification_under_its_own_title(app, relogins, notes, monkeypatch):
     monkeypatch.setattr(menubar, "open_relogin_from_here", lambda *_a: (False, "Terminal said no"))
     monkeypatch.setattr(menubar, "_open_dashboard_from_here", lambda _folder: (False, "nor to this"))

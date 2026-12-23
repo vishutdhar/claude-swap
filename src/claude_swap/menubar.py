@@ -1383,6 +1383,17 @@ class ReloginRow:
     divider_before: bool = False  # the first row that is not due, after one that is
 
 
+# What would break a name out of its line, or take the row's one tab: the
+# control characters, the tab and the line breaks among them, and Unicode's
+# own two line breaks.
+_LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def _is_ascii_digits(text: str) -> bool:
+    """Plain ASCII digits; ``str.isdigit`` alone takes other scripts' digits too."""
+    return text.isascii() and text.isdigit()
+
+
 def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
     """The accounts that can be signed in again, the most urgent first.
 
@@ -1391,14 +1402,17 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     number settles a tie. ``due`` is the judgement of the note under an
     account's panel (``oauth.login_time_left``), so the divider and the notes
     agree. The two kinds ``cswap login`` refuses are left out: an API key, and
-    an account added from a token that has only a placeholder address.
+    an account added from a token that has only a placeholder address. So is a
+    slot of a roster edited by hand that is no number (``relogin_command``).
+    A stored name is shown on one line, whatever it holds.
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
     orgs = snap.get("orgs") or {}
     keyed = []
     for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
-        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+        number = str(num)
+        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_ascii_digits(number):
             continue
         expires_at = extra[0] if extra else None
         left = None if expires_at is None else expires_at - now
@@ -1411,8 +1425,8 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
             note = f"re-login in {time_text}"
             due = oauth.login_time_left(expires_at, False, now) is not None
             urgency = (1, left)
-        number = str(num)
-        account = f"{number}  {account_identity(email, alias, names_only=names_only)}"
+        name = _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
+        account = f"{number}  {name}"
         row = ReloginRow(
             num=number, email=email, org=orgs.get(num), account=account, time=time_text,
             spoken=f"{account}, {note}" if note else account, due=due,
@@ -1570,7 +1584,13 @@ def relogin_command(
     only that command writes the live login as well as the saved one. The
     same when ``live_signed_out`` is None, not known: the tool's command is
     right for every account, the helper only for one known not to be that.
+
+    Raises ValueError for a ``num`` that is not plain digits: ``cswap login``
+    would read a word there as an alias or an address, and so sign in some
+    other account. The launcher shows the message, as it does any failure.
     """
+    if not _is_ascii_digits(num):
+        raise ValueError(f"{num!r} is not an account number. Nothing was started.")
     problem = None
     if helper and live_signed_out is False:
         problem = relogin_helper_problem(helper)
@@ -1746,7 +1766,7 @@ def _launcher_pid(name: str) -> int | None:
     segment, _, middle = name[len(prefix):-len(DASHBOARD_SCRIPT_SUFFIX)].partition(".")
     if not middle or "." in middle:
         return None
-    if not (segment.isascii() and segment.isdigit()):
+    if not _is_ascii_digits(segment):
         return None
     pid = int(segment)
     return pid if pid <= PID_MAX else None
