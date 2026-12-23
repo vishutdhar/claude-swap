@@ -45,7 +45,7 @@ A row has two parts on one line:
     ──────────────────────────
     2  Wed             20d 15h
     4  Fri             22d 10h
-    3  Thu             25d  4h
+    3  Thu              25d 4h
 
 1. **Left: the account**, as the account rows and panels name it: the slot number, then `account_identity(email, alias, names_only=<the setting>)`. With "Show names only" on, an alias stands alone; off, the address follows in parentheses.
 2. **Right: the time left**, right-aligned, so that all rows share one right edge, in digits of equal width:
@@ -53,7 +53,7 @@ A row has two parts on one line:
    - a time that has passed, or a dead login: `needed` (the panel's own word for that state);
    - no time known and the login not dead: nothing.
 3. **Order: the most urgent first.** Dead logins and passed times, then known times ascending, then rows with no time; equal rows by slot number.
-4. **One divider** separates the rows that are due (dead, passed, or within `oauth.LOGIN_DUE_WITHIN_S`) from the rest, and only when both groups have a row. It carries the same fact as the note in the panel, so the two always agree.
+4. **One divider** separates the rows that are due (dead, passed, or within `oauth.LOGIN_DUE_WITHIN_S`) from the rest, and only when both groups have a row. A row is due exactly when its panel carries a re-login note or a dead login's note (for a blanked login the panel's words are "no credentials" and the row's are `needed`).
 5. **Colour: the system's own.** The account in the menu's text colour. The time of a due row in the same colour, the time of any other row in the secondary colour. No red: red stays the panel's sign for a dead login.
 6. A row is a plain menu item with the system's highlight and no custom view. The right column is made with the text of the item itself (an attributed title with a right-aligned stop), not with a picture.
 7. **Spoken text:** the account as above, then "re-login in <time>", "re-login needed", or nothing: the panel's own words.
@@ -67,7 +67,7 @@ A click on a row starts that account's re-login in a new Terminal window.
 1. **The command.** By default the tool's own: `<this install's cswap> login N`, found the way the dashboard's command is found (the launching console script, absolute; never a name left to PATH).
 2. **An own helper.** The setting `relogin_helper` (new, section 3.5) may name a program that renews one account when called as `<program> N`. When it is set and usable, a click runs it in place of the tool's command, with one exception:
 3. **The live account when it is signed out** (the row is the active one and its reading is "no credentials") always gets the tool's own command. Only that command writes the live login, so only it brings a signed-out session back; a helper that renews saved logins cannot.
-4. Before anything starts the account must still be in the roster under that number and address (the row was built at the last rebuild). If it is not, nothing starts, and the next tick says so in a notification.
+4. Before anything starts the account must still be in the roster under that number, address and organisation (the row was built at the last rebuild; the rename item pins the same three). If it is not, nothing starts, and the next tick says so in a notification.
 5. A click while an earlier click's window is still being opened is dropped, as the dashboard's is. A second re-login while one runs is not prevented by the menu: an own helper refuses it itself, and the tool's command stores nothing when the login it reads back is not the account's.
 
 ### 3.4 The Terminal window
@@ -79,7 +79,7 @@ For a re-login the one-use script:
 1. removes itself first and pins the same five environment names, as the dashboard's does;
 2. prints one line that says what the window is for: `cswap: re-login of account N`;
 3. runs the command;
-4. then ALWAYS waits for Return ("Press Return to close this window."), also after success, so that the result stays readable whatever the Terminal profile does with a finished window; after a failure it first prints `cswap: the re-login exited with status S.`
+4. then waits for Return ("Press Return to close this window.") after every exit of the command, success included, so that the result stays readable whatever the Terminal profile does with a finished window; after a failure it first prints `cswap: the re-login exited with status S.` Only an interrupt that ends the shell itself ends the window without the wait.
 5. Its file name has its own prefix, and the sweep of stale scripts knows both prefixes. Names of any other form are still left alone.
 
 A failure to open the window becomes a notification on the next tick, titled "Could not open the re-login", as the dashboard's failure does under its own title.
