@@ -607,6 +607,44 @@ class TestSnapshotSource:
         assert usage.sentinel == USAGE_RELOGIN_REQUIRED
         assert usage.fetched_at == 100.0
 
+    # The other way round: the read that first reports the dead login had no
+    # reading of its own (the slot's stored one was gone), and the older
+    # reading was carried over it, verdict included.
+
+    @pytest.mark.parametrize("shown", [None, USAGE_TOKEN_EXPIRED])
+    @pytest.mark.parametrize("dead", [USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS])
+    def test_a_dead_login_with_no_reading_is_not_hidden_by_an_older_reading(
+        self, tmp_path, dead, shown
+    ):
+        older = make_account(
+            1, active=True, entry=make_usage_at(100.0, pct=10.0, sentinel=shown)
+        )
+        verdict = make_account(1, active=True, entry=UsageEntry(sentinel=dead))
+        fake, source = self._source(tmp_path, [older])
+
+        source.take()
+        fake._accounts = [verdict]
+        for _ in range(2):  # and the next pass does not bring it back
+            usage = source.take(store_only=True).accounts[0].usage
+            assert usage.sentinel == dead
+            assert (usage.fetched_at, usage.last_good) == (None, None)
+
+    @pytest.mark.parametrize("dead", [USAGE_RELOGIN_REQUIRED, USAGE_NO_CREDENTIALS])
+    def test_a_late_dead_verdict_gives_way_to_a_newer_reading(self, tmp_path, dead):
+        newer = make_account(1, active=True, entry=make_usage_at(200.0, pct=80.0))
+        late = make_account(
+            1, active=True, entry=make_usage_at(100.0, pct=10.0, sentinel=dead)
+        )
+        fake, source = self._source(tmp_path, [newer])
+
+        source.take()
+        fake._accounts = [late]
+        usage = source.take(store_only=True).accounts[0].usage
+
+        assert usage.sentinel is None
+        assert usage.fetched_at == 200.0
+        assert usage.last_good["five_hour"]["pct"] == 80.0
+
     def test_expired_sentinel_still_rides_a_read_with_no_reading(self, tmp_path):
         # Token expired is not a dead login: it retries on its own and is
         # held until a newer reading lands, as before.

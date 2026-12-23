@@ -101,6 +101,15 @@ class SnapshotSource:
         if prev_fetched is not None and (fetched is None or fetched < prev_fetched):
             # The read is behind the one already shown (a late worker, or a
             # read with no reading at all): keep showing the newer reading.
+            if (
+                fetched is None
+                and acc.usage.sentinel in DEAD_LOGIN_SENTINELS
+                and acc.usage.sentinel != prev.usage.sentinel
+            ):
+                # Except over a dead login that was not shown yet. A read
+                # with no time of its own is not behind, and the user must
+                # act on it. A dead login shown before keeps its reading.
+                return acc
             carried = _with_current_age(prev.usage, taken_at)
             if (
                 prev.usage.sentinel in DEAD_LOGIN_SENTINELS
