@@ -3634,12 +3634,26 @@ def test_relogin_submenu_lists_the_accounts_with_their_times(app):
 
 
 def test_relogin_times_are_counted_when_the_menu_is_built(app, monkeypatch):
-    # The other tests replace the moment, so what the menu passes is pinned here.
-    counted_at = []
-    monkeypatch.setattr(menubar, "relogin_rows", lambda _snap, *, names_only, now: counted_at.append(now) or [])
+    # The other tests replace the moment, so what the menu passes is pinned
+    # here. The menu is drawn again an hour after its last reading: a time left
+    # that is counted from the reading would be an hour too long.
+    monkeypatch.setattr(menubar, "_adapt_snapshot", lambda raw: raw)
+    app._snapshot_source = _Source(_relogin_snap())
+    read_at = time.time() - 3600
+    with monkeypatch.context() as an_hour_ago:
+        an_hour_ago.setattr(time, "time", lambda: read_at)
+        app.refresh_async()
+        _wait_idle(app)
+    assert app._snapshot_at == read_at  # premise: the reading carries its own time
+    handed = []
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now: handed.append(([a[0] for a in snap["accounts"]], now)) or [],
+    )
     before = time.time()
     app.rebuild_menu()
-    (moment,) = counted_at
+    ((accounts, moment),) = handed
+    assert accounts == ["1", "2", "3"]
     assert before <= moment <= time.time()
 
 
