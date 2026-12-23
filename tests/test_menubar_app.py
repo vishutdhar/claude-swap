@@ -3690,9 +3690,9 @@ def _spoken_relogin_rows(app):
     return [i.accessibilityTitle() for i in _relogin_items(app) if not i.isSeparatorItem()]
 
 
-def _give_titles_that_are_none(monkeypatch, indices):
-    """The rows at ``indices`` get an object for a title: AppKit raises on it,
-    as it would on a title it cannot use."""
+def _give_unusable_titles(monkeypatch, indices):
+    """The rows at ``indices`` get an object that is no title: AppKit raises on
+    it, as it would on a title it cannot use."""
     real = pv.relogin_titles
     monkeypatch.setattr(
         pv, "relogin_titles", lambda rows: [object() if i in indices else t for i, t in enumerate(real(rows))]
@@ -3705,7 +3705,7 @@ def _give_titles_that_are_none(monkeypatch, indices):
     ({0, 1, 2}, ["1  Mon  (a@example.com)  6d 14h", "2  b@example.com  20d 14h", "3  Wed  (c@example.com)"]),
 ])
 def test_a_relogin_row_whose_title_is_refused_keeps_its_plain_one(app, monkeypatch, refused, shown):
-    _give_titles_that_are_none(monkeypatch, refused)
+    _give_unusable_titles(monkeypatch, refused)
     app.snapshot = _relogin_snap()
     app.rebuild_menu()
     rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
@@ -3780,7 +3780,7 @@ def test_a_relogin_row_that_takes_no_spoken_text_loses_nothing_else(
     app, relogins, monkeypatch, stubborn, caplog, no_titles, refused_twice, shown
 ):
     stubborn(title=refused_twice, spoken=_SPOKEN_RELOGIN_ROWS[:1])
-    _give_titles_that_are_none(monkeypatch, no_titles)
+    _give_unusable_titles(monkeypatch, no_titles)
     with caplog.at_level(logging.DEBUG, logger="claude-swap"):
         app.rebuild_menu()
     assert ("Re-login row 1 is made again" in caplog.messages) is bool(refused_twice)  # premise: the path
