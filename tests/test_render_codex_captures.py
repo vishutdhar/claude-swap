@@ -314,7 +314,7 @@ def test_a_capture_that_cannot_be_written_ends_the_run_with_an_error(root, capsy
 
 
 @pytest.mark.parametrize("appearance", ["darkAqua", "aqua"])
-def test_the_relogin_capture_holds_the_text_of_every_row(tmp_path, monkeypatch, appearance):
+def test_the_relogin_capture_holds_the_account_and_the_time_of_every_row(tmp_path, monkeypatch, appearance):
     pytest.importorskip("AppKit")
     from AppKit import NSColor, NSForegroundColorAttributeName
 
@@ -323,12 +323,13 @@ def test_the_relogin_capture_holds_the_text_of_every_row(tmp_path, monkeypatch, 
     rows = captures.relogin_submenu()
     real, path = pv.relogin_titles, tmp_path / "submenu.png"
 
-    def picture(unseen=()):
-        """The submenu with the text of these rows drawn in no colour: the same panel, without it."""
+    def picture(row=None, unseen=None):
+        """The submenu with this part of one row's text drawn in no colour: the same panel, without it."""
         titles = [title.mutableCopy() for title in real(rows)]
-        for i in unseen:
-            titles[i].addAttribute_value_range_(
-                NSForegroundColorAttributeName, NSColor.clearColor(), (0, titles[i].length())
+        if row is not None:
+            start, end, _step = unseen.indices(titles[row].length())
+            titles[row].addAttribute_value_range_(
+                NSForegroundColorAttributeName, NSColor.clearColor(), (start, end - start)
             )
         monkeypatch.setattr(pv, "relogin_titles", lambda _rows: titles)
         captures.draw_submenu(rows, str(path), appearance)
@@ -336,5 +337,9 @@ def test_the_relogin_capture_holds_the_text_of_every_row(tmp_path, monkeypatch, 
 
     whole = picture()
     assert picture() == whole  # one drawing gives one picture, so a difference is the text's
-    for i in range(len(rows)):
-        assert picture(unseen=[i]) != whole, rows[i].account
+    assert [bool(row.time) for row in rows] == [True] * 5 + [False]
+    for i, row in enumerate(rows):
+        columns = len(row.account)  # where the left one ends
+        assert picture(i, slice(columns)) != whole, f"the account of {row.account}"
+        if row.time:
+            assert picture(i, slice(columns, None)) != whole, f"the time of {row.account}"
