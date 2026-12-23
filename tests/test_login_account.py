@@ -19,6 +19,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
+from claude_swap.json_output import USAGE_NO_CREDENTIALS
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 REQUIRE_CODE_INPUT = signin.require_code_input
@@ -489,6 +490,36 @@ def test_renewing_the_live_account_really_replaces_the_live_credential(
     assert live["oauthAccount"]["emailAddress"] == "a@example.com"
     assert live["numStartups"] == 7
     assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+@pytest.mark.parametrize(
+    "live_login",
+    [json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}}), ""],
+    ids=["both tokens emptied", "nothing stored"],
+)
+def test_renewing_the_signed_out_live_account_brings_the_live_login_back(
+    temp_home: Path, capsys, live_login
+):
+    """A refused refresh empties the live login and leaves the account's name
+    in the live config. The menu then reads the account as the one in use with
+    no credentials, and sends its re-login here: the new login must reach the
+    live store as well as the slot."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(live_login)
+    before = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    assert before["1"].is_active and before["1"].usage.sentinel == USAGE_NO_CREDENTIALS
+
+    _login(s, _sign_in(*A), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "a@example.com"
+    assert s._get_sequence_data()["activeAccountNumber"] == 1
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert "Claude Code now uses the new login" in capsys.readouterr().out
+    after = {a.number: a for a in s.accounts_snapshot(fetch=set()).accounts}
+    assert after["1"].is_active and after["1"].usage.sentinel is None
 
 
 def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
