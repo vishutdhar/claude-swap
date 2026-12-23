@@ -307,6 +307,8 @@ Shows every account's 5h / 7d / per-model / spend usage as bars in the menu itse
 
 Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, off, or stopped (click to restart) and when usage was last refreshed. If a launchd agent already rotates accounts for you, set `external_rotation_label` to its label (and optionally `external_rotation_summary` to a short description) in `menubar_settings.json`: while `~/Library/LaunchAgents/<label>.plist` exists, the menu bar never runs its own engine, leaves out that first row, and *Settings* shows a *Rotation:* line in place of the auto-switch items; `cswap menubar` names the agent where it would say auto-switch is on, for example `auto-switch: external (Rotation: daemon, switches at 100%)`.
 
+*Re-login account* shows how long each account's sign-in still lasts, the most urgent first; a click runs `cswap login` for that account in a new Terminal window. To have a click run a program of your own instead, called as `<program> N` with the account's number, set `relogin_helper` to its absolute path in `menubar_settings.json` while the menu bar is not running ([details](docs/menubar.md#re-login-account)).
+
 ```bash
 cswap menubar --service-status      # running? pid? starts at login? auto-switch on?
 cswap menubar --auto-switch         # turn auto-switch on (--no-auto-switch: off)

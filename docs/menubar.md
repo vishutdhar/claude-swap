@@ -19,6 +19,14 @@ Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap aut
 
 Open Claude Code sessions can pause after a switch until you answer Claude Code's account prompt; [Running alongside Claude Code](auto-switch.md#running-alongside-claude-code) has the setting that lets them carry on.
 
+## Re-login account
+
+The submenu has a row for each account that `cswap login` can renew, with the time its sign-in still lasts. The most urgent comes first, and a divider separates the accounts that are due (the sign-in is over, or ends within seven days) from the rest. The times are as old as the last refresh before you opened the menu. An API key and an account added from a token without an address of its own have no sign-in and are left out.
+
+A click opens a Terminal window that runs `cswap login N` for that account. The window waits for Return at the end, after success too. If another account has taken the slot since the menu was drawn, or none is there, nothing starts and a notification says so.
+
+`relogin_helper` in `menubar_settings.json` can name a program of your own that renews an account when called as `<program> N`. It must be the absolute path of a file you may execute; a click then runs it in place of `cswap login N`. Two cases keep `cswap login N`: a path that is not usable (the log says why), and the account Claude Code is using while its login is signed out, because only `cswap login` also writes the login Claude Code uses. Write the setting while the menu bar is not running: a running one keeps its settings in memory and saves them over the file at the next change.
+
 ## The wrapper app
 
 `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.

@@ -3603,6 +3603,13 @@ def test_relogin_submenu_follows_show_names_only(app):
     assert rows[0].accessibilityTitle() == "1  Mon, re-login in 6d 14h"
 
 
+def test_the_relogin_helper_setting_survives_a_save_by_the_app(rotation):
+    app = rotation(relogin_helper="/opt/my tools/renew-login", show_names_only=False)
+    app.on_toggle_names_only(None)
+    saved = json.loads(rotation.settings_file.read_text(encoding="utf-8"))
+    assert (saved["relogin_helper"], saved["show_names_only"]) == ("/opt/my tools/renew-login", True)
+
+
 def test_relogin_titles_come_from_the_one_builder(app, monkeypatch):
     # The capture script draws what this builder makes; the menu must hold it.
     made = []

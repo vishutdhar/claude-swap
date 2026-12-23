@@ -135,6 +135,9 @@ class MenuBarSettings:
     # While its plist is installed the menu bar never runs its own engine.
     external_rotation_label: str = ""  # the daemon's launchd label; empty is none
     external_rotation_summary: str = ""  # what it does, for the Settings menu (display only)
+    # A program that renews one account when called as ``<program> N``: an
+    # absolute path (``relogin_command``). Empty runs ``cswap login N``.
+    relogin_helper: str = ""
 
     @classmethod
     def load(cls, path: Path) -> "MenuBarSettings":

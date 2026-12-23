@@ -833,7 +833,7 @@ class TestCLI:
 
     def test_the_command_line_save_keeps_every_menu_bar_setting(self, monkeypatch, tmp_path):
         # cswap menubar --auto-switch loads and saves menubar_settings.json
-        # through the menu bar's dataclass: the fork's seven keys ride along
+        # through the menu bar's dataclass: the fork's eight keys ride along
         # with their values, and on POSIX the file stays owner-only.
         path = self._menubar_settings(monkeypatch, tmp_path)
         fork_keys = {
@@ -844,6 +844,7 @@ class TestCLI:
             "codex_alias": "Review",
             "external_rotation_label": "com.example.rotate",
             "external_rotation_summary": "cswap auto at 99.9%",
+            "relogin_helper": "/opt/my tools/renew-login",
         }
         path.write_text(json.dumps({"auto_switch_enabled": False, **fork_keys}))
 

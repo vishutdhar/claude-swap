@@ -3393,6 +3393,27 @@ def test_settings_ignore_wrong_type_external_rotation_keys(tmp_path: Path):
     assert s.auto_switch_enabled is True  # a valid neighbour is kept
 
 
+def test_settings_relogin_helper_is_empty_by_default_and_kept_as_written(tmp_path: Path):
+    path = tmp_path / "menubar_settings.json"
+    assert menubar.MenuBarSettings().relogin_helper == ""
+    menubar.MenuBarSettings().save(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["relogin_helper"] == ""
+    # Kept whatever it holds: what is usable is decided at a click, and a save
+    # must not lose a program that is away for the moment.
+    path.write_text(json.dumps({"relogin_helper": "/opt/my tools/renew-login"}), encoding="utf-8")
+    menubar.MenuBarSettings.load(path).save(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["relogin_helper"] == "/opt/my tools/renew-login"
+
+
+@pytest.mark.parametrize("value", [["/opt/renew-login"], 7, None, True, {"path": "/opt/renew-login"}])
+def test_settings_relogin_helper_of_the_wrong_type_is_empty(tmp_path: Path, value):
+    path = tmp_path / "menubar_settings.json"
+    path.write_text(json.dumps({"relogin_helper": value, "show_names_only": True}), encoding="utf-8")
+    s = menubar.MenuBarSettings.load(path)
+    assert s.relogin_helper == ""
+    assert s.show_names_only is True  # a valid neighbour is kept
+
+
 @pytest.mark.parametrize("label", [
     "com.example.rotate",
     "com.example.cswap-rotate",
