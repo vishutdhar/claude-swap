@@ -2449,6 +2449,7 @@ def test_sweep_takes_only_a_name_of_the_launchers_own_form(tmp_path: Path, monke
         f"{prefix}4242.command",           # no middle part
         f"{prefix}4242..command",          # an empty one
         f"{prefix}4242.my.notes.command",  # one with a dot
+        f"{prefix}04242.x.command",        # a pid as no launcher writes it
     ]
     for name in malformed:
         (tmp_path / name).write_text("mine\n")

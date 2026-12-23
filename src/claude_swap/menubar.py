@@ -1768,8 +1768,9 @@ def _launcher_pid(name: str) -> int | None:
 
     A launcher's name is the prefix of a job, the pid, a dot, mkstemp's
     random part, which holds no dot, and the suffix. A name that differs in
-    any of it is someone's own file. Only plain ASCII digits up to PID_MAX
-    count; anything else is not a pid this sweep can reason about.
+    any of it is someone's own file. Only plain ASCII digits with no leading
+    zero, as the launcher writes its pid, and up to PID_MAX count; anything
+    else is not a pid this sweep can reason about.
     """
     prefix = next((job.prefix for job in TERMINAL_JOBS if name.startswith(job.prefix)), None)
     if prefix is None or not name.endswith(DASHBOARD_SCRIPT_SUFFIX):
@@ -1777,7 +1778,7 @@ def _launcher_pid(name: str) -> int | None:
     segment, _, middle = name[len(prefix):-len(DASHBOARD_SCRIPT_SUFFIX)].partition(".")
     if not middle or "." in middle:
         return None
-    if not _is_ascii_digits(segment):
+    if not _is_ascii_digits(segment) or segment.startswith("0"):
         return None
     pid = int(segment)
     return pid if pid <= PID_MAX else None
