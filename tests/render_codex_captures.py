@@ -1,11 +1,12 @@
-"""Render the Codex block captures for a check by eye. Not a test.
+"""Render the menu bar captures for a check by eye. Not a test.
 
-    .venv/bin/python tests/render_codex_captures.py [OUT_DIR]
+    .venv/bin/python tests/render_codex_captures.py [OUT_DIR [SCENE ...]]
 
 Writes the dropdown (four accounts, then the Codex block), the Codex
-header states, the accounts' limit-resets (UR) pills and four account
+header states, the accounts' limit-resets (UR) pills, four account
 states (a guard hold beside a pause, a confirmed quota rejection, a login
-due within a week, a dead login), each in light and dark, to OUT_DIR.
+due within a week, a dead login) and the Re-login submenu, each in light and
+dark, to OUT_DIR; with scenes named (``SCENES``), those alone.
 OUT_DIR is
 ~/Code/cswap-captures/codex-block or a folder inside it, and nothing else:
 any other folder, or one that leads out of it through a symlink, is
@@ -172,6 +173,112 @@ def login_dead():
     ]
 
 
+def relogin_submenu():
+    """The Re-login submenu's rows, by the menu's own row builder: a login
+    due within a week, three others, a dead one and one with no time known."""
+    days_left = {
+        "1": ("work", 6 * DAY + 14 * HOUR), "2": ("spare", 20 * DAY + 15 * HOUR),
+        "3": ("third", 25 * DAY + 4 * HOUR), "4": ("fourth", 22 * DAY + 10 * HOUR),
+        "5": ("fifth", None), "6": ("sixth", None),
+    }
+    raw = AccountsSnapshot(
+        active_number="1",
+        accounts=tuple(
+            AccountSnapshot(
+                number=num, email=f"{alias}@example.com", org_name="", org_uuid="", is_active=num == "1",
+                kind="oauth", switchable=True, alias=alias,
+                usage=UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED if num == "5" else None),
+                login_expires_at=None if left is None else NOW + left,
+            )
+            for num, (alias, left) in days_left.items()
+        ),
+        taken_at=NOW,
+    )
+    return menubar.relogin_rows(
+        menubar._adapt_snapshot(raw, marker_path=_NoHolds()), names_only=True, now=NOW
+    )
+
+
+def draw_submenu(rows, path: str, appearance: str) -> None:
+    """Draw Re-login rows as a menu lays them out into a PNG, two pixels to a point.
+
+    The titles are the ones the menu's items carry (``pv.relogin_titles``),
+    and AppKit is asked for the size of a menu that holds them, of a row and
+    of a separator. The rest is a stand-in: a real menu's material, highlight
+    and shadow cannot be drawn without the running app, so this is a look at
+    layout and wording.
+    """
+    from AppKit import (
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath, NSBitmapImageFileTypePNG,
+        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSForegroundColorAttributeName, NSGraphicsContext,
+        NSMenu, NSMenuItem,
+    )
+    from Foundation import NSMakeRect
+
+    from claude_swap import menubar_panel_view as pv
+
+    titles = pv.relogin_titles(rows)
+
+    def menu_size(items):
+        menu = NSMenu.alloc().init()
+        for item in items:
+            menu.addItem_(item)
+        return menu.size()
+
+    def item(title):
+        made = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("", None, "")
+        made.setAttributedTitle_(title)
+        return made
+
+    row_h = pv.native_item_height()
+    one = menu_size([item(titles[0])]).height
+    divider_h = menu_size([item(titles[0]), NSMenuItem.separatorItem(), item(titles[0])]).height - one - row_h
+    dividers = sum(row.divider_before for row in rows)
+    width = menu_size([item(title) for title in titles]).width
+    height = one + (len(rows) - 1) * row_h + dividers * divider_h
+    side = (width - max(title.size().width for title in titles)) / 2  # the menu's own margin
+    around, scale = 20.0, 2
+
+    rep = NSBitmapImageRep.alloc().initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel_(
+        None, int((width + 2 * around) * scale), int((height + 2 * around) * scale),
+        8, 4, True, False, NSCalibratedRGBColorSpace, 0, 0,
+    )
+    rep.setSize_((width + 2 * around, height + 2 * around))
+    previous = NSAppearance.currentDrawingAppearance()
+    look = NSAppearanceNameDarkAqua if appearance == "darkAqua" else NSAppearanceNameAqua
+    NSAppearance.setCurrentAppearance_(NSAppearance.appearanceNamed_(look))
+    NSGraphicsContext.saveGraphicsState()
+    try:
+        NSGraphicsContext.setCurrentContext_(NSGraphicsContext.graphicsContextWithBitmapImageRep_(rep))
+        NSColor.underPageBackgroundColor().setFill()  # the desktop behind the menu
+        NSBezierPath.fillRect_(NSMakeRect(0, 0, width + 2 * around, height + 2 * around))
+        panel = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+            NSMakeRect(around, around, width, height), 10.0, 10.0
+        )
+        NSColor.windowBackgroundColor().setFill()
+        panel.fill()
+        NSColor.separatorColor().setStroke()
+        panel.stroke()
+        top = around + height - (one - row_h) / 2  # below the menu's own top margin
+        for row, title in zip(rows, titles):
+            if row.divider_before:
+                NSColor.separatorColor().setFill()
+                NSBezierPath.fillRect_(NSMakeRect(around + side, top - (divider_h + 1.0) / 2, width - 2 * side, 1.0))
+                top -= divider_h
+            text, at = title.mutableCopy(), 0
+            while at < text.length():  # text without a colour takes the menu's
+                colour, run = text.attribute_atIndex_effectiveRange_(NSForegroundColorAttributeName, at, None)
+                if colour is None:
+                    text.addAttribute_value_range_(NSForegroundColorAttributeName, NSColor.labelColor(), run)
+                at = run.location + run.length
+            text.drawAtPoint_((around + side, top - row_h + (row_h - text.size().height) / 2))
+            top -= row_h
+    finally:
+        NSGraphicsContext.restoreGraphicsState()
+        NSAppearance.setCurrentAppearance_(previous)
+    rep.representationUsingType_properties_(NSBitmapImageFileTypePNG, {}).writeToFile_atomically_(path, True)
+
+
 def codex(credits=2, alias=None, names_only=False, windows=None, reading=True):
     windows = windows or (cu.CodexWindow("7d", 56.0, WEEK_MIN, NOW + 2 * DAY + 3 * HOUR),)
     read = cu.CodexReading(tuple(windows), "pro", NOW - 9, "rollout") if reading else None
@@ -207,7 +314,9 @@ SCENES = {
     "claude-rejected": (rejected, False),
     "claude-login-due": (login_due, False),
     "claude-login-dead": (login_dead, False),
+    "relogin-submenu": (relogin_submenu, False),
 }
+SUBMENUS = frozenset({"relogin-submenu"})  # drawn by ``draw_submenu``: menu rows, not panels
 
 
 APPEARANCES = (("darkAqua", "dark"), ("aqua", "light"))
@@ -235,10 +344,12 @@ def output_dir(arg: str | None, root: Path) -> Path:
 def main(argv: list[str]) -> int:
     out = output_dir(argv[1] if len(argv) > 1 else None, CAPTURES)
     home = CAPTURES.resolve()
+    names = argv[2:] or list(SCENES)
+    unknown = [name for name in names if name not in SCENES]
+    if unknown:
+        raise SystemExit(f"no such scene: {', '.join(unknown)}")
     jobs = [
-        (out / f"{name}-{suffix}.png", panels, highlighted, appearance)
-        for name, (panels, highlighted) in SCENES.items()
-        for appearance, suffix in APPEARANCES
+        (out / f"{name}-{suffix}.png", name, appearance) for name in names for appearance, suffix in APPEARANCES
     ]
     for path, *_rest in jobs:  # a capture file that is a symlink out of the folder
         if not _inside(path.resolve(), home):
@@ -250,8 +361,12 @@ def main(argv: list[str]) -> int:
     from claude_swap import menubar_panel_view as pv
 
     AppKit.NSApplication.sharedApplication()
-    for path, panels, highlighted, appearance in jobs:
-        pv.render_png(panels(), str(path), appearance, highlighted=highlighted)
+    for path, name, appearance in jobs:
+        build, highlighted = SCENES[name]
+        if name in SUBMENUS:
+            draw_submenu(build(), str(path), appearance)
+        else:
+            pv.render_png(build(), str(path), appearance, highlighted=highlighted)
         print(path)
     return 0
 
