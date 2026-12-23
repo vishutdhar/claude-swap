@@ -2560,14 +2560,21 @@ def test_relogin_command_is_the_helper_when_one_is_set_and_usable(launched_as, t
     assert menubar.relogin_command("2", program, live_signed_out=False) == ([program, "2"], None)
 
 
-def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(launched_as, tmp_path: Path):
+def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(launched_as, tmp_path: Path, monkeypatch):
     # Only the tool's own command writes the live login. The helper is not
     # looked at, so there is nothing to say about it either.
-    for helper in (str(_helper(tmp_path / "my tools")), str(tmp_path / "missing"), ""):
+    looked_at = []
+    real = menubar.relogin_helper_problem
+    monkeypatch.setattr(menubar, "relogin_helper_problem", lambda path: looked_at.append(path) or real(path))
+    usable, missing = str(_helper(tmp_path / "my tools")), str(tmp_path / "missing")
+    for helper in (usable, missing, ""):
         for signed_out in (True, None):  # None: not known, so it may be
             assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (
                 _own_command(launched_as), None,
             )
+    assert looked_at == []
+    menubar.relogin_command("2", missing, live_signed_out=False)
+    assert looked_at == [missing]  # premise: a click that could run the helper does look
 
 
 @pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
