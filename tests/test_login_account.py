@@ -653,6 +653,15 @@ def test_an_address_in_use_under_another_account_id_cannot_be_told(temp_home: Pa
     assert answer is None
 
 
+def test_a_live_login_with_a_refresh_token_alone_is_signed_out(temp_home: Path):
+    """The snapshot's rule asks for the access token alone; the read at the
+    click has no second rule of its own."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(json.dumps({"claudeAiOauth": {
+        "accessToken": "", "refreshToken": "rt-live1", "expiresAt": 99999999999000}}))
+    assert _signed_out(s) == _snapshot_says(s) == {"1": True, "2": False}
+
+
 def test_a_live_login_that_cannot_be_read_is_not_called_signed_out_or_signed_in(temp_home: Path):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     get_credentials_path().mkdir()  # a read that fails on every system
