@@ -2202,6 +2202,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._health_item = None
             self._health_attention = False
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
+            self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
+            self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
             # never replace them.
@@ -2642,9 +2644,10 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._start_owed_read(fresh)
             elif self._press_pending and not self._refreshing:
                 self._refresh_finished()  # its hop has not landed yet, or never will
-            dashboard_error = self._dashboard.take_error()
-            if dashboard_error:
-                rumps.notification("claude-swap", "Could not open dashboard", dashboard_error)
+            for launcher in (self._dashboard, self._relogin):
+                error = launcher.take_error()
+                if error:
+                    rumps.notification("claude-swap", launcher.job.open_failed, error)
             self._refresh_health_row()
 
         def _health(self, *, snap=None):
@@ -3173,7 +3176,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             for row, title in zip(rows, titles):
                 if row.divider_before:
                     menu.add(None)
-                item = rumps.MenuItem(f"{row.account}  {row.time}".rstrip(), callback=None)
+                item = rumps.MenuItem(
+                    f"{row.account}  {row.time}".rstrip(), callback=self._make_relogin(row.num, row.email)
+                )
                 if title is not None:
                     item._menuitem.setAttributedTitle_(title)
                 item._menuitem.setAccessibilityTitle_(row.spoken)
@@ -3465,6 +3470,33 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
         def on_open_dashboard(self, _sender):
             # Opens on a worker thread; a failure surfaces via on_sync_tick.
             self._dashboard.start()
+
+        def _make_relogin(self, num, email):
+            def cb(_sender):
+                # Opens on a worker thread; a failure surfaces via on_sync_tick.
+                self._relogin.start(num, email)
+            return cb
+
+        def _open_relogin(self, num, email):
+            """Start the re-login of the account a row showed (the launcher's worker thread).
+
+            The row is as old as the last rebuild, so the store is asked again
+            who holds the slot: nothing starts for an account that left it.
+            The login itself checks who signed in; this menu writes nothing.
+            """
+            roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
+            if (roster.get(num) or {}).get("email") != email:
+                return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+            helper = self.settings.relogin_helper
+            cmd, problem = relogin_command(
+                num, helper, live_signed_out=self.snapshot.get("signed_out_live") == num
+            )
+            if problem and (helper, problem) not in self._relogin_warned:
+                self._relogin_warned.add((helper, problem))
+                self.switcher._logger.warning(
+                    "relogin_helper %r is not used (%s); running cswap login instead", helper, problem
+                )
+            return open_relogin_from_here(num, cmd, self.switcher.backup_dir)
 
         def on_refresh_creds(self, _sender):
             if self.switcher._get_current_account() is None:

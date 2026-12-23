@@ -38,6 +38,11 @@ class _FakeSwitcher:
     def _get_current_account(self):
         return None
 
+    roster: dict = {}  # slot number -> address, as the store has them now
+
+    def _get_sequence_data(self):
+        return {"accounts": {num: {"email": email} for num, email in self.roster.items()}}
+
     def switch_to(self, num):
         self.switched.append(num)
 
@@ -3643,3 +3648,198 @@ def test_relogin_submenu_with_no_account_to_sign_in_is_one_greyed_row(app, entri
     (item,) = _relogin_items(app)
     assert item.title() == "No account to sign in"
     assert item.action() is None
+
+
+# --- Re-login account: the click --------------------------------------------------------
+
+_OWN = ["/venv/bin/cswap"]
+
+
+@pytest.fixture
+def relogin_menu(app, monkeypatch):
+    """The app with three accounts in the store and in its menu."""
+    monkeypatch.setattr(menubar, "cswap_executable", lambda: list(_OWN))
+    app.switcher.roster = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    return app
+
+
+@pytest.fixture
+def relogins(relogin_menu, monkeypatch):
+    """The re-logins the app opened: ``[(number, command, folder), ...]``. No window opens."""
+    opened = []
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here",
+        lambda num, cmd, folder: opened.append((num, cmd, folder)) or (True, "ok"),
+    )
+    return opened
+
+
+@pytest.fixture
+def notes(monkeypatch):
+    shown = []
+    monkeypatch.setattr(rumps, "notification", lambda *a, **k: shown.append(a))
+    return shown
+
+
+def _press_relogin(app, num, wait=True):
+    (item,) = [i for i in _relogin_items(app) if i.title().startswith(f"{num}  ")]
+    _press_menu_item(item)
+    deadline = time.monotonic() + 5
+    while wait and app._relogin.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not (wait and app._relogin.in_flight)
+
+
+def _usable_helper(tmp_path):
+    program = tmp_path / "my tools" / "renew-login"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    return program
+
+
+def test_every_relogin_row_can_be_clicked(app, relogins):
+    rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
+    assert len(rows) == 3
+    assert all(i.target() is not None and i.action() is not None and i.isEnabled() for i in rows)
+
+
+def test_clicking_a_relogin_row_opens_that_accounts_login(app, relogins, notes):
+    _press_relogin(app, "2")
+    assert relogins == [("2", [*_OWN, "login", "2"], app.switcher.backup_dir)]
+    app.on_sync_tick(None)
+    assert notes == []  # success says nothing
+
+
+def test_a_relogin_click_reaches_terminal_with_the_script_alone(relogin_menu, monkeypatch):
+    # The whole way down, with only the last step replaced: what would open.
+    ran = []
+
+    def run(argv, **_kw):
+        with open(argv[3], encoding="utf-8") as script:
+            ran.append((argv[:3], script.read()))
+        return type("Proc", (), {"returncode": 0, "stderr": ""})()
+
+    monkeypatch.setattr(menubar.subprocess, "run", run)
+    _press_relogin(relogin_menu, "2")
+    ((argv, script),) = ran
+    assert argv == ["open", "-b", "com.apple.Terminal"]
+    assert "printf '%s\\n' 'cswap: re-login of account 2'\n" in script
+    assert " /venv/bin/cswap login 2\n" in script
+
+
+def test_a_relogin_click_runs_the_helper_when_one_is_set(app, relogins, tmp_path):
+    program = _usable_helper(tmp_path)
+    app.settings.relogin_helper = str(program)
+    _press_relogin(app, "2")
+    _press_relogin(app, "1")  # the live account too, while it is signed in
+    assert [(num, cmd) for num, cmd, _folder in relogins] == [
+        ("2", [str(program), "2"]), ("1", [str(program), "1"]),
+    ]
+
+
+def test_a_relogin_of_the_signed_out_live_account_is_the_tools_own(app, relogins, tmp_path):
+    # Read when the row is clicked, not when it was drawn: the account was
+    # signed out since.
+    app.settings.relogin_helper = str(_usable_helper(tmp_path))
+    app.snapshot = {**app.snapshot, "signed_out_live": "1"}
+    _press_relogin(app, "1")
+    assert relogins == [("1", [*_OWN, "login", "1"], app.switcher.backup_dir)]
+
+
+def test_an_unusable_helper_is_named_in_the_log_once_for_each_reason(app, relogins, tmp_path, caplog):
+    def warnings():
+        return [r.getMessage() for r in caplog.records if "relogin_helper" in r.getMessage()]
+
+    program = tmp_path / "my tools" / "renew-login"
+    app.settings.relogin_helper = str(program)
+    with caplog.at_level(logging.WARNING, logger="claude-swap"):
+        _press_relogin(app, "2")
+        _press_relogin(app, "3")
+        assert len(warnings()) == 1 and "no such file" in warnings()[0]
+        program.mkdir(parents=True)
+        _press_relogin(app, "2")
+        _press_relogin(app, "2")
+        assert len(warnings()) == 2 and "not a regular file" in warnings()[1]
+        app.settings.relogin_helper = "renew-login"  # another value: its own warning
+        _press_relogin(app, "2")
+        assert len(warnings()) == 3 and "not an absolute path" in warnings()[2]
+    assert {cmd[0] for _num, cmd, _folder in relogins} == set(_OWN)  # every click still started a login
+    assert len(relogins) == 5
+
+
+@pytest.mark.parametrize("roster", [
+    {"1": "a@example.com"},                                          # removed
+    {"1": "a@example.com", "2": "new@example.com"},                  # its slot holds another account
+    {},
+])
+def test_a_relogin_of_an_account_that_left_its_slot_starts_nothing(app, relogins, notes, roster):
+    app.switcher.roster = roster  # since the row was drawn
+    _press_relogin(app, "2")
+    assert relogins == []
+    assert notes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    ((_app, title, message),) = notes
+    assert title == "Could not open the re-login"
+    assert message == "Account 2 was removed or moved since the menu was drawn. Nothing was started."
+    app.on_sync_tick(None)
+    assert len(notes) == 1
+
+
+def test_a_relogin_with_an_unreadable_roster_starts_nothing_and_says_why(app, relogins, notes, monkeypatch):
+    def torn():
+        raise menubar.ClaudeSwitchError("sequence.json exists but could not be parsed")
+
+    monkeypatch.setattr(app.switcher, "_get_sequence_data", torn)
+    _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert relogins == []
+    assert notes == [("claude-swap", "Could not open the re-login", "sequence.json exists but could not be parsed")]
+
+
+def test_a_failed_relogin_window_is_one_notification_under_its_own_title(app, relogins, notes, monkeypatch):
+    monkeypatch.setattr(menubar, "open_relogin_from_here", lambda *_a: (False, "Terminal said no"))
+    monkeypatch.setattr(menubar, "_open_dashboard_from_here", lambda _folder: (False, "nor to this"))
+    _press_relogin(app, "2")
+    assert notes == []
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open the re-login", "Terminal said no")]
+    # Both launchers can fail between two ticks: each says so under its title.
+    _press_relogin(app, "2")
+    _press_menu_item(_root_item(app, _DASHBOARD))
+    _dashboard_settled(app)
+    app.on_sync_tick(None)
+    assert notes[1:] == [
+        ("claude-swap", "Could not open dashboard", "nor to this"),
+        ("claude-swap", "Could not open the re-login", "Terminal said no"),
+    ]
+
+
+def test_a_second_relogin_click_is_dropped_while_the_first_window_opens(app, relogins, monkeypatch):
+    release, opened = threading.Event(), []
+    monkeypatch.setattr(
+        menubar, "open_relogin_from_here",
+        lambda num, *_a: opened.append(num) or release.wait(5) and (True, "ok"),
+    )
+    _press_relogin(app, "2", wait=False)
+    _press_relogin(app, "3", wait=False)
+    release.set()
+    deadline = time.monotonic() + 5
+    while app._relogin.in_flight and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert opened == ["2"]
+    _press_relogin(app, "3")
+    assert opened == ["2", "3"]  # a later click works again
+
+
+def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, monkeypatch, tmp_path):
+    # Drawing the submenu and the ticks read no roster, judge no helper and say nothing.
+    monkeypatch.setattr(app.switcher, "_get_sequence_data", lambda: pytest.fail("the roster was read"))
+    monkeypatch.setattr(menubar, "relogin_helper_problem", lambda _path: pytest.fail("the helper was judged"))
+    app.settings.relogin_helper = str(tmp_path / "missing")
+    app.rebuild_menu()
+    app.on_sync_tick(None)
+    assert relogins == [] and notes == []
