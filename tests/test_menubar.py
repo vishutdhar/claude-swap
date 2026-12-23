@@ -2098,6 +2098,191 @@ def test_a_slow_clean_dashboard_does_not_count_as_waiting(tmp_path: Path):
     assert err == ""
 
 
+# --- the launcher's second job: an account's re-login ----------------------------
+#
+# The mechanism (quoting, environment, self-removal, sweep, worker) is the
+# dashboard's, pinned above. These pin what the job brings: its texts, its file
+# name and the pause after every end.
+
+_RELOGIN_CMD = ["/opt/my tools/cswap", "login", "2"]
+
+
+def _relogin_script(tmp_path: Path, cmd, cwd: Path, num="2") -> Path:
+    """A re-login's script on disk, made as the launcher makes it."""
+    opened = []
+    backup = tmp_path / "backup dir"
+    backup.mkdir(exist_ok=True)
+    ok, _msg = menubar.open_in_terminal(
+        menubar.relogin_job(num), [str(part) for part in cmd], backup, str(cwd), env=_MENU_ENV,
+        run=lambda argv, **kw: opened.append(Path(argv[3])) or _Proc(0),
+    )
+    assert ok is True
+    return opened[0]
+
+
+def test_relogin_script_exact_text():
+    script = menubar.terminal_script(menubar.relogin_job("2"), _RELOGIN_CMD, env=_ENV_NONE, cwd="/w d")
+    assert script == (
+        "#!/bin/sh\n"
+        'rm -f -- "$0"\n'
+        "printf '%s\\n' 'cswap: re-login of account 2'\n"
+        "if cd '/w d'; then\n"
+        "    /usr/bin/env -u CLAUDE_CONFIG_DIR -u CLAUDE_SECURESTORAGE_CONFIG_DIR"
+        " -u XDG_DATA_HOME -u PYTHONPATH '/opt/my tools/cswap' login 2\n"
+        "    relogin_status=$?\n"
+        '    if [ "$relogin_status" -ne 0 ]; then\n'
+        "        printf '%s\\n' \"cswap: the re-login exited with status $relogin_status.\" >&2\n"
+        "    fi\n"
+        "else\n"
+        "    printf '%s\\n' 'cswap: cannot open the re-login from /w d "
+        "(Terminal may not have access to it).' >&2\n"
+        "fi\n"
+        "printf '%s\\n' 'Press Return to close this window.' >&2\n"
+        "read -r _ || :\n"
+    )
+
+
+def test_relogin_script_quotes_an_account_number_that_is_no_number():
+    # The number is the roster's key. Whatever a hand-edited roster holds, it
+    # reaches the shell as one quoted word, in the command and in the text.
+    odd = "2; touch '/x'"
+    script = menubar.terminal_script(
+        menubar.relogin_job(odd), ["/bin/cswap", "login", odd], env=_ENV_NONE, cwd="/w"
+    )
+    lines = script.splitlines()
+    assert shlex.split(lines[2]) == ["printf", "%s\\n", f"cswap: re-login of account {odd}"]
+    assert shlex.split(lines[4])[-3:] == ["/bin/cswap", "login", odd]
+
+
+def test_relogin_script_file_has_its_own_name(tmp_path: Path):
+    script = _relogin_script(tmp_path, _RELOGIN_CMD, tmp_path)
+    assert script.name.startswith(f"open-relogin.{os.getpid()}.") and script.name.endswith(".command")
+    if os.name == "posix":  # Windows has no owner, group and other bits to set
+        assert stat.S_IMODE(script.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh", "dash"])
+def test_relogin_script_file_runs_the_command_with_the_menu_bars_profile(tmp_path: Path, shell):
+    shell_path = _shell(shell)
+    exe = _fake_exe(tmp_path / "bin dir")
+    cwd = tmp_path / _AWKWARD_CWD
+    cwd.mkdir()
+    script = _relogin_script(tmp_path, [exe, "login", "2"], cwd)
+    proc = _run_script(shell_path, script, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    lines = proc.stdout.splitlines()
+    assert lines[0] == "cswap: re-login of account 2"  # said before the command says anything
+    assert f"cwd={os.path.realpath(cwd)}" in lines
+    assert "args=login 2" in lines
+    assert "CLAUDE_CONFIG_DIR=profiles/work" in lines
+    assert not any(l.startswith("CLAUDE_SECURESTORAGE_CONFIG_DIR=") for l in lines)
+    assert f"HOME={_MENU_HOME}" in lines
+    assert proc.stderr == "Press Return to close this window.\n"
+    assert not script.exists()  # the script removed itself
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells")
+@pytest.mark.parametrize("exit_code, said", [
+    (0, ""),
+    (1, "cswap: the re-login exited with status 1.\n"),
+    (130, "cswap: the re-login exited with status 130.\n"),
+])
+def test_relogin_script_waits_for_return_after_every_end(tmp_path: Path, exit_code, said):
+    # After success too: a profile that closes the window when the shell exits
+    # would otherwise take the result with it.
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    exe = _fake_exe(tmp_path / "bin dir", exit_code=exit_code)
+    waited, err = _pauses(tmp_path, _relogin_script(tmp_path, [exe, "login", "2"], cwd))
+    assert waited
+    assert err == said + "Press Return to close this window.\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shells")
+def test_relogin_script_waits_for_return_when_it_cannot_enter_the_folder(tmp_path: Path):
+    exe = _fake_exe(tmp_path / "bin dir")
+    missing = tmp_path / "missing"
+    waited, err = _pauses(tmp_path, _relogin_script(tmp_path, [exe, "login", "2"], missing))
+    assert waited
+    assert f"cswap: cannot open the re-login from {missing} " in err
+    assert err.count("Press Return to close this window.") == 1
+
+
+def test_open_in_terminal_names_the_re_login_when_its_script_cannot_be_written(tmp_path: Path):
+    ran = []
+    ok, msg = menubar.open_in_terminal(
+        menubar.relogin_job("2"), _RELOGIN_CMD, tmp_path / "gone", "/w",
+        run=lambda *a, **k: ran.append(a) or _Proc(0),
+    )
+    assert ok is False
+    assert msg.startswith("Could not write the re-login launcher script: ")
+    assert ran == []
+
+
+def test_sweep_knows_both_jobs_names_and_no_other(tmp_path: Path, monkeypatch):
+    # Which pid lives is answered here, so this holds on every system; the
+    # probe itself is pinned above.
+    monkeypatch.setattr(menubar, "_pid_alive", lambda pid: pid != 4242)
+    stale = ["open-dashboard.4242.x.command", "open-relogin.4242.x.command"]
+    kept = [
+        "open-dashboard.4243.x.command",  # their menu bars still run
+        "open-relogin.4243.x.command",
+        "open-relogin.abc.command",       # no pid
+        "open-relogin.4242.x.txt",        # another suffix
+        "open-relogins.4242.x.command",   # other prefixes
+        "open-anything.4242.x.command",
+        "relogin.4242.x.command",
+    ]
+    for name in stale + kept:
+        (tmp_path / name).write_text("x\n")
+    assert menubar.sweep_stale_dashboard_scripts(tmp_path) == 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(kept)
+
+
+def test_open_relogin_sweeps_then_opens_from_the_menu_bars_folder(monkeypatch, tmp_path: Path):
+    order = []
+    monkeypatch.setattr(
+        menubar, "sweep_stale_dashboard_scripts", lambda directory: order.append(("sweep", directory)) or 0
+    )
+    monkeypatch.setattr(
+        menubar, "open_in_terminal",
+        lambda job, cmd, script_dir, cwd, env=None: order.append((job, cmd, script_dir, cwd, env)) or (True, "ok"),
+    )
+    monkeypatch.setattr(menubar, "dashboard_env", lambda: {"CLAUDE_CONFIG_DIR": "/x"})
+    monkeypatch.setattr(menubar, "dashboard_cwd", lambda: "/menu/cwd")
+    assert menubar.open_relogin_from_here("2", _RELOGIN_CMD, tmp_path) == (True, "ok")
+    assert order == [
+        ("sweep", tmp_path),
+        (menubar.relogin_job("2"), _RELOGIN_CMD, tmp_path, "/menu/cwd", {"CLAUDE_CONFIG_DIR": "/x"}),
+    ]
+
+
+def test_open_relogin_refuses_without_a_working_directory(monkeypatch, tmp_path: Path):
+    opened = []
+    monkeypatch.setattr(menubar, "open_in_terminal", lambda *a, **k: opened.append(1) or (True, "ok"))
+    monkeypatch.setattr(menubar, "dashboard_cwd", lambda: None)
+    assert menubar.open_relogin_from_here("2", _RELOGIN_CMD, tmp_path) == (False, menubar.DASHBOARD_CWD_GONE)
+    assert opened == []
+
+
+def test_a_launcher_hands_the_click_to_its_worker_and_fails_under_its_jobs_title():
+    threads, logger, seen = _ManualThreads(), _Logger(), []
+    launcher = menubar.TerminalLauncher(
+        logger, menubar.RELOGIN_JOB,
+        lambda num, email: seen.append((num, email)) or (False, "Terminal said no"), threads,
+    )
+    assert launcher.start("2", "b@example.com") is True
+    assert launcher.start("3", "c@example.com") is False  # one window at a time
+    assert seen == []  # the click returned before anything ran
+    threads.run_all()
+    assert seen == [("2", "b@example.com")]
+    assert launcher.job.open_failed == "Could not open the re-login"
+    assert logger.warnings == ["Could not open the re-login: Terminal said no"]
+    assert launcher.take_error() == "Terminal said no"
+    assert launcher.take_error() is None
+    assert launcher.start("3", "c@example.com") is True  # a later click works again
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"

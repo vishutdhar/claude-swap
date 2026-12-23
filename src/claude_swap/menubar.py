@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
@@ -1354,24 +1354,72 @@ def _adapt_snapshot(snap, *, marker_path: Path | None = None) -> dict:
     }
 
 
-# ---- open dashboard -------------------------------------------------------------
+# ---- a command in a Terminal window: the dashboard, a re-login --------------------
 #
 # A menu can only show rows of text; the Textual dashboard (``cswap watch``)
 # already draws the usage bars, so the menu bar opens it in a Terminal window
-# rather than re-implementing it. It writes a small launcher script under the
-# backup directory and asks Terminal to open that file: no command line passes
+# rather than re-implementing it. A re-login needs a terminal too: it is a
+# prompt. The menu bar writes a small launcher script under the backup
+# directory and asks Terminal to open that file: no command line passes
 # through the login shell's quoting, and ``open`` needs no Automation
 # permission.
+#
+# One mechanism serves both. A ``TerminalJob`` brings what differs: the texts,
+# the file name's prefix and when the window waits for Return. The command
+# search, the environment, the working directory and the sweep are the same for
+# every job; those that say "dashboard" in their names are not the dashboard's
+# alone.
 
 DASHBOARD_NAMES: tuple[str, ...] = ("cswap", "claude-swap")
 # One launcher file per click, named by mkstemp: two menu bars sharing a
 # backup directory can never overwrite each other's script. The name is
-# "open-dashboard.<pid>.<random>.command", where <pid> is the menu bar that
+# "<the job's prefix><pid>.<random>.command", where <pid> is the menu bar that
 # created it, so a later sweep can tell whose file it is without a clock.
 DASHBOARD_SCRIPT_PREFIX = "open-dashboard."
+RELOGIN_SCRIPT_PREFIX = "open-relogin."
 DASHBOARD_SCRIPT_SUFFIX = ".command"
 TERMINAL_BUNDLE_ID = "com.apple.Terminal"  # by id, so a renamed Terminal.app resolves
 OPEN_TIMEOUT = 30  # seconds
+
+
+@dataclass(frozen=True)
+class TerminalJob:
+    """What one use of the Terminal launcher says, and how its window ends."""
+
+    prefix: str  # of the script's file name, the final dot included
+    name: str  # what the menu bar's own messages call it
+    subject: str  # what the script's messages call it
+    status_var: str  # the shell variable for the exit status; "status" is read-only in zsh
+    open_failed: str  # the log line and the notification's title when no window opened
+    intro: str = ""  # a line the script prints before the command
+    remedy: str = ""  # the end of the script's failure messages
+    always_waits: bool = False  # wait for Return after success too, not only after a failure
+
+
+DASHBOARD_JOB = TerminalJob(
+    prefix=DASHBOARD_SCRIPT_PREFIX,
+    name="dashboard",
+    subject="the dashboard",
+    status_var="dashboard_status",
+    open_failed="Could not open dashboard",
+    remedy=" Run: cswap watch",
+)
+# The result of a sign-in must stay readable whatever the Terminal profile
+# does with a finished window, so this one waits after success as well.
+RELOGIN_JOB = TerminalJob(
+    prefix=RELOGIN_SCRIPT_PREFIX,
+    name="re-login",
+    subject="the re-login",
+    status_var="relogin_status",
+    open_failed="Could not open the re-login",
+    always_waits=True,
+)
+TERMINAL_JOBS: tuple[TerminalJob, ...] = (DASHBOARD_JOB, RELOGIN_JOB)  # the sweep knows each prefix
+
+
+def relogin_job(num: str) -> TerminalJob:
+    """The re-login of account ``num``: its window says whose it is."""
+    return replace(RELOGIN_JOB, intro=f"cswap: re-login of account {num}")
 
 
 def _is_package_main(path: str) -> bool:
@@ -1477,23 +1525,24 @@ def _indent(text: str, prefix: str) -> str:
     return "".join(prefix + line + "\n" for line in text.splitlines())
 
 
-def dashboard_script(
+def terminal_script(
+    job: TerminalJob,
     cmd: list[str],
     env: dict[str, str | None] | None,
     cwd: str,
 ) -> str:
-    """The launcher script Terminal runs to open the dashboard.
+    """The launcher script Terminal runs for ``job``.
 
-    It deletes itself first (the shell keeps reading its open copy), enters
-    the menu bar's working directory, and runs ``env -u ... K=v ... <cmd>``
-    in the foreground. It does not ``exec``: it stays behind so that when
-    the dashboard cannot start or exits with an error, it can say so. Both
-    that case and a directory Terminal cannot enter (a privacy-protected
-    folder, say) print a message and wait for Return, because Terminal runs
-    the file as ``<file> ; exit;`` and a profile set to close the window when
-    the shell exits would otherwise hide it. The script never calls ``exit``.
-
-    The status variable is not named ``status``: that is read-only in zsh.
+    It deletes itself first (the shell keeps reading its open copy), prints
+    the job's intro if it has one, enters the menu bar's working directory,
+    and runs ``env -u ... K=v ... <cmd>`` in the foreground. It does not
+    ``exec``: it stays behind so that when the command cannot start or exits
+    with an error, it can say so. Both that case and a directory Terminal
+    cannot enter (a privacy-protected folder, say) print a message and wait
+    for Return, because Terminal runs the file as ``<file> ; exit;`` and a
+    profile set to close the window when the shell exits would otherwise hide
+    it. A job that ``always_waits`` has its one pause at the end, after a
+    clean exit as well. The script never calls ``exit``.
 
     env takes its first ``NAME=value`` operand as an assignment, so a program
     path containing ``=`` is run through ``/bin/sh -c 'exec "$0" "$@"'``
@@ -1507,28 +1556,36 @@ def dashboard_script(
             argv = ["/bin/sh", "-c", 'exec "$0" "$@"', *argv]
         argv = [ENV_PROGRAM, *(arg for key in unset for arg in ("-u", key)), *assigned, *argv]
     cd_message = (
-        f"cswap: cannot open the dashboard from {cwd} "
-        "(Terminal may not have access to it). Run: cswap watch"
+        f"cswap: cannot open {job.subject} from {cwd} "
+        f"(Terminal may not have access to it).{job.remedy}"
     )
+    after_failure = "" if job.always_waits else _PAUSE
     return (
         "#!/bin/sh\n"
         'rm -f -- "$0"\n'
-        f"if cd {shlex.quote(cwd)}; then\n"
+        + (f"printf '%s\\n' {shlex.quote(job.intro)}\n" if job.intro else "")
+        + f"if cd {shlex.quote(cwd)}; then\n"
         f"    {' '.join(shlex.quote(part) for part in argv)}\n"
-        "    dashboard_status=$?\n"
-        '    if [ "$dashboard_status" -ne 0 ]; then\n'
-        "        printf '%s\\n' \"cswap: the dashboard exited with status"
-        " $dashboard_status. Run: cswap watch\" >&2\n"
-        + _indent(_PAUSE, "        ")
+        f"    {job.status_var}=$?\n"
+        f'    if [ "${job.status_var}" -ne 0 ]; then\n'
+        f"        printf '%s\\n' \"cswap: {job.subject} exited with status"
+        f" ${job.status_var}.{job.remedy}\" >&2\n"
+        + _indent(after_failure, "        ")
         + "    fi\n"
         "else\n"
         f"    printf '%s\\n' {shlex.quote(cd_message)} >&2\n"
-        + _indent(_PAUSE, "    ")
+        + _indent(after_failure, "    ")
         + "fi\n"
+        + (_PAUSE if job.always_waits else "")
     )
 
 
-def create_dashboard_script(directory: Path, text: str) -> Path:
+def dashboard_script(cmd: list[str], env: dict[str, str | None] | None, cwd: str) -> str:
+    """The launcher script Terminal runs to open the dashboard."""
+    return terminal_script(DASHBOARD_JOB, cmd, env, cwd)
+
+
+def create_terminal_script(directory: Path, text: str, prefix: str) -> Path:
     """Write ``text`` to a new, uniquely named owner-only executable.
 
     mkstemp picks a name no other creation collides with, so the name is
@@ -1538,7 +1595,7 @@ def create_dashboard_script(directory: Path, text: str) -> Path:
     """
     fd, name = tempfile.mkstemp(
         dir=directory,
-        prefix=f"{DASHBOARD_SCRIPT_PREFIX}{os.getpid()}.",
+        prefix=f"{prefix}{os.getpid()}.",
         suffix=DASHBOARD_SCRIPT_SUFFIX,
     )
     try:
@@ -1551,18 +1608,25 @@ def create_dashboard_script(directory: Path, text: str) -> Path:
     return Path(name)
 
 
+def create_dashboard_script(directory: Path, text: str) -> Path:
+    """``create_terminal_script`` under the dashboard's file name."""
+    return create_terminal_script(directory, text, DASHBOARD_JOB.prefix)
+
+
 PID_MAX = 2**31 - 1  # pid_t is a signed 32-bit int
 
 
 def _launcher_pid(name: str) -> int | None:
     """The creating pid from a launcher script name, or None if it has none.
 
-    Only plain ASCII digits up to PID_MAX count; anything else is not a pid
-    this sweep can reason about.
+    A launcher's name starts with the prefix of a job. Only plain ASCII
+    digits up to PID_MAX count; anything else is not a pid this sweep can
+    reason about.
     """
-    if not (name.startswith(DASHBOARD_SCRIPT_PREFIX) and name.endswith(DASHBOARD_SCRIPT_SUFFIX)):
+    prefix = next((job.prefix for job in TERMINAL_JOBS if name.startswith(job.prefix)), None)
+    if prefix is None or not name.endswith(DASHBOARD_SCRIPT_SUFFIX):
         return None
-    segment = name[len(DASHBOARD_SCRIPT_PREFIX):].split(".", 1)[0]
+    segment = name[len(prefix):].split(".", 1)[0]
     if not (segment.isascii() and segment.isdigit()):
         return None
     pid = int(segment)
@@ -1585,7 +1649,7 @@ def _pid_alive(pid: int) -> bool:
 
 
 def sweep_stale_dashboard_scripts(directory: Path) -> int:
-    """Delete launcher scripts left by menu bars that are no longer running.
+    """Delete launcher scripts, of any job, left by menu bars that are no longer running.
 
     A script normally deletes itself when Terminal runs it, but ``open`` can
     succeed while Terminal never runs the file (quit mid-launch, a cancelled
@@ -1627,24 +1691,27 @@ def _remove_quietly(path) -> None:
         pass
 
 
-def open_dashboard_terminal(
+def open_in_terminal(
+    job: TerminalJob,
     cmd: list[str],
     script_dir: Path,
     cwd: str,
     env: dict[str, str | None] | None = None,
     run=None,
-    create=create_dashboard_script,
+    create=None,
 ) -> tuple[bool, str]:
-    """Write a launcher script and open it in Terminal. Returns (ok, message).
+    """Write ``job``'s launcher script for ``cmd`` and open it in Terminal. Returns (ok, message).
 
     Never raises. When ``open`` fails, nothing will run the script, so it is
     removed here; otherwise the script removes itself. ``run`` defaults to
-    ``subprocess.run``, looked up at call time.
+    ``subprocess.run``, looked up at call time, and ``create`` to
+    ``create_terminal_script`` under the job's file name.
     """
+    create = create or (lambda directory, text: create_terminal_script(directory, text, job.prefix))
     try:
-        script_path = create(script_dir, dashboard_script(cmd, env=env, cwd=cwd))
+        script_path = create(script_dir, terminal_script(job, cmd, env=env, cwd=cwd))
     except OSError as exc:
-        return False, f"Could not write the dashboard launcher script: {exc}"
+        return False, f"Could not write the {job.name} launcher script: {exc}"
     run = run or subprocess.run
     try:
         proc = run(
@@ -1667,42 +1734,67 @@ def open_dashboard_terminal(
         _remove_quietly(script_path)
         reason = (proc.stderr or "").strip().splitlines()
         return False, (reason[-1][:200] if reason else f"open exited with status {proc.returncode}")
-    return True, "Opened dashboard in Terminal"
+    return True, f"Opened {job.name} in Terminal"
 
 
-def _open_dashboard_from_here(script_dir: Path) -> tuple[bool, str]:
-    """Open the dashboard with this process's install, profile, and cwd.
+def open_dashboard_terminal(
+    cmd: list[str],
+    script_dir: Path,
+    cwd: str,
+    env: dict[str, str | None] | None = None,
+    run=None,
+    create=create_dashboard_script,
+) -> tuple[bool, str]:
+    """``open_in_terminal`` for the dashboard."""
+    return open_in_terminal(DASHBOARD_JOB, cmd, script_dir, cwd, env=env, run=run, create=create)
 
-    Runs on the launcher's worker thread. Stale scripts from launches
-    Terminal never ran are swept first, before this launch creates its own.
+
+def _open_from_here(script_dir: Path, open_terminal) -> tuple[bool, str]:
+    """``open_terminal(cwd)`` from the menu bar's working directory.
+
+    Runs on a launcher's worker thread. Stale scripts from launches Terminal
+    never ran are swept first, before this launch creates its own.
     """
     sweep_stale_dashboard_scripts(script_dir)
     cwd = dashboard_cwd()
     if cwd is None:
         return False, DASHBOARD_CWD_GONE  # fail closed rather than drop the cd
-    return open_dashboard_terminal(
-        dashboard_executable(), script_dir, cwd, env=dashboard_env()
+    return open_terminal(cwd)
+
+
+def _open_dashboard_from_here(script_dir: Path) -> tuple[bool, str]:
+    """Open the dashboard with this process's install, profile, and cwd."""
+    return _open_from_here(
+        script_dir,
+        lambda cwd: open_dashboard_terminal(dashboard_executable(), script_dir, cwd, env=dashboard_env()),
     )
 
 
-class DashboardLauncher:
-    """Opens the dashboard on a worker thread so the menu never freezes.
+def open_relogin_from_here(num: str, cmd: list[str], script_dir: Path) -> tuple[bool, str]:
+    """Run ``cmd``, the re-login of account ``num``, with this process's profile and cwd."""
+    return _open_from_here(
+        script_dir,
+        lambda cwd: open_in_terminal(relogin_job(num), cmd, script_dir, cwd, env=dashboard_env()),
+    )
+
+
+class TerminalLauncher:
+    """Opens a job's window on a worker thread so the menu never freezes.
 
     rumps runs click handlers on the main thread, so writing the launcher
     script and waiting on ``open`` (up to OPEN_TIMEOUT) inline would stall
     every menu action and timer. Mirrors the refresh
     worker: an in-flight flag drops repeat clicks, the worker only rebinds a
     plain attribute, and the main-thread sync tick collects any failure with
-    :meth:`take_error` to show it.
+    :meth:`take_error` to show it under ``job.open_failed``.
+
+    ``open_fn`` runs on the worker with whatever the click gave
+    :meth:`start`, and returns ``(ok, message)``.
     """
 
-    def __init__(self, logger, script_dir=None, open_fn=None, start_thread=None):
+    def __init__(self, logger, job: TerminalJob, open_fn, start_thread=None):
         self._logger = logger
-        if open_fn is None:
-            if script_dir is None:
-                raise ValueError("DashboardLauncher needs script_dir or open_fn")
-            script_dir = Path(script_dir)
-            open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
+        self.job = job
         self._open = open_fn
         self._start_thread = start_thread or (
             lambda target: threading.Thread(target=target, daemon=True).start()
@@ -1711,22 +1803,22 @@ class DashboardLauncher:
         self._error: str | None = None
         self.in_flight = False
 
-    def start(self) -> bool:
-        """Begin opening the dashboard; False if an open is already running."""
+    def start(self, *args) -> bool:
+        """Begin opening the window; False if an open is already running."""
         if self.in_flight:
             return False
         self.in_flight = True
         try:
-            self._start_thread(self._run)
+            self._start_thread(lambda: self._run(*args))
         except Exception as exc:
             self.in_flight = False
             self._fail(str(exc) or type(exc).__name__)
         return True
 
-    def _run(self) -> None:
+    def _run(self, *args) -> None:
         try:
             try:
-                ok, message = self._open()
+                ok, message = self._open(*args)
             except Exception as exc:  # the helper returns errors; this is a backstop
                 ok, message = False, str(exc) or type(exc).__name__
             if not ok:
@@ -1735,7 +1827,7 @@ class DashboardLauncher:
             self.in_flight = False
 
     def _fail(self, message: str) -> None:
-        self._logger.warning("Could not open dashboard: %s", message)
+        self._logger.warning("%s: %s", self.job.open_failed, message)
         with self._lock:
             self._error = message
 
@@ -1744,6 +1836,18 @@ class DashboardLauncher:
         with self._lock:
             error, self._error = self._error, None
         return error
+
+
+class DashboardLauncher(TerminalLauncher):
+    """The launcher of the dashboard, whose scripts go to ``script_dir``."""
+
+    def __init__(self, logger, script_dir=None, open_fn=None, start_thread=None):
+        if open_fn is None:
+            if script_dir is None:
+                raise ValueError("DashboardLauncher needs script_dir or open_fn")
+            script_dir = Path(script_dir)
+            open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
+        super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
 
 
 def _take_worker_snapshot(
