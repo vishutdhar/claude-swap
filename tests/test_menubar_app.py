@@ -3573,11 +3573,26 @@ def test_the_top_level_order_under_external_rotation(rotation):
 
 _RELOGIN = "Re-login account"
 _DAY = 86400.0
+_NOW = time.time()  # the one moment the logins below and the submenu's times are counted from
+_REAL_RELOGIN_ROWS = menubar.relogin_rows
+
+
+@pytest.fixture(autouse=True)
+def relogin_times_from_one_moment(monkeypatch):
+    """The submenu counts its times at ``_NOW``, however long the run takes.
+
+    Its row builder alone is given that moment. The app reads the same clock
+    for its panels, its health row and its refreshes, and they keep it.
+    """
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now: _REAL_RELOGIN_ROWS(snap, names_only=names_only, now=_NOW),
+    )
 
 
 def _login_entry(num, email, left=None, alias=None, active=False):
-    """A roster row whose sign-in ends ``left`` seconds from now (None: not known)."""
-    expires_at = None if left is None else time.time() + left
+    """A roster row whose sign-in ends ``left`` seconds after ``_NOW`` (None: not known)."""
+    expires_at = None if left is None else _NOW + left
     return _entry_alias(num, email, alias, active=active) + (expires_at, False)
 
 
@@ -3616,6 +3631,16 @@ def test_relogin_submenu_lists_the_accounts_with_their_times(app):
     ]
     # Plain items with the system's highlight: no view, no picture, no checkmark.
     assert [(i.view(), i.image(), i.state(), i.submenu()) for i in rows] == [(None, None, 0, None)] * 3
+
+
+def test_relogin_times_are_counted_when_the_menu_is_built(app, monkeypatch):
+    # The other tests replace the moment, so what the menu passes is pinned here.
+    counted_at = []
+    monkeypatch.setattr(menubar, "relogin_rows", lambda _snap, *, names_only, now: counted_at.append(now) or [])
+    before = time.time()
+    app.rebuild_menu()
+    (moment,) = counted_at
+    assert before <= moment <= time.time()
 
 
 def test_relogin_submenu_follows_show_names_only(app):
@@ -3874,10 +3899,10 @@ _BLANK_LOGIN = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": 
 
 
 def _full_login(tag):
-    """A login that holds tokens; its sign-in lasts another 20.6 days ("20d 14h")."""
+    """A login that holds tokens; its sign-in ends 20.6 days after ``_NOW`` ("20d 14h")."""
     return json.dumps({"claudeAiOauth": {
         "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}", "expiresAt": 99999999999000,
-        "refreshTokenExpiresAt": int((time.time() + 20.6 * _DAY) * 1000),
+        "refreshTokenExpiresAt": int((_NOW + 20.6 * _DAY) * 1000),
     }})
 
 
