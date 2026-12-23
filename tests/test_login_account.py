@@ -540,8 +540,10 @@ def _signed_out(s: ClaudeAccountSwitcher) -> dict[str, bool | None]:
 
 
 def _snapshot_says(s: ClaudeAccountSwitcher) -> dict[str, bool]:
-    """The same from the account snapshot. The two agree unless a blank live
-    login's text is another slot's; the snapshot then goes by the text."""
+    """The same from the account snapshot, which goes by the live login before
+    the config's name. So the two differ for a blank live login in two ways: its
+    text is another slot's stored login, or it still carries another account's
+    ids. The snapshot has no answer for "cannot tell" either."""
     return {
         a.number: a.is_active and a.usage.sentinel == USAGE_NO_CREDENTIALS
         for a in s.accounts_snapshot(fetch=set()).accounts
