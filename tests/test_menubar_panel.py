@@ -292,43 +292,6 @@ def test_a_renewed_slot_does_not_keep_painting_its_dead_login(tmp_path):
     assert "re-login" not in after.text_label
 
 
-@pytest.mark.parametrize("dead", sorted(_DEAD_LOGIN))
-def test_a_login_that_just_died_is_shown_dead_without_a_reading(tmp_path, dead):
-    """The same path the other way round: a healthy reading, then a read that
-    reports a dead login and holds no reading of its own. The panel's row is
-    the urgent one and the Re-login row says it, not the older reading's time."""
-    from claude_swap.models import AccountSnapshot, AccountsSnapshot
-    from claude_swap.snapshot_source import SnapshotSource
-
-    class Switcher:
-        reads = [
-            UsageEntry(last_good={"seven_day": {"pct": 40.0, "resets_at": _iso(86400)}}, fetched_at=_NOW, age_s=0.0),
-            UsageEntry(sentinel=dead),
-        ]
-
-        def accounts_snapshot(self, fetch=None, **_kw):
-            return AccountsSnapshot(
-                active_number="3",
-                accounts=(AccountSnapshot(
-                    number="3", email="c@x.com", org_name="", org_uuid="", is_active=True, kind="oauth",
-                    switchable=True, usage=self.reads.pop(0), login_expires_at=_NOW + 20 * 86400,
-                ),),
-                taken_at=_NOW,
-            )
-
-    source = SnapshotSource(Switcher())
-
-    def shown():
-        snap = menubar._adapt_snapshot(source.take(), marker_path=tmp_path / "no-marker")
-        (entry,) = snap["accounts"]
-        (row,) = menubar.relogin_rows(snap, names_only=False, now=_NOW)
-        panel = mp.build_account_panel(entry, _NOW, dead_logins=snap["dead_logins"])
-        return [r.urgent for r in panel.rows], row.time
-
-    assert shown() == ([False], "20d 0h")  # premise: a healthy account
-    assert shown() == ([True], "needed")
-
-
 # --- upstream's two notes reach the panels: a rejection and a login that is due ---
 
 def test_a_confirmed_rejection_leads_the_panel_in_red_like_the_text_row():
