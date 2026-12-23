@@ -3858,8 +3858,10 @@ _BLANK_LOGIN = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": 
 
 
 def _full_login(tag):
+    """A login that holds tokens; its sign-in lasts another 20.6 days ("20d 14h")."""
     return json.dumps({"claudeAiOauth": {
         "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}", "expiresAt": 99999999999000,
+        "refreshTokenExpiresAt": int((time.time() + 20.6 * _DAY) * 1000),
     }})
 
 
@@ -3920,11 +3922,26 @@ def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
     app, switcher, helper, opened = relogin_store
     _live_login(switcher, *drawn)
     times = _draw_from_store(app, switcher, tmp_path)
-    assert (times["1"] == "needed") == (drawn[1] == _BLANK_LOGIN)  # what the menu still shows
+    assert times["1"] == ("needed" if drawn[1] == _BLANK_LOGIN else "20d 14h")  # what the menu still shows
     _live_login(switcher, *at_the_click)
 
     _press_relogin(app, "1")
     assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
+
+
+@pytest.mark.parametrize("signed_out, email, healthy", [
+    ("1", "a@example.com", "2"), ("2", "b@example.com", "1"),
+])
+def test_a_relogin_click_asks_about_the_account_that_was_clicked(
+    relogin_store, tmp_path, signed_out, email, healthy
+):
+    app, switcher, helper, opened = relogin_store
+    _live_login(switcher, email, _BLANK_LOGIN)
+    assert _draw_from_store(app, switcher, tmp_path) == {signed_out: "needed", healthy: "20d 14h"}
+
+    _press_relogin(app, healthy)
+    _press_relogin(app, signed_out)
+    assert opened == [(healthy, [helper, healthy]), (signed_out, [*_OWN, "login", signed_out])]
 
 
 def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store, tmp_path):
