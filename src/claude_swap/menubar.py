@@ -1394,6 +1394,15 @@ def _is_ascii_digits(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
+def _is_slot_number(text: str) -> bool:
+    """A slot number in the one form the tool writes: plain digits with no leading zero.
+
+    The tool numbers its slots from 1 (``_get_next_account_number``; a slot
+    named by the user is refused below 1), so ``0`` is none either.
+    """
+    return _is_ascii_digits(text) and not text.startswith("0")
+
+
 def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
     """The accounts that can be signed in again, the most urgent first.
 
@@ -1403,7 +1412,8 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     account's panel (``oauth.login_time_left``), so the divider and the notes
     agree. The two kinds ``cswap login`` refuses are left out: an API key, and
     an account added from a token that has only a placeholder address. So is a
-    slot of a roster edited by hand that is no number (``relogin_command``).
+    slot of a roster edited by hand whose number is not in the form the tool
+    writes (``_is_slot_number``, ``relogin_command``).
     A stored name is shown on one line, whatever it holds.
     """
     dead = snap.get("dead_logins") or ()
@@ -1412,7 +1422,7 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     keyed = []
     for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
         number = str(num)
-        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_ascii_digits(number):
+        if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
             continue
         expires_at = extra[0] if extra else None
         left = None if expires_at is None else expires_at - now
@@ -1585,11 +1595,12 @@ def relogin_command(
     same when ``live_signed_out`` is None, not known: the tool's command is
     right for every account, the helper only for one known not to be that.
 
-    Raises ValueError for a ``num`` that is not plain digits: ``cswap login``
-    would read a word there as an alias or an address, and so sign in some
-    other account. The launcher shows the message, as it does any failure.
+    Raises ValueError for a ``num`` that is no slot number as the tool writes
+    one (``_is_slot_number``): ``cswap login`` would read a word there as an
+    alias or an address, and so sign in some other account. The launcher
+    shows the message, as it does any failure.
     """
-    if not _is_ascii_digits(num):
+    if not _is_slot_number(num):
         raise ValueError(f"{num!r} is not an account number. Nothing was started.")
     problem = None
     if helper and live_signed_out is False:

@@ -1092,14 +1092,25 @@ def test_a_paused_account_keeps_its_relogin_row():
     ]
 
 
-_NOT_SLOT_NUMBERS = ["work", "", "-2", "2.0", " 2", "2\n", "\u0662", "\u00b2"]  # the last two: digits, not ASCII
+_NOT_SLOT_NUMBERS = [
+    "work", "", "-2", "2.0", " 2", "2\n",
+    "\u0662", "\u00b2",  # digits, not ASCII
+    "02", "010", "0", "00",  # the tool numbers its slots from 1 and writes no leading zero
+]
 
 
 @pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
-def test_relogin_rows_leave_out_a_slot_whose_number_is_not_digits(num):
+def test_relogin_rows_leave_out_a_slot_number_the_tool_does_not_write(num):
     # A roster edited by hand: ``cswap login work`` would look for an alias.
     assert [r.num for r in _relogin_rows(_login_row(num, 3 * _DAY), _login_row("2", 4 * _DAY))] == ["2"]
     assert _relogin_rows(_login_row(num, sentinel="no credentials")) == []
+
+
+def test_a_slot_number_with_a_leading_zero_does_not_disturb_the_order_of_the_rows():
+    # The rows go by the length of the number, then by its text, which is the
+    # order of numbers only without leading zeros: "02" would follow 9.
+    rows = _relogin_rows(*(_login_row(n, 4 * _DAY) for n in ("10", "9", "02", "2")))
+    assert [r.num for r in rows] == ["2", "9", "10"]
 
 
 def test_a_relogin_rows_account_text_is_one_line():
@@ -2560,7 +2571,7 @@ def test_relogin_command_for_the_signed_out_live_account_is_never_the_helper(lau
 
 
 @pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
-def test_no_relogin_command_is_built_for_a_number_that_is_not_digits(launched_as, tmp_path: Path, num):
+def test_no_relogin_command_is_built_for_a_number_the_tool_does_not_write(launched_as, tmp_path: Path, num):
     for helper in ("", str(_helper(tmp_path / "my tools"))):
         for signed_out in (True, False, None):
             with pytest.raises(ValueError, match="is not an account number. Nothing was started."):
