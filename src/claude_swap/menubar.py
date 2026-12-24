@@ -2753,7 +2753,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._refresh_finished()  # its hop has not landed yet, or never will
             for launcher in (self._dashboard, self._relogin):
                 while (error := launcher.take_error()) is not None:
-                    rumps.notification("claude-swap", launcher.job.open_failed, error)
+                    notify("claude-swap", launcher.job.open_failed, error)
             self._refresh_health_row()
 
         def _health(self, *, snap=None):
@@ -2842,7 +2842,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 )
             except Exception as e:  # never let a bad start crash the menu bar
                 self.switcher._logger.warning("auto-switch engine failed to start: %s", e)
-                rumps.notification("claude-swap", "Auto-switch failed to start", str(e))
+                notify("claude-swap", "Auto-switch failed to start", str(e))
                 self._engine_failure = str(e)
                 self._dirty = True  # the health row picks it up on the next tick
                 return
@@ -2929,17 +2929,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 events, self._engine_events = self._engine_events, []
             for ev in events:
                 if ev.kind == "switch" and not getattr(ev, "dry_run", False):
-                    rumps.notification("claude-swap", "Auto-switched account", ev.human())
+                    notify("claude-swap", "Auto-switched account", ev.human())
                     self.refresh_async()  # reflect the switch promptly
                 elif ev.kind == "account-quarantined":
-                    rumps.notification("claude-swap", "Account quarantined", ev.human())
+                    notify("claude-swap", "Account quarantined", ev.human())
                 elif ev.kind == "all-exhausted":
-                    rumps.notification("claude-swap", "All accounts exhausted", ev.human())
+                    notify("claude-swap", "All accounts exhausted", ev.human())
                 elif ev.kind == "config-warning":
                     # e.g. an autoswitch.model name no account reports — the
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
-                    rumps.notification("claude-swap", "Configuration warning", ev.human())
+                    notify("claude-swap", "Configuration warning", ev.human())
                 elif ev.kind == "error":
                     # A failed tick. The engine retries by itself, so dropping
                     # this hid a switch that could never succeed; say it once
@@ -2948,7 +2948,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
                         self.switcher._logger.warning("auto-switch %s", ev.human())
-                        rumps.notification("claude-swap", "Auto-switch error", ev.human())
+                        notify("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us
                     # stopping it. Before this the reference stayed set: the
@@ -2962,7 +2962,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                             "usage but will not switch until it is restarted",
                             self._engine_failure,
                         )
-                        rumps.notification(
+                        notify(
                             "claude-swap",
                             "Auto-switch stopped",
                             f"{self._engine_failure}. Open the menu to restart it.",
@@ -3461,7 +3461,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 return False
 
         def _notify_switched(self):
-            rumps.notification(
+            notify(
                 "claude-swap",
                 "Account switched",
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
@@ -3870,13 +3870,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 else:
                     rumps.alert(title="claude-swap", message=outcome[1])
             if not_saved and quitting:
-                # A notification would not outlive the process.
+                # An alert is seen before the process ends; a notification that
+                # falls back to the library would not outlive it.
                 rumps.alert(
                     title="claude-swap",
                     message="Rename not saved: another cswap process was busy",
                 )
             elif not_saved:
-                rumps.notification(
+                notify(
                     "claude-swap", "Could not rename", "Another cswap process is busy, try again"
                 )
             if toggled:

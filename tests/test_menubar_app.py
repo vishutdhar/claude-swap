@@ -90,6 +90,16 @@ class _NoFetch:
         raise RuntimeError("tests never fetch")
 
 
+@pytest.fixture(autouse=True)
+def no_notice_runner(monkeypatch):
+    """No test here posts a real notice.
+
+    With no runner named, ``notify`` starts no program and hands each notice
+    to the library, where the tests have their stand-in.
+    """
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", None)
+
+
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.setattr(rumps.rumps, "application_support", lambda _name: str(tmp_path))
@@ -3432,6 +3442,49 @@ def test_a_failed_dashboard_open_is_one_notification_on_the_next_sync_tick(app, 
     assert notes == [("claude-swap", "Could not open dashboard", "Terminal said no")]
     app.on_sync_tick(None)
     assert len(notes) == 1  # taken once, not repeated on every tick
+
+
+# --- notices: each with its words, and none of a test reaches the system ------------------
+
+def test_every_notice_of_the_app_reaches_the_stand_in_and_starts_no_program(rotation, notes, monkeypatch):
+    import subprocess
+
+    from claude_swap import autoswitch
+
+    def refuse(*_a, **_kw):
+        raise RuntimeError("no settings")
+
+    monkeypatch.setattr(autoswitch, "AutoSwitchEngine", refuse)
+    app = rotation()
+    # ``pytest.fail`` is no Exception, so ``notify`` cannot take it for a runner that failed.
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, *_a, **_kw: pytest.fail(f"a notice started {argv}"))
+
+    app._start_engine()
+    app._engine = hosted = _FakeEngine(None, None, None)
+    told = [
+        ("Auto-switched account", autoswitch.SwitchEvent("at-limit", {"number": 1}, {"number": 2})),
+        ("Account quarantined", autoswitch.QuarantineEvent("2", "b@example.com", "invalid_grant")),
+        ("All accounts exhausted", autoswitch.AllExhaustedEvent(None)),
+        ("Configuration warning", autoswitch.ConfigWarningEvent("no account reports this model")),
+        ("Auto-switch error", autoswitch.ErrorEvent("no reading")),
+    ]
+    for _subtitle, event in told:
+        app._on_engine_event(event)
+    app._on_engine_event(menubar.EngineStoppedEvent(hosted, "RuntimeError: synthetic failure"))
+    app._rename_outcomes.append(("busy",))
+    app._dashboard._fail("Terminal said no")
+    app.on_sync_tick(None)
+    app._make_switch_to("2")(None)
+
+    assert notes == [
+        ("claude-swap", "Auto-switch failed to start", "no settings"),
+        *(("claude-swap", subtitle, event.human()) for subtitle, event in told),
+        ("claude-swap", "Auto-switch stopped", "RuntimeError: synthetic failure. Open the menu to restart it."),
+        ("claude-swap", "Could not rename", "Another cswap process is busy, try again"),
+        ("claude-swap", "Could not open dashboard", "Terminal said no"),
+        ("claude-swap", "Account switched",
+         "Switch takes effect within ~30s \u2014 restart Claude Code to apply immediately."),
+    ]
 
 
 # --- a dead login's panel row is urgent by its sentinel (upstream's numbered note) ----

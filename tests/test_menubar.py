@@ -8,6 +8,7 @@ tested there.
 
 from __future__ import annotations
 
+import ast
 import datetime as _dt
 import errno
 import json
@@ -2818,6 +2819,30 @@ def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(libr
     menubar.notify(*_NOTICE)
     assert library == [_NOTICE]
     assert len(_notice_lines(caplog)) == 1
+
+
+def _uses_of_the_librarys_notice(source: str) -> list[str]:
+    """The function around each place that takes ``notification`` from a module or an object."""
+    def walk(node, inside):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Attribute) and child.attr == "notification":
+                yield inside
+            elif isinstance(child, ast.ImportFrom) and any(a.name == "notification" for a in child.names):
+                yield inside
+            named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            yield from walk(child, child.name if named else inside)
+
+    return list(walk(ast.parse(source), ""))
+
+
+def test_only_notify_asks_the_library_to_post_a_notice():
+    package = Path(menubar.__file__).parent
+    uses = [
+        (path.relative_to(package).as_posix(), inside)
+        for path in sorted(package.rglob("*.py"))
+        for inside in _uses_of_the_librarys_notice(path.read_text(encoding="utf-8"))
+    ]
+    assert uses == [("menubar.py", "notify")]
 
 
 # --- snapshot worker logging --------------------------------------------------------
