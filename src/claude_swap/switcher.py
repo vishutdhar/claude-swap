@@ -2932,9 +2932,11 @@ class ClaudeAccountSwitcher:
 
         Raises when the read fails, which no time would hide: ConfigError for
         the roster or the live config, CredentialReadError for the login
-        itself. A Keychain failure that the login file covered counts as one,
-        as in :meth:`live_login_signed_out`: the file can be behind the
-        Keychain.
+        itself. A login can be stored in two places, a file and the Keychain,
+        and a failure of one counts as a failed read also when the other
+        answered: the one that failed can hold the newer login. For the live
+        login that is the Keychain, as in :meth:`live_login_signed_out`; for a
+        stored one it is the file, which wins over a Keychain copy.
 
         Writes nothing to the store, the Keychain or the config, fetches
         nothing and takes no account lock, so it can run beside a snapshot
@@ -2955,7 +2957,11 @@ class ClaudeAccountSwitcher:
                 active = self._read_active_credentials()
             login, unreadable = active.value, active.degraded or active.value is None
         else:
-            login, unreadable = self._read_account_credentials_ex(num, email)
+            # Not the ``_ex`` read: its verdict is of the value it returns, and
+            # a file that failed is no part of it once the Keychain answered.
+            failed: list = []
+            login = self._store._read_account_credentials(num, email, failed)
+            unreadable = bool(failed)
         if unreadable:
             raise CredentialReadError(f"The login of Account-{num} could not be read")
         return LoginExpiry(held=True, expires_at=oauth.login_expires_at_epoch(login))

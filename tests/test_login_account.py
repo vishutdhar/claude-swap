@@ -4,6 +4,7 @@ The sign-in itself is `signin.run`, replaced here by the `SignIn` it would
 return; these tests are about which slot a completed sign-in lands in and
 what is left untouched.
 """
+import errno
 import json
 import os
 from functools import partial
@@ -909,6 +910,36 @@ def test_a_keychain_that_does_not_answer_has_no_answer_for_any_account(
             _ends_at(s, num)
 
 
+@pytest.mark.parametrize("refused", ["read_bytes", "stat"], ids=["the file refuses", "its folder refuses"])
+def test_a_login_file_that_cannot_be_read_beside_an_older_keychain_copy_has_no_answer(
+    temp_home: Path, monkeypatch, block_real_keychain, refused
+):
+    """The file wins over a Keychain copy, which can be a stale one. Were the
+    Keychain's time taken while the file is refused, the login that is in the
+    file all along would look like a renewal once it can be read again."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.platform, store = Platform.MACOS, s._store
+    store._delete_account_credentials("2", "b@example.com")
+    block_real_keychain.data[
+        (credentials.SECURITY_SERVICE, store._backup_username("2", "b@example.com"))
+    ] = _creds_until("older", 1000)
+    store._write_backup_enc("2", "b@example.com", _creds_until("newer", 2000))
+    login_file, real = store._backup_enc_path("2", "b@example.com"), getattr(Path, refused)
+
+    def refuse(path, *args, **kwargs):
+        if path == login_file:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    with monkeypatch.context() as while_refused:
+        while_refused.setattr(Path, refused, refuse)
+        # Premise: the store itself goes on to the Keychain, and says the read went well.
+        assert s._read_account_credentials_ex("2", "b@example.com") == (_creds_until("older", 1000), False)
+        with pytest.raises(CredentialReadError):
+            _ends_at(s, "2")
+    assert _ends_at(s, "2") == 2000.0
+
+
 @pytest.mark.parametrize("torn", ["config", "roster"])
 def test_a_store_that_cannot_be_read_has_no_answer_for_when_a_sign_in_ends(temp_home: Path, torn):
     """Without the config nobody can say which login is the account's: a time
@@ -934,8 +965,8 @@ def test_a_slot_that_holds_another_account_or_none_is_an_answer_and_its_login_is
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     s._write_credentials(_creds_until("live1", 3000))
     _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
-    for read in ("_read_account_credentials_ex", "_read_account_credentials", "_read_active_credentials"):
-        monkeypatch.setattr(s, read, lambda *_a, **_kw: pytest.fail("a login was read"))
+    for read in ("_read_account_credentials", "_read_active_credentials"):  # what every read of a login ends in
+        monkeypatch.setattr(s._store, read, lambda *_a, **_kw: pytest.fail("a login was read"))
     assert s.read_login_expires_at(num, email, org) == LoginExpiry(held=False, expires_at=None)
 
 
