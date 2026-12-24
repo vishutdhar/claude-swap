@@ -2933,11 +2933,13 @@ def test_a_background_sign_in_has_three_ends_and_four_reasons():
 
 # --- what the notice at the end says --------------------------------------------------
 
-def _relogin_notice(result, *, names_only=True, alias="Mon", email="mon@example.com", org="", by_now=None, **end):
-    """The notice for a click on account 1, when the menu holds the accounts
+def _relogin_notice(
+    result, *, names_only=True, num="1", alias="Mon", email="mon@example.com", org="", by_now=None, **end
+):
+    """The notice for a click on account ``num``, when the menu holds the accounts
     ``by_now`` at the tick (None: the one of the click, still in its slot)."""
-    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email=email, org=org))
-    accts = [_login_row("1", 6 * _DAY, alias=alias, email=email, org=org)] if by_now is None else by_now
+    (clicked,) = _relogin_rows(_login_row(num, 6 * _DAY, email=email, org=org))
+    accts = [_login_row(num, 6 * _DAY, alias=alias, email=email, org=org)] if by_now is None else by_now
     return menubar.relogin_notice(
         menubar.ReloginEnd(menubar.ReloginResult[result], **end), clicked,
         menubar._adapt_snapshot(_FakeSnap(accts)), names_only=names_only, now=_NOW,
@@ -3018,28 +3020,33 @@ def test_a_notice_names_an_account_the_menu_does_not_hold_by_its_number_alone(by
 
 @pytest.mark.parametrize("names_only", [True, False])
 @pytest.mark.parametrize("alias", [None, "Mon"])
-@pytest.mark.parametrize("nums", [("1", "3"), ("3", "4")], ids=["in its slot too", "in two others"])
-def test_a_notice_names_an_account_in_two_slots_as_the_clicked_row_does_while_it_is_there(nums, alias, names_only):
+@pytest.mark.parametrize("nums, clicked", [(("1", "3"), "1"), (("1", "3"), "3"), (("3", "4"), "1")], ids=[
+    "in its slot, listed first, and another", "in its slot, listed second, and another", "in two others",
+])
+def test_a_notice_names_an_account_in_two_slots_as_the_clicked_row_does_while_it_is_there(
+    nums, clicked, alias, names_only
+):
     # A roster edited by hand can hold one account twice. What the person
     # clicked is a row; with that row gone, either of the others could be meant.
     aliases = {nums[0]: alias, nums[1]: "Wed"}
     by_now = [_login_row(n, 6 * _DAY, alias=aliases[n], email="mon@example.com", org="org-a") for n in nums]
-    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    how = {"num": clicked, "org": "org-a", "by_now": by_now, "names_only": names_only}
     rows = {row.num: row.account.split()[1:] for row in _relogin_rows(*by_now, names_only=names_only)}
-    name = " ".join(rows["1"]) if "1" in rows else None
+    name = " ".join(rows[clicked]) if clicked in rows else None
     subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
     assert subtitle == f"{name or 'Account 1'} is signed in again"
     subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.ENDED, **how)
     assert subtitle == f"The sign-in of {name or 'account 1'} did not finish"
 
 
-@pytest.mark.parametrize("nums, name", [
-    (("1", "3"), "in slot 1"),  # still in the slot that was clicked, whoever else has its address
-    (("3",), "in slot 3"),
-    (("3", "4"), "Account 1"),  # either could be the one
+@pytest.mark.parametrize("nums, clicked, name", [
+    (("1", "3"), "1", "in slot 1"),  # still in the slot that was clicked, whoever else has its address,
+    (("1", "3"), "3", "in slot 3"),  # and whichever of the two is listed first
+    (("3",), "1", "in slot 3"),
+    (("3", "4"), "1", "Account 1"),  # either could be the one
 ])
-def test_a_notice_for_an_account_known_by_its_address_alone_names_one_that_fits_for_certain(nums, name):
-    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email="mon@example.com"))
+def test_a_notice_for_an_account_known_by_its_address_alone_names_one_that_fits_for_certain(nums, clicked, name):
+    (clicked,) = _relogin_rows(_login_row(clicked, 6 * _DAY, email="mon@example.com"))
     accts = [_login_row(n, 6 * _DAY, alias=f"in slot {n}", email="mon@example.com", org=f"org-{n}") for n in nums]
     subtitle, _message = menubar.relogin_notice(
         menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_NOW + _DAY), replace(clicked, org=None),
