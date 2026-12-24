@@ -3878,8 +3878,9 @@ def _real_runs(folder: Path, *, patience=30):
         return menubar.start_relogin_helper([sys.executable, *argv])
 
     def start_thread(target):
-        threads.append(threading.Thread(target=target, daemon=True))
-        threads[-1].start()
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        threads.append(thread)  # once it has started: one the system refused cannot be waited for
 
     def make(body, *, python=sys.executable, **how):
         helper = program("renew-login", _HELPER_PROGRAM + body, python)
@@ -4166,6 +4167,18 @@ def test_a_test_fails_when_a_lock_stays_held(tmp_path, somebodys_lock, raised):
             assert somebodys_lock.acquire()
             if raised:
                 raise RuntimeError("the test failed")
+
+
+def test_the_end_of_a_test_does_not_wait_for_a_thread_the_system_refused(tmp_path, monkeypatch):
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    with _real_runs(tmp_path / "my tools") as helper_runs:
+        runs, helper = helper_runs.make("")
+        with monkeypatch.context() as refused:
+            refused.setattr(threading.Thread, "start", refuse)
+            runs.start(_ROW, [helper, "2"], None)
+        assert helper_runs.end_of(runs) == _did_not_finish("NOT_STARTED")
 
 
 def test_a_test_that_does_not_take_the_end_of_its_run_fails_as_one_that_left_it_going(tmp_path):

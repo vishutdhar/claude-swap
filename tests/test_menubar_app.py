@@ -4155,8 +4155,9 @@ class _Background:
             self.processes[-1].end(-9 if kill else -15)
 
     def start_thread(self, target):
-        self.threads.append(threading.Thread(target=target, daemon=True))
-        self.threads[-1].start()
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        self.threads.append(thread)  # once it has started: one the system refused cannot be waited for
 
     def wait_for_start(self, count=1):
         """Until ``count`` helpers have started: the last one's process is there, to be ended."""
@@ -4279,6 +4280,21 @@ def test_a_background_stand_in_ends_a_process_that_starts_while_the_test_ends(ap
     finally:
         release.set()
         worker.join(30)
+
+
+def test_the_end_of_a_test_does_not_wait_for_a_background_thread_the_system_refused(
+    app, notes, background, monkeypatch
+):
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(app._relogin, "_start_thread", lambda target: target())  # the click's own is not refused
+    with monkeypatch.context() as refused:
+        refused.setattr(threading.Thread, "start", refuse)
+        _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert [message for _app, _subtitle, message in notes] == [f"The helper could not be started. {_CLICK_AGAIN}"]
+    background.close()  # as the end of each test does
 
 
 def _relogin_titles(app):
