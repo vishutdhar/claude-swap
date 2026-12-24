@@ -2060,12 +2060,12 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
                 capture_output=True,
                 timeout=NOTICE_TIMEOUT,
             )
+            status = getattr(proc, "returncode", None)  # guarded too: ``run`` may give back anything
+            if status == 0:
+                return
+            failure = "no status" if status is None else f"status {status}"
         except Exception as exc:
             failure = type(exc).__name__
-        else:
-            if proc.returncode == 0:
-                return
-            failure = f"status {proc.returncode}"
     log.debug("notice not confirmed by the script runner (%s); trying the library", failure)
     try:
         import rumps  # lazy, as everywhere here: this module loads without it

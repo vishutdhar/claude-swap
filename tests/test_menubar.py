@@ -2711,6 +2711,17 @@ def _raises(error):
     return run
 
 
+class _Unreadable:
+    """What a runner gave back when even asking it for its status is an error."""
+
+    def __init__(self, said):
+        self._said = said
+
+    @property
+    def returncode(self):
+        raise RuntimeError(self._said)
+
+
 # How the runner can fail to post, and the word for it in the log. Each error
 # carries the script, as a real one can.
 _NOT_POSTED = [
@@ -2723,6 +2734,11 @@ _NOT_POSTED = [
     pytest.param(_raises(lambda argv, said: RuntimeError(said)), "RuntimeError", id="any-other-error"),
     pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), "status 1", id="refused"),
     pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), "status -9", id="killed"),
+    pytest.param(lambda argv, **kw: None, "no status", id="no-result"),
+    pytest.param(lambda argv, **kw: object(), "no status", id="a-result-with-no-status"),
+    pytest.param(
+        lambda argv, **kw: _Unreadable(kw["input"].decode("utf-8")), "RuntimeError", id="a-status-that-cannot-be-read",
+    ),
 ]
 
 
