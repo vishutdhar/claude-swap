@@ -2787,6 +2787,12 @@ _NOT_POSTED = [
     pytest.param(
         lambda argv, **kw: _Unreadable(kw["input"].decode("utf-8")), "RuntimeError", id="a-status-that-cannot-be-read",
     ),
+    # Only a plain integer is a status. The text is one ``_notice_lines`` finds in any line of the log.
+    pytest.param(lambda argv, **kw: _Proc("unsent@example.com"), "no status", id="a-text-as-status"),
+    pytest.param(lambda argv, **kw: _Proc("0"), "no status", id="zero-as-a-text"),
+    pytest.param(lambda argv, **kw: _Proc(0.0), "no status", id="zero-as-a-float"),
+    pytest.param(lambda argv, **kw: _Proc(False), "no status", id="false-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(True), "no status", id="true-as-status"),
 ]
 
 

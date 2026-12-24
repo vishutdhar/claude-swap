@@ -2068,9 +2068,12 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
                 timeout=NOTICE_TIMEOUT,
             )
             status = getattr(proc, "returncode", None)  # guarded too: ``run`` may give back anything
-            if status == 0:
+            if type(status) is not int:  # a boolean is none either; what it is stays out of the log
+                failure = "no status"
+            elif status == 0:
                 return
-            failure = "no status" if status is None else f"status {status}"
+            else:
+                failure = f"status {status}"
         except Exception as exc:
             failure = type(exc).__name__
     _debug_notice("notice not confirmed by the script runner (%s); trying the library", failure)
