@@ -2677,10 +2677,11 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
     )
 
 
-# Each text names an account, as a notice can. No other test uses the domain,
-# so a line that holds a piece of these texts is about this notice.
-_NOTICE = ("title one@notice.example", "subtitle two@notice.example", "message three@notice.example")
-_MARKS = ("title one", "subtitle two", "message three", "@notice.example")
+# Each text names an account, as a notice can. The words are made up: no other
+# text of the suite has one of them and none is part of another, so a line
+# that holds one is about this notice.
+_NOTICE = ("vorbelun@wubnik.example", "quimtaz@wubnik.example", "drespolk@wubnik.example")
+_MARKS = ("vorbelun", "quimtaz", "drespolk", "@wubnik.example")
 
 
 @pytest.fixture
@@ -2899,37 +2900,47 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
 
 
 @pytest.mark.parametrize("given, found", [
-    pytest.param({"msg": "about %s", "args": ("title one",)}, ["title one"], id="in-its-line"),
+    pytest.param({"msg": "about %s", "args": (_MARKS[0],)}, [_MARKS[0]], id="in-its-line"),
     pytest.param(
-        {"msg": "about %.0s", "args": ("subtitle two",)}, ["subtitle two"], id="in-an-argument-the-line-does-not-show",
+        {"msg": "about %.0s", "args": (_MARKS[1],)}, [_MARKS[1]], id="in-an-argument-the-line-does-not-show",
     ),
-    pytest.param({"msg": "about", "notice": "message three"}, ["message three"], id="in-an-extra-value"),
+    pytest.param({"msg": "about", "notice": _MARKS[2]}, [_MARKS[2]], id="in-an-extra-value"),
     pytest.param(
         {"msg": "about", "exc_info": (Exception, type("_", (Exception,), {"__str__": lambda _: _NOTICE[0]})(), None)},
-        ["title one", "@notice.example"], id="in-the-words-of-its-error",
+        [_MARKS[0], _MARKS[3]], id="in-the-words-of-its-error",
     ),
     # An error names its file only as text, so the text of each value is read too.
-    pytest.param({"msg": "about", "failure": _ABSENT}, [*_MARKS[2:]], id="in-the-text-of-an-extra-value"),
+    pytest.param({"msg": "about", "failure": _ABSENT}, [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-extra-value"),
     pytest.param(
-        {"msg": "about %.0s", "args": (_ABSENT,)}, [*_MARKS[2:]], id="in-the-text-of-an-argument-the-line-does-not-show",
+        {"msg": "about %.0s", "args": (_ABSENT,)}, [_MARKS[2], _MARKS[3]],
+        id="in-the-text-of-an-argument-the-line-does-not-show",
     ),
     pytest.param(
-        {"msg": "about", "args": {"failure": _ABSENT}}, [*_MARKS[2:]], id="in-the-text-of-an-argument-given-by-name",
+        {"msg": "about", "args": {"failure": _ABSENT}}, [_MARKS[2], _MARKS[3]],
+        id="in-the-text-of-an-argument-given-by-name",
     ),
     pytest.param(
         {"msg": "about", "failure": type("_", (Exception,), {"__str__": lambda _: "failed"})(_NOTICE[2])},
-        [*_MARKS[2:]], id="in-an-extra-value-whose-text-leaves-it-out",
+        [_MARKS[2], _MARKS[3]], id="in-an-extra-value-whose-text-leaves-it-out",
     ),
     # What cannot be written hides nothing that stands beside it.
     pytest.param(
-        {"msg": "about %s", "args": (_Unwritable(),), "failure": _ABSENT}, [*_MARKS[2:]],
+        {"msg": "about %s", "args": (_Unwritable(),), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
         id="beside-an-argument-that-cannot-be-written",
     ),
     pytest.param(
-        {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)}, [*_MARKS[2:]],
-        id="in-the-words-of-its-error-when-its-line-cannot-be-written",
+        {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)},
+        [_MARKS[2], _MARKS[3]], id="in-the-words-of-its-error-when-its-line-cannot-be-written",
     ),
-    pytest.param({"msg": "about %s", "args": ("title two",)}, [], id="nowhere"),
+    # The words of another line, or of a folder it came from, are not the notice's.
+    pytest.param(
+        {"msg": "%s, but no title one: retry the message three times", "args": ("a subtitle two lines long",)}, [],
+        id="not-in-an-ordinary-sentence",
+    ),
+    pytest.param(
+        {"msg": "about", "pathname": "/tmp/subtitle one/message three/title/runner.py"}, [],
+        id="not-in-the-path-of-its-source",
+    ),
 ])
 def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found):
     assert _marks_in(logging.makeLogRecord(given)) == found
