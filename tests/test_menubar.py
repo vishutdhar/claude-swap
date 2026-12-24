@@ -2973,11 +2973,19 @@ def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library
 
 @pytest.fixture
 def notify_in_silence(every_record, capfd):
-    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that came meanwhile."""
-    def post(run=None):
+    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that came meanwhile.
+
+    ``passing`` is the very object that has to pass through ``notify``, when one has to.
+    """
+    def post(run=None, *, passing=None):
         records = []
         every_record(records.append)
-        menubar.notify(*_NOTICE, run=run)
+        if passing is None:
+            menubar.notify(*_NOTICE, run=run)
+        else:
+            with pytest.raises(type(passing)) as caught:
+                menubar.notify(*_NOTICE, run=run)
+            assert caught.value is passing
         printed = capfd.readouterr()
         logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
         # An app that another test left running on a thread may write beside it.
@@ -3052,7 +3060,7 @@ def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, m
     SystemExit,
     asyncio.CancelledError,
 ])
-def test_what_is_no_error_in_pythons_sense_passes_through_notify(monkeypatch, kind, where):
+def test_what_is_no_error_in_pythons_sense_passes_through_notify(monkeypatch, notify_in_silence, kind, where):
     assert not issubclass(kind, Exception)  # premise; the futures' own cancellation is one, see _NOT_POSTED
     raised, asked = kind(), []
 
@@ -3070,9 +3078,7 @@ def test_what_is_no_error_in_pythons_sense_passes_through_notify(monkeypatch, ki
         "the-library": lambda argv, **kw: _Proc(1),
     }[where]
     monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
-    with pytest.raises(kind) as caught:
-        menubar.notify(*_NOTICE, run=run)
-    assert caught.value is raised
+    notify_in_silence(run, passing=raised)
     assert asked == ([_NOTICE] if where == "the-library" else [])  # after the runner it ends there
 
 
