@@ -3114,7 +3114,7 @@ def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library
 
 @pytest.fixture
 def notify_in_silence(every_record, capfd):
-    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that came meanwhile.
+    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that was made during the call.
 
     ``passing`` is the very object that has to pass through ``notify``, when one has to.
     """
@@ -3127,12 +3127,14 @@ def notify_in_silence(every_record, capfd):
             with pytest.raises(type(passing)) as caught:
                 menubar.notify(*_NOTICE, run=run)
             assert caught.value is passing
+        # The call is over: a record of what follows is none of its own. To read
+        # a record can make another, and to read that too could go on for ever.
+        made, here = tuple(records), threading.get_ident()
         printed = capfd.readouterr()
         logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
-        made = tuple(records)  # to read a record can make another, and to read that one too could go on for ever
+        assert "a line of this test" in [r.msg for r in records[len(made):] if r.thread == here]
         # An app that another test left running on a thread may write beside it.
-        mine = [r.getMessage() for r in made if r.thread == threading.get_ident()]
-        assert mine == ["a line of this test"]
+        assert [r.getMessage() for r in made if r.thread == here] == []
         # No thread writes a line that holds a piece of the notice.
         assert [(r.getMessage(), marks) for r in made if (marks := _marks_in(r))] == []
         assert (printed.out, printed.err) == ("", "")
@@ -3213,6 +3215,33 @@ def test_the_check_of_silence_reads_no_record_that_its_own_reading_makes(library
 
     notify_in_silence(run)
     assert len(read) == 1  # the worker's record alone
+
+
+@pytest.mark.parametrize("kind", [None, KeyboardInterrupt], ids=["returned", "raised"])
+def test_a_record_that_is_made_when_the_call_is_over_is_none_of_the_calls(
+    library, monkeypatch, caplog, capfd, notify_in_silence, kind,
+):
+    passing, streams = kind and kind(), capfd.readouterr
+
+    def run(_argv, **_kwargs):
+        if passing is not None:
+            raise passing
+        return _Proc(0)
+
+    def read():
+        logging.getLogger("claude-swap").debug(_NOTICE[2])
+        return streams()
+
+    monkeypatch.setattr(capfd, "readouterr", read)  # the check reads the streams through this very object
+    made = notify_in_silence(run, passing=passing)
+    assert _NOTICE[2] in caplog.messages  # premise: the line was written, as the streams were read
+    assert [r.msg for r in made if r.thread == threading.get_ident()] == []  # nor the check's own line
+
+
+def test_the_check_of_silence_fails_where_no_line_of_the_tools_log_is_seen(library, monkeypatch, notify_in_silence):
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "disabled", True)
+    with pytest.raises(AssertionError, match="a line of this test"):
+        notify_in_silence(lambda argv, **kw: _Proc(0))
 
 
 @pytest.fixture
