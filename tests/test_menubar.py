@@ -3080,15 +3080,24 @@ def test_notify_is_as_silent_with_the_tools_own_starter(monkeypatch, notify_in_s
     assert started == ["runner"]  # premise: the starter was asked
 
 
-def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(library, notify_in_silence):
+def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(library, monkeypatch, notify_in_silence):
+    alone = logging.getLogger("claude-swap.test-alone")
+    monkeypatch.setattr(alone, "handlers", [logging.NullHandler()])
+    monkeypatch.setattr(alone, "propagate", False)
+
+    def lines():
+        alone.debug("ok %s", _Unwritable())  # no handler writes it out, so nobody has seen that it cannot be
+        logging.getLogger("claude-swap").debug("a line of another thread")
+
     def run(_argv, **_kwargs):
-        worker = threading.Thread(target=logging.getLogger("claude-swap").debug, args=("a line of another thread",))
+        worker = threading.Thread(target=lines)
         worker.start()
         worker.join()
         return _Proc(0)
 
-    said = [r.getMessage() for r in notify_in_silence(run)]
-    assert "a line of another thread" in said  # premise: it came during the call
+    made = notify_in_silence(run)
+    assert [r.msg for r in made if r.name == alone.name] == ["ok %s"]  # premise: both came during the call
+    assert "a line of another thread" in [*_readable(*(r.getMessage for r in made))]
 
 
 def test_the_check_of_silence_reads_no_record_that_its_own_reading_makes(library, notify_in_silence):
