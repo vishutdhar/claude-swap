@@ -3940,6 +3940,21 @@ def test_a_test_that_does_not_take_the_end_of_its_run_fails_as_one_that_left_it_
         assert helper_runs.status() == 0 and runs.running is _ROW  # premise: it has ended, and nobody was told
 
 
+def test_the_end_of_a_test_gives_a_run_the_long_bound_to_end_its_helper(tmp_path):
+    # The test names no patience of its own. With a shorter wait a helper that is
+    # about to end would be given up on a machine that is busy.
+    waits = []
+    helper = SimpleNamespace(
+        pid=4242, returncode=0, poll=lambda: None, kill=lambda: None, wait=lambda timeout: waits.append(timeout)
+    )
+    with _a_test_that_fails(tmp_path, raised=False) as helper_runs:
+        runs, _path = helper_runs.make(
+            "", start_process=lambda _argv: helper, signal_process=lambda _pid, *, kill: None
+        )
+        runs.start(_ROW, [_HELPER, "2"], None)
+    assert waits == [30, 30]  # the run's own wait, and then the one the end of the test has itself
+
+
 @_both_ways
 def test_a_test_whose_thread_does_not_end_fails_and_leaves_the_helper_to_that_thread(tmp_path, raised):
     # The thread is held right before it signals its helper by the number. Were
