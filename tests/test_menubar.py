@@ -2706,18 +2706,32 @@ def failing_library(monkeypatch):
 
 
 @pytest.fixture
-def every_record(caplog):
-    """Has the function a test gives it called with every log record of the process, of any level."""
-    root, handler = logging.getLogger(), logging.Handler()
+def every_level(caplog):
+    """The root logger and the tool's make a record of a call of any level."""
     for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
         caplog.set_level(1, logger=logger)
 
-    def give_to(emit):
-        handler.emit = emit
-        root.addHandler(handler)
+
+@pytest.fixture
+def every_record(every_level):
+    """Has the function a test gives it called with every log record of the process, as it is made.
+
+    A handler on the root logger is not given the record of a logger that
+    keeps its records to itself. The ``extra`` of a call is put on its record
+    after this, so a test reads the records when the call is over.
+    """
+    before = logging.getLogRecordFactory()
+
+    def give_to(see):
+        def make(*args, **kwargs):
+            record = before(*args, **kwargs)
+            see(record)
+            return record
+
+        logging.setLogRecordFactory(make)
 
     yield give_to
-    root.removeHandler(handler)
+    logging.setLogRecordFactory(before)
 
 
 def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch):
@@ -2946,6 +2960,17 @@ def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found)
     assert _marks_in(logging.makeLogRecord(given)) == found
 
 
+def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library, monkeypatch, every_record):
+    alone, own, written, records = logging.getLogger("claude-swap.test-alone"), logging.Handler(), [], []
+    own.emit = lambda record: written.append(record.getMessage())
+    monkeypatch.setattr(alone, "handlers", [own])
+    monkeypatch.setattr(alone, "propagate", False)  # so the root logger's handlers are never given them
+    every_record(records.append)
+    menubar.notify(*_NOTICE, run=lambda argv, **kw: alone.debug(_NOTICE[2]) or _Proc(0))
+    assert written == [_NOTICE[2]]  # premise: it came during the call
+    assert [_marks_in(r) for r in records if r.name == alone.name] == [[_MARKS[2], _MARKS[3]]]
+
+
 @pytest.fixture
 def notify_in_silence(every_record, capfd):
     """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that came meanwhile."""
@@ -3007,16 +3032,18 @@ def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(lib
     assert "a line of another thread" in said  # premise: it came during the call
 
 
-def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, every_record):
+def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, monkeypatch, caplog, every_level):
     here = threading.get_ident()
 
     def refuse(record):
         if record.thread == here:  # the logger is shared: a line of another thread is let be
             raise OSError(errno.ENOSPC, "No space left on device")
 
-    every_record(refuse)
+    monkeypatch.setattr(caplog.handler, "emit", refuse)  # a handler of the root logger, there for this test alone
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
     assert library == ["runner", _NOTICE]
+    with pytest.raises(OSError):  # premise: a line of the tool's log reaches it
+        logging.getLogger("claude-swap").debug("a line of this test")
 
 
 @pytest.mark.parametrize("where", ["the-runners-call", "the-read-of-its-status", "the-library"])
