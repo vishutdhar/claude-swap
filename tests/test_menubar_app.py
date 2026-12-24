@@ -3455,7 +3455,7 @@ def test_every_notice_of_the_app_reaches_the_stand_in_and_starts_no_program(rota
         raise RuntimeError("no settings")
 
     monkeypatch.setattr(autoswitch, "AutoSwitchEngine", refuse)
-    app = rotation()
+    app = rotation(show_codex=False)  # no notice comes from that panel, and its worker could outlive this test
     # ``pytest.fail`` is no Exception, so ``notify`` cannot take it for a runner that failed.
     monkeypatch.setattr(subprocess, "Popen", lambda argv, *_a, **_kw: pytest.fail(f"a notice started {argv}"))
 
