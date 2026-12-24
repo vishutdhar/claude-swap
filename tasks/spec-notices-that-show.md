@@ -25,7 +25,7 @@ Every notice the menu bar app posts is seen on macOS 27.
 
 1. **Through the system's script runner.** The program is `/usr/bin/osascript`, named by one constant of the module. Its arguments hold nothing of the notice: the script goes to its standard input. The arguments of a running program can be read by other programs on the same Mac, and a notice can name an account. The script is one statement: `display notification <message> with title <title> subtitle <subtitle>`, each text as a string of the script's language (3.3). The call has a limit of 10 seconds. When the runner ends with status 0 the notice is posted, and nothing more is done.
 2. **Through the library, as before**, when step 1 did not post: the constant names no runner, the runner is not there, it could not be started, it ran out of time, it ended with another status, or its result carries no status. Only a plain whole number is a status: anything else a result carries in its place (a text, a truth value) counts as none and is not written to the log. One line at the debug level says which; it holds none of the three texts. An error is named in it by the module's own rule for a log (`_class_name`): the name of its class only when a trusted module really holds that class under that name, and a neutral word for any other, since a class built at run time can carry any text as its name.
-3. **Not at all**, when the library raises as well: one more line at the debug level, with the error named by the same rule. `notify` never raises into its caller, and a debug line that cannot be written stops neither step 2 nor the caller. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
+3. **Not at all**, when the library raises as well: one more line at the debug level, with the error named by the same rule. That line is written after the handling of the library's error has ended: a log handler that cannot write prints the error that is being handled at that moment, and the library's error can quote the notice. `notify` never raises into its caller, and a debug line that cannot be written stops neither step 2 nor the caller. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
 
 ### 3.3 A text as a string of the script
 
@@ -62,6 +62,7 @@ The suite turns the runner off for the app's tests (the constant names none), so
 10. A log handler that raises: the library is still called once after a runner that did not post, and nothing is raised on either debug line.
 11. For each way a named runner does not post, the runner was tried exactly once before the library. With no runner named it is not tried at all.
 12. A status that is zero as a member of a subclass of the whole number type is no status.
+13. A log that cannot be written, after the library raised an error that quotes the notice: nothing of the notice is printed to the error stream.
 
 ## 6. Review
 
