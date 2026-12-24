@@ -3644,7 +3644,8 @@ def test_a_run_that_fails_ends_its_helper_before_the_line_about_it_is_written(mo
 
 @pytest.mark.parametrize("stopped", [True, False], ids=["a stop", "a run that fails"])
 def test_a_signal_that_could_not_be_sent_is_told_once_every_step_was_tried(monkeypatch, stopped):
-    # The same rule for the lines about the signals: a log that raises comes in between no two steps.
+    # The same rule for the lines about the signals: a log that raises comes in
+    # between no two steps, and it has none of them tried a second time.
     child = _Child(ends_on=())
 
     def poll():
@@ -3667,8 +3668,8 @@ def test_a_signal_that_could_not_be_sent_is_told_once_every_step_was_tried(monke
         runs.stop(_ROW)
     with pytest.raises(OSError, match="No space left on device"):
         threads.run_all()
-    steps = child.seen[:child.seen.index("a line")]
-    assert steps == [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)]
+    assert child.seen[:4] == [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)]
+    assert set(child.seen[4:]) == {"a line"}
     assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))
 
 
