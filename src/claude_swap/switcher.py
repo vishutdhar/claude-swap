@@ -2938,6 +2938,13 @@ class ClaudeAccountSwitcher:
         login that is the Keychain, as in :meth:`live_login_signed_out`; for a
         stored one it is the file, which wins over a Keychain copy.
 
+        A live login that could not be read for certain is a failed read for
+        every slot, not only for the one the live config names. Whose it is
+        decides which login is an account's own, and nobody knows that then:
+        a caller that compares two answers could have got them from two logins.
+        With ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` set the config alone decides
+        that (:meth:`_active_slot`), and the read fails for the account it names.
+
         Writes nothing to the store, the Keychain or the config, fetches
         nothing and takes no account lock, so it can run beside a snapshot
         pass on another thread.
@@ -2952,6 +2959,11 @@ class ClaudeAccountSwitcher:
         slot, active = None, None
         if named is not None:
             slot, active = self._active_slot(data, named[:2], cached=False)
+            # With the variable set that reads no live login and goes by the
+            # config alone. Without it, None is a read that raised.
+            by_login = not os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            if by_login and (active is None or active.degraded or active.value is None):
+                raise CredentialReadError("The login in use could not be read")
         if slot == num:
             if active is None:
                 active = self._read_active_credentials()

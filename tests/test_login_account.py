@@ -869,13 +869,67 @@ def test_a_login_that_carries_no_time_is_read_and_has_none(temp_home: Path, logi
     assert _until(s) == _snapshot_until(s) == {"1": None, "2": None}
 
 
-def test_a_live_login_that_cannot_be_read_has_no_answer_for_the_account_in_use(temp_home: Path):
+def test_a_live_login_that_cannot_be_read_has_no_answer_for_any_account(temp_home: Path):
+    """The live login says which account is in use, and with that which login
+    is the account's own. Nobody knows it then, for no slot."""
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
     get_credentials_path().mkdir()  # a read that fails on every system
+    for num in ("1", "2"):
+        with pytest.raises(CredentialReadError):
+            _ends_at(s, num)
+
+
+@pytest.mark.parametrize("how", ["no file beside it", "a login file beside it", "the read raises"])
+def test_a_live_login_not_read_for_certain_has_no_answer_for_the_account_it_is(
+    temp_home: Path, monkeypatch, block_real_keychain, how
+):
+    """The live config names account 1 while the live login is account 2's, and
+    account 2's stored one is older. Were that one's time taken while the
+    Keychain is silent, the live login's would look like a renewal once it
+    answers again, with nobody signed in in between."""
+    def locked(*_args, **_kwargs):
+        raise macos_keychain.KeychainError("keychain is locked")
+
+    def refused():
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.platform, store = Platform.MACOS, s._store
+    for num, email, ends_at in (("1", "a@example.com", 1000), ("2", "b@example.com", 2000)):
+        store._delete_account_credentials(num, email)
+        store._write_backup_enc(num, email, _creds_until(f"old{num}", ends_at))  # a file: no Keychain is asked for it
+    block_real_keychain.data[
+        (credentials.CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+    ] = _creds_until("old2", 3000)
+    # A Keychain that answers: the live login for the account in use, the stored one for the other.
+    assert _until(s) == {"1": 1000.0, "2": 3000.0}
+
+    if how == "the read raises":
+        monkeypatch.setattr(store, "_read_active_credentials", refused)
+    else:
+        monkeypatch.setattr(credentials, "_ACTIVE_READ_RETRY_DELAY", 0)
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+    if how == "a login file beside it":
+        get_credentials_path().write_text(_creds_until("old1", 2500), encoding="utf-8")
+    for num in ("1", "2"):
+        with pytest.raises(CredentialReadError):
+            _ends_at(s, num)
+
+
+def test_where_the_live_config_alone_says_who_is_in_use_a_silent_live_login_is_that_accounts_alone(
+    temp_home: Path, tmp_path, monkeypatch
+):
+    """With the variable set the live login is not asked whose it is
+    (``_active_slot``), so a read of it that fails leaves nothing open for
+    another account: both looks go to its stored login."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(tmp_path / "secure"))
+    get_credentials_path().mkdir(parents=True)
     with pytest.raises(CredentialReadError):
         _ends_at(s, "1")
-    assert _ends_at(s, "2") == 2000.0  # its own login could be read
+    assert _ends_at(s, "2") == 2000.0
 
 
 def test_a_stored_login_that_cannot_be_read_has_no_answer(temp_home: Path):

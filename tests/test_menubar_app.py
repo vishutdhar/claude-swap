@@ -25,6 +25,7 @@ import objc  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
+from claude_swap.credentials import ActiveCredentials  # noqa: E402
 from claude_swap.switcher import ClaudeAccountSwitcher, LoginExpiry  # noqa: E402
 from tests.test_menubar import _full_log, _named_after, _nameless, _secret, _told_of, _until  # noqa: E402
 
@@ -4907,6 +4908,22 @@ def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store
     _press_relogin(app, "2")
     _tell_the_end(app)
     assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
+
+
+def test_a_relogin_click_runs_the_helper_in_a_window_while_the_login_in_use_cannot_be_read(
+    relogin_store, monkeypatch, tmp_path
+):
+    # Account 1 is in use by the live config. Whether it is by its login nobody
+    # knows then, so account 2's time could be that of a login it does not use.
+    app, switcher, helper, opened = relogin_store
+    _live_login(switcher, "a@example.com", _full_login("live"))
+    _draw_from_store(app, switcher, tmp_path)
+    behind = ActiveCredentials(_full_login("behind"), keychain_unavailable=False, degraded=True)
+    monkeypatch.setattr(switcher._store, "_read_active_credentials", lambda: behind)
+    _press_relogin(app, "2")
+    assert app._relogin_background.running is None
+    assert opened == [("2", [helper, "2"])]
+    assert app._relogin_marks == set()
 
 
 @pytest.mark.parametrize("days_stored, told", [
