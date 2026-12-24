@@ -13,7 +13,7 @@ Every notice the menu bar app posts is seen on macOS 27.
 1. The app posts its notices with `rumps.notification`, at ten places in `src/claude_swap/menubar.py`, each with the title `claude-swap`, a subtitle and a message. Two of the ten are the fork's (a start that failed, of the dashboard or of a re-login; a rename that was not saved); eight are upstream's.
 2. The library posts through the system's older notification interface, which the system's own headers mark as deprecated since macOS 11.
 3. A notice posted that way from the Python the install runs on shows no banner, and the system's notification settings do not list that Python at all. So none of the ten notices is seen. A start that fails, for one, says nothing.
-4. The same three texts posted through the system's script runner (`/usr/bin/osascript`, the statement `display notification`) show as a banner at once. The call took 0.15 seconds. The runner took the script on its standard input with nothing in its arguments, and a double quote and a backslash in the texts came through as they were.
+4. The same three texts posted through the system's script runner (`/usr/bin/osascript`, the statement `display notification`) show as a banner at once. The call took 0.15 seconds. The runner took the script on its standard input with nothing in its arguments, and a double quote and a backslash in the texts came through as they were. The runner reads its standard input as UTF-8, with a locale in its environment and with none, as a launchd job has: a long dash, an accented letter, a CJK character and an emoji each came back as their own code point.
 
 ## 3. Behaviour
 
@@ -25,11 +25,11 @@ Every notice the menu bar app posts is seen on macOS 27.
 
 1. **Through the system's script runner.** The program is `/usr/bin/osascript`, named by one constant of the module. Its arguments hold nothing of the notice: the script goes to its standard input. The arguments of a running program can be read by other programs on the same Mac, and a notice can name an account. The script is one statement: `display notification <message> with title <title> subtitle <subtitle>`, each text as a string of the script's language (3.3). The call has a limit of 10 seconds. When the runner ends with status 0 the notice is posted, and nothing more is done.
 2. **Through the library, as before**, when step 1 did not post: the constant names no runner, the runner is not there, it could not be started, it ran out of time, or it ended with another status. One line at the debug level says which; it holds none of the three texts.
-3. **Not at all**, when the library raises as well: one more line at the debug level, with the error's class alone. `notify` never raises into its caller, and it never posts one notice twice.
+3. **Not at all**, when the library raises as well: one more line at the debug level, with the error's class alone. `notify` never raises into its caller. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
 
 ### 3.3 A text as a string of the script
 
-One pure function makes the string: a backslash becomes two, a double quote gets a backslash before it, the result stands in double quotes. A line break, a tab or another control character becomes one space first, so the statement stays one line and one statement whatever a text holds (an error's words, a name edited by hand). Every other character stands as it is.
+One pure function makes the string: a backslash becomes two, a double quote gets a backslash before it, the result stands in double quotes. A line break, a tab or another control character becomes one space first, so the statement stays one line and one statement whatever a text holds (an error's words, a name edited by hand). Every other character stands as it is, and the script is sent as UTF-8. A character that has no UTF-8 form (half of a surrogate pair) becomes a question mark, so that the notice is not lost.
 
 ### 3.4 Where it runs
 
@@ -50,9 +50,9 @@ The suite turns the runner off for the app's tests (the constant names none), so
 
 ## 5. Tests the change owes
 
-1. The string of 3.3: plain text; a double quote; a backslash; a backslash before a quote; a line break, a tab and a control character each become one space; characters outside ASCII stand; the empty text.
+1. The string of 3.3: plain text; a double quote; a backslash; a backslash before a quote; a line break, a tab and a control character each become one space; characters outside ASCII stand; half of a surrogate pair becomes a question mark; the empty text.
 2. The script: one statement, one line, the three texts in their places.
-3. The runner's call: its arguments are the program alone; the script is its standard input; the limit is passed.
+3. The runner's call: its arguments are the program alone; the script is its standard input, as UTF-8; the limit is passed.
 4. The order of 3.2, each with a stand-in runner and a stand-in for the library: status 0 posts once and the library is not called; no runner named, a runner that is not there, one that cannot be started, one that runs out of time and one that ends with another status each call the library exactly once with the three texts; the library raising after a failed runner raises nothing.
 5. The debug lines of 3.2 hold none of the three texts.
 6. No place in the package calls the library's function but `notify` (a scan of the source).
