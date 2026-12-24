@@ -2784,21 +2784,30 @@ def test_no_relogin_program_is_chosen_for_a_number_the_tool_does_not_write(launc
             menubar.relogin_choice(num, helper, live_signed_out=False)
 
 
-@pytest.mark.parametrize("running, program, marked, route", [
+def _not_asked():
+    pytest.fail("the time the sign-in ends was read")
+
+
+@pytest.mark.parametrize("running, program, marked, read_before, route", [
     # A sign-in is running: dropped, whatever else holds.
-    (True, "OWN", False, "DROPPED"),
-    (True, "OWN", True, "DROPPED"),
-    (True, "HELPER", False, "DROPPED"),
-    (True, "HELPER", True, "DROPPED"),
+    (True, "OWN", False, _not_asked, "DROPPED"),
+    (True, "OWN", True, _not_asked, "DROPPED"),
+    (True, "HELPER", False, _not_asked, "DROPPED"),
+    (True, "HELPER", True, _not_asked, "DROPPED"),
     # The tool's own command needs a terminal, with a mark or without one.
-    (False, "OWN", False, "OWN_IN_TERMINAL"),
-    (False, "OWN", True, "OWN_IN_TERMINAL"),
+    (False, "OWN", False, _not_asked, "OWN_IN_TERMINAL"),
+    (False, "OWN", True, _not_asked, "OWN_IN_TERMINAL"),
     # The helper, after a background sign-in that did not finish.
-    (False, "HELPER", True, "HELPER_IN_TERMINAL"),
-    (False, "HELPER", False, "HELPER_IN_BACKGROUND"),
+    (False, "HELPER", True, _not_asked, "HELPER_IN_TERMINAL"),
+    # The helper, when nobody could tell afterwards whether it did anything.
+    (False, "HELPER", False, lambda: False, "HELPER_IN_TERMINAL"),
+    (False, "HELPER", False, lambda: True, "HELPER_IN_BACKGROUND"),
 ])
-def test_where_a_relogin_click_runs(running, program, marked, route):
-    answer = menubar.relogin_route(running=running, program=menubar.ReloginProgram[program], marked=marked)
+def test_where_a_relogin_click_runs(running, program, marked, read_before, route):
+    # The read asks the keychain, so it is made at the one step it decides.
+    answer = menubar.relogin_route(
+        running=running, program=menubar.ReloginProgram[program], marked=marked, read_before=read_before
+    )
     assert answer is menubar.ReloginRoute[route]
 
 
@@ -2810,7 +2819,8 @@ def test_a_relogin_click_has_four_places_to_go():
 
 def test_a_relogin_click_is_dropped_before_a_program_is_chosen():
     # The choice reads the store; a click that is dropped has no need of it.
-    assert menubar.relogin_route(running=True, program=None, marked=False) is menubar.ReloginRoute.DROPPED
+    route = menubar.relogin_route(running=True, program=None, marked=False, read_before=_not_asked)
+    assert route is menubar.ReloginRoute.DROPPED
 
 
 # --- how a background sign-in ended ---------------------------------------------------
@@ -2830,16 +2840,22 @@ _RUNS = ["ENDED", "STOPPED", "TIMED_OUT", "NOT_STARTED"]  # by itself, by the pe
     (True, 100.0, 200.0, "SIGNED_IN_AGAIN"),
     (True, 100.0, 100.5, "SIGNED_IN_AGAIN"),
     (True, None, 200.0, "SIGNED_IN_AGAIN"),
+    (True, 40.0, 100.0, "SIGNED_IN_AGAIN"),  # it was over at the click
     # Nothing new was stored.
     (True, 100.0, 100.0, "DID_NOT_FINISH"),
     (True, 100.0, 99.5, "DID_NOT_FINISH"),
     (True, 100.0, None, "DID_NOT_FINISH"),
     (True, None, None, "DID_NOT_FINISH"),
+    # A sign-in that is over by now renews nothing, later than it was or not.
+    (True, 40.0, 45.0, "DID_NOT_FINISH"),
+    (True, 40.0, 50.0, "DID_NOT_FINISH"),  # over at this very moment
+    (True, None, 45.0, "DID_NOT_FINISH"),
+    (True, None, 50.0, "DID_NOT_FINISH"),
 ])
 def test_how_a_background_sign_in_ended(held, before, after, result, run):
     # The store decides, for each way the run itself can go. That way gives
     # the reason of a sign-in that did not finish, and nothing else.
-    end = menubar.relogin_end(held=held, before=before, after=after, run=menubar.ReloginRun[run])
+    end = menubar.relogin_end(held=held, before=before, after=after, now=50.0, run=menubar.ReloginRun[run])
     assert end == menubar.ReloginEnd(
         menubar.ReloginResult[result],
         reason=menubar.ReloginRun[run] if result == "DID_NOT_FINISH" else None,
@@ -2866,7 +2882,7 @@ _AGAIN = "Click the account again to do it in a Terminal window."
 
 @pytest.mark.parametrize("names_only, alias, account", [
     (True, "Mon", "Mon"),
-    (False, "Mon", "Mon  (mon@example.com)"),
+    (False, "Mon", "Mon (mon@example.com)"),  # one space: the name stands in a sentence
     (True, None, "mon@example.com"),   # no alias: its address is its name, as in the rows
     (False, None, "mon@example.com"),
 ])
@@ -2901,12 +2917,19 @@ def test_a_notice_says_the_time_as_the_rows_do(left, shown):
     assert _relogin_rows(_login_row("1", left))[0].time == shown
 
 
-def test_a_notice_names_the_account_on_one_line_as_the_rows_do():
-    alias, email = "Mon\tday\r\n\x1b\u2028work", "fri\n@example.com"
-    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, alias=alias, email=email, names_only=False)
-    assert subtitle == "Mon day work  (fri @example.com) is signed in again"
+@pytest.mark.parametrize("alias, email, account", [
+    ("Mon\tday\r\n\x1b\u2028work", "fri\n@example.com", "Mon day work (fri @example.com)"),
+    ("Mon   day \t work", "fri@example.com", "Mon day work (fri@example.com)"),  # spaces of the name's own
+])
+def test_a_notice_names_the_account_on_one_line_with_single_spaces(alias, email, account):
+    how = {"alias": alias, "email": email, "names_only": False}
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{account} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.STOPPED, **how)
+    assert subtitle == f"The sign-in of {account} did not finish"
+    # The row's own words, but for the spaces: a menu's columns keep theirs.
     (row,) = _relogin_rows(_login_row("4", 20 * _DAY, alias=alias, email=email), names_only=False)
-    assert subtitle == f"{row.account.removeprefix('4  ')} is signed in again"  # one rule for both
+    assert "  (" in row.account and row.account.split()[1:] == account.split()
 
 
 def test_the_notices_carry_no_long_dash():

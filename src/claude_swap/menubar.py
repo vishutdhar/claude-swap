@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from enum import Enum, auto
@@ -1665,7 +1666,9 @@ class ReloginRoute(Enum):
     HELPER_IN_BACKGROUND = auto()
 
 
-def relogin_route(*, running: bool, program: ReloginProgram | None, marked: bool) -> ReloginRoute:
+def relogin_route(
+    *, running: bool, program: ReloginProgram | None, marked: bool, read_before: Callable[[], bool]
+) -> ReloginRoute:
     """Where a click runs, the first of these that holds.
 
     1. A background sign-in is ``running``, for any account: the click is
@@ -1675,13 +1678,19 @@ def relogin_route(*, running: bool, program: ReloginProgram | None, marked: bool
        link and takes a pasted code.
     3. The account is ``marked``, its last background sign-in did not finish:
        the helper in a Terminal window, where it can take a code as well.
-    4. The helper in the background.
+    4. ``read_before`` answers no: when the account's sign-in ends could not
+       be read, and with nothing to compare its end with the helper does not
+       run out of sight. In a Terminal window it says itself how it went.
+    5. The helper in the background.
+
+    ``read_before`` makes the read and says whether it succeeded. It asks the
+    keychain, so it is called at step 4 and at no other.
     """
     if running:
         return ReloginRoute.DROPPED
     if program is not ReloginProgram.HELPER:
         return ReloginRoute.OWN_IN_TERMINAL
-    if marked:
+    if marked or not read_before():
         return ReloginRoute.HELPER_IN_TERMINAL
     return ReloginRoute.HELPER_IN_BACKGROUND
 
@@ -1713,16 +1722,17 @@ class ReloginEnd:
 
 
 def relogin_end(
-    *, held: bool, before: float | None, after: float | None, run: ReloginRun
+    *, held: bool, before: float | None, after: float | None, now: float, run: ReloginRun
 ) -> ReloginEnd:
     """How a background sign-in ended, the first of these that holds.
 
     1. The account is no longer ``held`` by the slot of the click, under its
        address and organization: it moved, and the slot's login is not its own.
     2. Its sign-in ends later than it did (``after`` than ``before``, None: no
-       time known), or its end is known where it was not: signed in again,
-       however the run went. A sign-in the person approved stands, also when
-       they then stopped the helper.
+       time known), or its end is known where it was not, and that end is
+       still ahead of ``now``: signed in again, however the run went. A
+       sign-in the person approved stands, also when they then stopped the
+       helper.
     3. It did not finish, and ``run`` is the reason.
 
     The helper's exit status is not asked for. A helper can end with 0 and
@@ -1730,7 +1740,7 @@ def relogin_end(
     """
     if not held:
         return ReloginEnd(ReloginResult.ACCOUNT_MOVED)
-    if after is not None and (before is None or after > before):
+    if after is not None and after > now and (before is None or after > before):
         return ReloginEnd(ReloginResult.SIGNED_IN_AGAIN, ends_at=after)
     return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
 
@@ -1752,10 +1762,12 @@ def relogin_notice(
 ) -> tuple[str, str]:
     """The subtitle and the message of the notice that tells how a background sign-in ended.
 
-    The account is named as its row names it. One that moved is named by the
-    number the person clicked: who it was is not in that slot any more.
+    The account is named as its row names it, with single spaces: the name
+    stands in a sentence here, and the two before an address are a column's.
+    One that moved is named by the number the person clicked: who it was is
+    not in that slot any more.
     """
-    account = _account_on_one_line(email, alias, names_only=names_only)
+    account = re.sub(" +", " ", _account_on_one_line(email, alias, names_only=names_only))
     if end.result is ReloginResult.ACCOUNT_MOVED:
         return (
             f"The sign-in of account {num} did not finish",
