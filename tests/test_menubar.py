@@ -2870,6 +2870,21 @@ def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, e
     assert library == ["runner", _NOTICE]
 
 
+def test_what_ends_the_process_passes_through_notify(monkeypatch):
+    # Ctrl-C while it waits, in a menu bar run with --foreground.
+    def interrupt(*_texts, **_kwargs):
+        raise KeyboardInterrupt
+
+    asked = []
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=lambda *texts: asked.append(texts)))
+    with pytest.raises(KeyboardInterrupt):
+        menubar.notify(*_NOTICE, run=interrupt)
+    assert asked == []  # it ends there: the library is not asked
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=interrupt))
+    with pytest.raises(KeyboardInterrupt):
+        menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+
+
 def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
     posted = []
 
