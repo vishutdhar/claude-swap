@@ -4131,11 +4131,15 @@ class _Background:
         self.app, self.helper = app, helper
         self.started, self.signals, self.processes, self.threads = [], [], [], []
         self.ends_when_told = True  # False: it has work of its own to end first (``end``)
+        self.over = False  # the test is: a process that starts after this ends at once
 
     def start_process(self, argv):
         self.started.append(argv)
-        self.processes.append(_HelperProcess())
-        return self.processes[-1]
+        process = _HelperProcess()
+        self.processes.append(process)  # last: ``wait_for_start`` goes by it
+        if self.over:
+            process.end(0)
+        return process
 
     def signal_process(self, _pid, *, kill):
         self.signals.append("kill" if kill else "terminate")
@@ -4147,7 +4151,9 @@ class _Background:
         self.threads[-1].start()
 
     def wait_for_start(self, count=1):
-        assert _until(lambda: len(self.started) == count)
+        """Until ``count`` helpers have started: the last one's process is there, to be ended."""
+        assert _until(lambda: len(self.processes) == count)
+        assert len(self.started) == count
 
     def end(self, status=0, *, ends_at=None):
         """The helper of the last run ends, having stored a sign-in that ends at ``ends_at``."""
@@ -4161,6 +4167,15 @@ class _Background:
         """Until the worker of the last run is done: its end waits for the tick."""
         self.threads[-1].join(5)
         assert not self.threads[-1].is_alive()
+
+    def close(self):
+        """No worker outlives the test, whatever it was at."""
+        self.over = True  # before the look at those that are there: one is seen here or sees this
+        for process in list(self.processes):
+            process.end(0)
+        for thread in self.threads:
+            thread.join(5)
+            assert not thread.is_alive()
 
 
 def _until(holds, seconds=5):
@@ -4194,11 +4209,33 @@ def background(app, relogins, rows_of_a_run, monkeypatch, tmp_path):
     monkeypatch.setattr(runs, "_start_thread", stand_in.start_thread)
     monkeypatch.setattr(runs, "_poll", 0.005)
     yield stand_in
-    for process in stand_in.processes:
-        process.end(0)
-    for thread in stand_in.threads:
-        thread.join(5)
-        assert not thread.is_alive()
+    stand_in.close()
+
+
+def test_a_background_stand_in_says_that_a_helper_started_once_its_process_is_there(app, monkeypatch):
+    # Making the process takes the worker a moment.
+    background, real = _Background(app, "/no/helper"), _HelperProcess
+    monkeypatch.setitem(globals(), "_HelperProcess", lambda: time.sleep(0.1) or real())
+    background.start_thread(lambda: background.start_process(["/no/helper", "2"]))
+    background.wait_for_start()
+    assert len(background.processes) == 1 and background.started == [["/no/helper", "2"]]
+    background.close()
+
+
+def test_a_background_stand_in_ends_a_process_that_starts_while_the_test_ends(app):
+    # The worker of a click can come to its start after the look at what runs.
+    background, release = _Background(app, "/no/helper"), threading.Event()
+
+    def late():
+        release.wait(5)
+        background.start_process(["/no/helper", "2"]).wait(5)
+
+    background.start_thread(late)
+    timer = threading.Timer(0.05, release.set)
+    timer.start()
+    background.close()
+    timer.join(5)
+    assert background.processes[-1].poll() == 0
 
 
 def _relogin_titles(app):
