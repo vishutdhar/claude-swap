@@ -3594,6 +3594,27 @@ def test_a_run_that_fails_when_its_helper_has_ended_sends_no_signal():
     assert child.seen == ["the store"]
 
 
+def test_a_run_that_fails_ends_its_helper_before_the_line_about_it_is_written(monkeypatch):
+    # So a log that raises, for that line and for the one about its own error, keeps nobody from ending the helper.
+    child = _Child(ends_on=("kill",))
+
+    def poll():
+        raise RuntimeError("no answer")
+
+    def warning(*_args):
+        child.seen.append("a line")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    child.poll = poll
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    runs, threads = _run_with(child, stop_wait=5)
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    with pytest.raises(OSError, match="No space left on device"):  # it ends the worker
+        threads.run_all()
+    assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242), "a line", "a line"]
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))  # the run has its end all the same
+
+
 # The stand-in programs of the real runs: a helper, a child that a helper starts,
 # and a menu bar. Each is a file in the test's folder, and leaves its notes there.
 #

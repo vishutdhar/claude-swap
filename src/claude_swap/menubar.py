@@ -2470,9 +2470,9 @@ class BackgroundRelogin:
         except Exception as exc:
             failure = _failure_name(exc)
         if failure is not None:
-            self._unforeseen(row, failure)
             if proc.returncode is None:  # else it was waited for, and its number is not its own any more
                 self._end_early(row, proc)
+            self._unforeseen(row, failure)  # last: were it to raise before, nobody would end the helper
         # The status alone. It decides nothing, and the helper's output is not kept.
         # Only a plain whole number is one; None is that of a helper no signal has ended.
         status = proc.returncode
