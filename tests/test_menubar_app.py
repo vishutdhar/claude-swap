@@ -4132,13 +4132,19 @@ class _Background:
         self.app, self.helper = app, helper
         self.started, self.signals, self.processes, self.threads = [], [], [], []
         self.ends_when_told = True  # False: it has work of its own to end first (``end``)
-        self.over = False  # the test is: a process that starts after this ends at once
+        # The processes and whether the test is over change under one lock. So
+        # a start is among those that ``close`` ends, or it sees that the test
+        # is over and ends its own: there is no moment between the two.
+        self._lock = threading.Lock()
+        self.over = False
 
     def start_process(self, argv):
         self.started.append(argv)
         process = _HelperProcess()
-        self.processes.append(process)  # last: ``wait_for_start`` goes by it
-        if self.over:
+        with self._lock:
+            self.processes.append(process)  # last: ``wait_for_start`` goes by it
+            over = self.over
+        if over:
             process.end(0)
         return process
 
@@ -4171,8 +4177,9 @@ class _Background:
 
     def close(self):
         """No worker outlives the test, whatever it was at."""
-        self.over = True  # before the look at those that are there: one is seen here or sees this
-        for process in list(self.processes):
+        with self._lock:
+            self.over, there = True, list(self.processes)
+        for process in there:
             process.end(0)
         for thread in self.threads:
             thread.join(5)
