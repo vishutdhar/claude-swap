@@ -2225,7 +2225,12 @@ def signal_relogin_helper(pid: int, *, kill: bool) -> None:
 
 def _failure_name(exc: Exception) -> str:
     """How a log line of the Re-login item names an error: by the log's own rule
-    (``_class_name``), which may raise on a hostile class. Never raises."""
+    (``_class_name``), which may raise on a hostile class. Never raises.
+
+    Its callers write the line after the ``except`` clause and not in it: a log
+    handler that cannot write prints the error being handled together with its
+    own, and with it the words that the line leaves out.
+    """
     try:
         return _class_name(type(exc))
     except Exception:
@@ -2314,10 +2319,13 @@ class BackgroundRelogin:
             if self._stop is not None:
                 return False
             stop = self._stop = threading.Event()
+        failure = None
         try:
             self._start_thread(lambda: self._work(row, argv, before, stop))
         except Exception as exc:
-            self._not_started(row, exc)
+            failure = _start_failure_name(exc)
+        if failure is not None:
+            self._not_started(row, failure)
             self._over(row, ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.NOT_STARTED))
         return True
 
@@ -2345,22 +2353,24 @@ class BackgroundRelogin:
         with self._lock:
             self._done = ReloginDone(row, end)
 
-    def _not_started(self, row: ReloginRow, exc: Exception) -> None:
-        self._logger.warning(
-            "The re-login helper of account %s could not be started: %s", row.num, _start_failure_name(exc)
-        )
+    def _not_started(self, row: ReloginRow, why: str) -> None:
+        self._logger.warning("The re-login helper of account %s could not be started: %s", row.num, why)
 
     def _work(self, row: ReloginRow, argv: list[str], before: float | None, stop: threading.Event) -> None:
         """One run, on its worker thread. Whatever happens here, it comes to an
         end, or the menu would say that the account is being signed in for good."""
         end = ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.ENDED)
+        failure = None
         try:
-            run = self._run(row, argv, stop)
-            end = self._judge(row, before, run)
-        except Exception as exc:
-            self._logger.warning(
-                "The background sign-in of account %s stopped unexpectedly: %s", row.num, _failure_name(exc)
-            )
+            try:
+                run = self._run(row, argv, stop)
+                end = self._judge(row, before, run)
+            except Exception as exc:
+                failure = _failure_name(exc)
+            if failure is not None:
+                self._logger.warning(
+                    "The background sign-in of account %s stopped unexpectedly: %s", row.num, failure
+                )
         finally:
             self._over(row, end)
 
@@ -2371,14 +2381,15 @@ class BackgroundRelogin:
             # As for the Terminal window (``_open_from_here``): the helper runs
             # in this directory, and a relative path in its environment would
             # lead nowhere.
-            self._logger.warning(
-                "The re-login helper of account %s could not be started: %s", row.num, DASHBOARD_CWD_GONE
-            )
+            self._not_started(row, DASHBOARD_CWD_GONE)
             return ReloginRun.NOT_STARTED
+        failure = None
         try:
             proc = self._start_process(argv)
         except Exception as exc:
-            self._not_started(row, exc)
+            failure = _start_failure_name(exc)
+        if failure is not None:
+            self._not_started(row, failure)
             return ReloginRun.NOT_STARTED
         run = ReloginRun.ENDED
         while proc.poll() is None:
@@ -2417,16 +2428,15 @@ class BackgroundRelogin:
         A store that cannot be read shows no new sign-in, nor that the
         account moved: the sign-in did not finish as far as anyone can tell.
         """
-        held, after = True, None
+        held, after, failure = True, None, None
         try:
             held = self._held(row)
             if held:
                 after = self._ends_at(row.num)
         except Exception as exc:
-            # Its name alone: a message could quote what was read.
-            self._logger.debug(
-                "How the sign-in of account %s ended could not be read: %s", row.num, _failure_name(exc)
-            )
+            failure = _failure_name(exc)  # its name alone: a message could quote what was read
+        if failure is not None:
+            self._logger.debug("How the sign-in of account %s ended could not be read: %s", row.num, failure)
         return relogin_end(held=held, before=before, after=after, now=self._now(), run=run)
 
 
@@ -3713,13 +3723,15 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time(), **state)
             if not rows:
                 menu.add(rumps.MenuItem("No account to sign in", callback=None))
+            failure = None
             try:
                 from claude_swap import menubar_panel_view as pv
 
                 titles = pv.relogin_titles(rows)
             except Exception as e:
-                # Its name alone, here and for one row below: a message could quote the account.
-                self.switcher._logger.debug("Re-login rows have no right column (%s); plain titles", _failure_name(e))
+                failure = _failure_name(e)  # its name alone, here and for one row: a message could quote the account
+            if failure is not None:
+                self.switcher._logger.debug("Re-login rows have no right column (%s); plain titles", failure)
                 titles = [None] * len(rows)
             for row, title in zip(rows, titles):
                 if row.divider_before:
@@ -3744,28 +3756,28 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     callback=None if row.off else self._make_relogin(row),
                 )
 
+            def refused(step):
+                """The name of the error ``step`` ended in; None when it went well."""
+                try:
+                    step()
+                except Exception as e:
+                    return _failure_name(e)
+                return None
+
             logger = self.switcher._logger
             item = plain()
-            if title is not None:
-                try:
-                    item._menuitem.setAttributedTitle_(title)
-                except Exception as e:
-                    logger.debug("Re-login row %s has no right column (%s); plain title", row.num, _failure_name(e))
-                    try:
-                        # AppKit holds on to a title it refused and fails on
-                        # it again as it lays the menu out; None brings the
-                        # plain title back.
-                        item._menuitem.setAttributedTitle_(None)
-                    except Exception as e:
-                        logger.debug("Re-login row %s is made again (%s)", row.num, _failure_name(e))
-                        # Never in a menu, so no purge would find it there.
-                        registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
-                        registry.pop(item._menuitem, None)
-                        item = plain()
-            try:
-                item._menuitem.setAccessibilityTitle_(row.spoken)
-            except Exception as e:
-                logger.debug("Re-login row %s has no spoken text of its own (%s)", row.num, _failure_name(e))
+            if title is not None and (failure := refused(lambda: item._menuitem.setAttributedTitle_(title))):
+                logger.debug("Re-login row %s has no right column (%s); plain title", row.num, failure)
+                # AppKit holds on to a title it refused and fails on it again
+                # as it lays the menu out; None brings the plain title back.
+                if failure := refused(lambda: item._menuitem.setAttributedTitle_(None)):
+                    logger.debug("Re-login row %s is made again (%s)", row.num, failure)
+                    # Never in a menu, so no purge would find it there.
+                    registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
+                    registry.pop(item._menuitem, None)
+                    item = plain()
+            if failure := refused(lambda: item._menuitem.setAccessibilityTitle_(row.spoken)):
+                logger.debug("Re-login row %s has no spoken text of its own (%s)", row.num, failure)
             return item
 
         def _make_codex_rename(self):
@@ -4091,13 +4103,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 nonlocal before
                 try:
                     before = self.switcher.read_login_expires_at(num)
+                    return True
                 except Exception as e:
-                    # Its name alone: a message could quote what was read.
-                    self.switcher._logger.debug(
-                        "When the sign-in of account %s ends could not be read: %s", num, _failure_name(e)
-                    )
-                    return False
-                return True
+                    failure = _failure_name(e)  # its name alone: a message could quote what was read
+                self.switcher._logger.debug(
+                    "When the sign-in of account %s ends could not be read: %s", num, failure
+                )
+                return False
 
             account = self._relogin_account(row)
             route = relogin_route(
@@ -4175,11 +4187,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             try:
                 return self.switcher.live_login_signed_out(num)
             except Exception as e:
-                # Its name alone: a message could quote what was read.
-                self.switcher._logger.debug(
-                    "The live login of account %s could not be read: %s", num, _failure_name(e)
-                )
-                return None
+                failure = _failure_name(e)  # its name alone: a message could quote what was read
+            self.switcher._logger.debug("The live login of account %s could not be read: %s", num, failure)
+            return None
 
         def on_refresh_creds(self, _sender):
             if self.switcher._get_current_account() is None:

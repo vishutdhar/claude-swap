@@ -25,7 +25,7 @@ import objc  # noqa: E402
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
 from claude_swap.switcher import ClaudeAccountSwitcher  # noqa: E402
-from tests.test_menubar import _named_after, _nameless, _secret, _told_of  # noqa: E402
+from tests.test_menubar import _full_log, _named_after, _nameless, _secret, _told_of  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -5009,3 +5009,16 @@ def test_a_line_of_the_relogin_item_names_an_error_by_the_logs_own_rule(item_mee
     assert _told_of(caplog, secret) == []
     starts = ("The live login", "When the sign-in", "Re-login row")
     assert [m for m in caplog.messages if m.startswith(starts)] == [line.format(name) for line in lines]
+
+
+@pytest.mark.parametrize("place, lines", _MET_BY_THE_ITEM)
+def test_a_log_that_cannot_be_written_prints_no_words_of_an_error_the_item_met(
+    item_meets, caplog, capsys, place, lines
+):
+    secret = _secret()
+    with _full_log(caplog):
+        item_meets(place, RuntimeError(secret))
+    printed = capsys.readouterr().err
+    for line in lines:
+        assert line.replace("2", "%s").format("%s") in printed  # premise: the line was tried
+    assert secret not in printed

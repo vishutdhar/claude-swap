@@ -12,6 +12,7 @@ import ast
 import asyncio
 import concurrent.futures
 import configparser
+import contextlib
 import datetime as _dt
 import enum
 import errno
@@ -4382,6 +4383,37 @@ class _WordedInteger(int):
         return "unsent@example.com"
 
     __repr__ = __str__
+
+
+@contextlib.contextmanager
+def _full_log(caplog):
+    """The disk under the tool's log is full, for each line the menu bar writes, at any level.
+
+    A handler that cannot write prints its error to our output, which is a log
+    file of launchd's, and with it any error being handled at that moment.
+    """
+    class Full:
+        def write(self, _text):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    logger, handler = logging.getLogger("claude-swap"), logging.StreamHandler(Full())
+    handler.addFilter(lambda record: record.module == "menubar")
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        logger.addHandler(handler)
+        try:
+            yield
+        finally:
+            logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("place, reason, line", _MET_BY_A_RUN)
+def test_a_log_that_cannot_be_written_prints_no_words_of_an_error_a_run_met(caplog, capsys, place, reason, line):
+    secret = _secret()
+    with _full_log(caplog):
+        assert _end_of_a_run_that_meets(RuntimeError(secret), place) == _did_not_finish(reason)
+    printed = capsys.readouterr().err
+    assert line.replace("2", "%s") in printed  # premise: the line was tried
+    assert secret not in printed
 
 
 @pytest.mark.parametrize("status, said", [
