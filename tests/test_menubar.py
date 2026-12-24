@@ -2725,6 +2725,26 @@ def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(lib
     assert library == []  # posted once
 
 
+def test_a_runner_given_to_notify_is_used_also_when_it_counts_as_false(library, monkeypatch):
+    class Runner:
+        def __init__(self):
+            self.scripts = []
+
+        def __bool__(self):
+            return False
+
+        def __call__(self, argv, **kwargs):
+            self.scripts.append(kwargs["input"])
+            return _Proc(0)
+
+    given, started = Runner(), []
+    monkeypatch.setattr(spawn, "run", lambda *a, **kw: started.append(a) or _Proc(0))
+    menubar.notify(*_NOTICE, run=given)
+    assert started == []
+    assert given.scripts == [menubar.notice_script(*_NOTICE).encode("utf-8")]
+    assert library == []
+
+
 def _raises(error):
     def run(argv, **kwargs):
         raise error(argv, kwargs["input"].decode("utf-8"))

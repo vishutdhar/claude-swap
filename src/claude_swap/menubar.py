@@ -2051,7 +2051,7 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     """
     if NOTICE_RUNNER:
         try:
-            proc = (run or spawn.run)(
+            proc = (run if run is not None else spawn.run)(
                 [NOTICE_RUNNER],
                 input=notice_script(title, subtitle, message).encode("utf-8"),
                 capture_output=True,
