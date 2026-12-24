@@ -2747,6 +2747,18 @@ def _raises(error):
     return run
 
 
+def _noted(run, asked):
+    """``run``, with each attempt put in ``asked``, the list the library's stand-in fills too.
+
+    A runner that failed may have posted all the same, so a second attempt
+    could tell a notice twice.
+    """
+    def attempt(argv, **kwargs):
+        asked.append("runner")
+        return run(argv, **kwargs)
+    return attempt
+
+
 class _Unreadable:
     """What a runner gave back when even asking it for its status is an error."""
 
@@ -2781,8 +2793,8 @@ _NOT_POSTED = [
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
 def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, caplog, run, reason):
     caplog.set_level(logging.DEBUG, logger="claude-swap")
-    menubar.notify(*_NOTICE, run=run)
-    assert library == [_NOTICE]
+    menubar.notify(*_NOTICE, run=_noted(run, library))
+    assert library == ["runner", _NOTICE]
     (line,) = _notice_lines(caplog)
     assert f"({reason})" in line
 
@@ -2801,28 +2813,30 @@ def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(li
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
 def test_a_notice_nothing_can_post_raises_nothing(failing_library, caplog, run, reason):
     caplog.set_level(logging.DEBUG, logger="claude-swap")
-    menubar.notify(*_NOTICE, run=run)
-    assert failing_library == [_NOTICE]
+    menubar.notify(*_NOTICE, run=_noted(run, failing_library))
+    assert failing_library == ["runner", _NOTICE]
     first, second = _notice_lines(caplog)
     assert f"({reason})" in first and "(ValueError)" in second
 
 
 def test_a_log_that_cannot_be_written_keeps_no_notice_from_the_library(library, failing_log):
-    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
-    assert library == [_NOTICE]
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
+    assert library == ["runner", _NOTICE]
     assert len(failing_log) == 1  # the line was tried, and raised
 
 
 def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(failing_library, failing_log):
-    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
-    assert failing_library == [_NOTICE]
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), failing_library))
+    assert failing_library == ["runner", _NOTICE]
     assert len(failing_log) == 2
 
 
 def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, caplog):
     monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
     caplog.set_level(logging.DEBUG, logger="claude-swap")
-    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+    asked = []
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
+    assert asked == ["runner"]
     assert len(_notice_lines(caplog)) == 2
 
 
@@ -2872,9 +2886,10 @@ def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(libr
     # reads the script as its own language and ends with an error.
     runner = {"not-there": tmp_path / "no-such-runner", "a-folder": tmp_path, "refuses": sys.executable}[kind]
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", str(runner))
+    monkeypatch.setattr(spawn, "run", _noted(spawn.run, library))
     caplog.set_level(logging.DEBUG, logger="claude-swap")
     menubar.notify(*_NOTICE)
-    assert library == [_NOTICE]
+    assert library == ["runner", _NOTICE]
     assert len(_notice_lines(caplog)) == 1
 
 
