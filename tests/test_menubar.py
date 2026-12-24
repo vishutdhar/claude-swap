@@ -2674,6 +2674,7 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
 
 # Three texts that are found again wherever they should not be: each names an account.
 _NOTICE = ("title one@example.com", "subtitle two@example.com", "message three@example.com")
+_MARKS = ("title one", "subtitle two", "message three", "@example.com")  # a piece of one is enough to be found
 
 
 @pytest.fixture
@@ -2715,22 +2716,33 @@ def failing_log(caplog):
     logger.removeHandler(handler)
 
 
+@pytest.fixture
+def notice_log(caplog):
+    """``caplog`` with every record of the run in it: of any logger, at any level."""
+    for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
+        caplog.set_level(1, logger=logger)
+    return caplog
+
+
 def _notice_lines(caplog):
     """What was logged about a notice: debug lines alone, with no text of it and no traceback.
+
+    No text of it is in any other record either, not even in an argument that
+    its line does not show.
 
     Told by their words: ``spawn`` has a line of its own, which it writes once
     in a process, in whichever test first makes it fall back to a fork.
     """
-    assert "@example.com" not in caplog.text
+    said = [caplog.text] + [f"{r.getMessage()} {r.args!r}" for r in caplog.records]
+    assert [(mark, line) for line in said for mark in _MARKS if mark in line] == []
     lines = [r for r in caplog.records if "notice" in r.getMessage()]
     assert all(r.levelno == logging.DEBUG and not r.exc_info for r in lines)
     return [r.getMessage() for r in lines]
 
 
-def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, caplog):
+def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, notice_log):
     calls = []
     monkeypatch.setattr(spawn, "run", lambda *a, **kw: calls.append((a, kw)) or _Proc(0))
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
     menubar.notify(*_NOTICE)
     ((args, kwargs),) = calls
     assert args == (["/usr/bin/osascript"],)  # what other programs on the Mac can read
@@ -2738,7 +2750,7 @@ def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(lib
     assert kwargs["timeout"] == 10
     assert not spawn._PASS_THROUGH & kwargs.keys()  # nothing that would make it fork
     assert library == []  # posted once
-    assert _notice_lines(caplog) == []
+    assert _notice_lines(notice_log) == []
 
 
 def _raises(error):
@@ -2762,12 +2774,17 @@ def _noted(run, asked):
 class _Unreadable:
     """What a runner gave back when even asking it for its status is an error."""
 
-    def __init__(self, said):
-        self._said = said
+    def __init__(self, error):
+        self._error = error
 
     @property
     def returncode(self):
-        raise RuntimeError(self._said)
+        raise self._error
+
+
+def _named_after(script):
+    """An error of a class built at run time: any text can be its name, and it can claim any module."""
+    return type(script, (Exception,), {"__module__": "builtins"})()
 
 
 # How the runner can fail to post, and the word for it in the log. Each error
@@ -2785,7 +2802,13 @@ _NOT_POSTED = [
     pytest.param(lambda argv, **kw: None, "no status", id="no-result"),
     pytest.param(lambda argv, **kw: object(), "no status", id="a-result-with-no-status"),
     pytest.param(
-        lambda argv, **kw: _Unreadable(kw["input"].decode("utf-8")), "RuntimeError", id="a-status-that-cannot-be-read",
+        lambda argv, **kw: _Unreadable(RuntimeError(kw["input"].decode("utf-8"))),
+        "RuntimeError", id="a-status-that-cannot-be-read",
+    ),
+    pytest.param(_raises(lambda argv, said: _named_after(said)), "Exception", id="an-error-named-after-the-script"),
+    pytest.param(
+        lambda argv, **kw: _Unreadable(_named_after(kw["input"].decode("utf-8"))),
+        "Exception", id="a-status-whose-error-is-named-after-the-script",
     ),
     # Only a plain integer is a status. The text is one ``_notice_lines`` finds in any line of the log.
     pytest.param(lambda argv, **kw: _Proc("unsent@example.com"), "no status", id="a-text-as-status"),
@@ -2797,32 +2820,47 @@ _NOT_POSTED = [
 
 
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
-def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, caplog, run, reason):
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
+def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, notice_log, run, reason):
     menubar.notify(*_NOTICE, run=_noted(run, library))
     assert library == ["runner", _NOTICE]
-    (line,) = _notice_lines(caplog)
+    (line,) = _notice_lines(notice_log)
     assert f"({reason})" in line
 
 
 @pytest.mark.parametrize("none", [None, ""])
-def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, caplog, none):
+def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, notice_log, none):
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
     started = []
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
     menubar.notify(*_NOTICE, run=lambda *a, **kw: started.append(a) or _Proc(0))
     assert started == [] and library == [_NOTICE]
-    (line,) = _notice_lines(caplog)
+    (line,) = _notice_lines(notice_log)
     assert "(none is named)" in line
 
 
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
-def test_a_notice_nothing_can_post_raises_nothing(failing_library, caplog, run, reason):
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
+def test_a_notice_nothing_can_post_raises_nothing(failing_library, notice_log, run, reason):
     menubar.notify(*_NOTICE, run=_noted(run, failing_library))
     assert failing_library == ["runner", _NOTICE]
-    first, second = _notice_lines(caplog)
+    first, second = _notice_lines(notice_log)
     assert f"({reason})" in first and "(ValueError)" in second
+
+
+@pytest.mark.parametrize("error, name", [
+    pytest.param(TimeoutError, "TimeoutError", id="of-a-trusted-module"),
+    pytest.param(_named_after, "Exception", id="named-after-the-script"),
+])
+def test_an_error_of_the_library_is_named_by_the_logs_own_rule(monkeypatch, notice_log, error, name):
+    asked = []
+
+    def notification(*texts):
+        asked.append(texts)
+        raise error(menubar.notice_script(*texts))
+
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
+    assert asked == ["runner", _NOTICE]
+    _first, second = _notice_lines(notice_log)
+    assert f"({name})" in second
 
 
 def test_a_log_that_cannot_be_written_keeps_no_notice_from_the_library(library, failing_log):
@@ -2837,13 +2875,12 @@ def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(
     assert len(failing_log) == 2
 
 
-def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, caplog):
+def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, notice_log):
     monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
     asked = []
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
     assert asked == ["runner"]
-    assert len(_notice_lines(caplog)) == 2
+    assert len(_notice_lines(notice_log)) == 2
 
 
 def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
@@ -2887,16 +2924,15 @@ def test_a_real_program_reads_the_script_as_utf8_and_what_it_prints_stays_out_of
 
 
 @pytest.mark.parametrize("kind", ["not-there", "a-folder", "refuses"])
-def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, caplog, kind):
+def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, notice_log, kind):
     # The stand-ins above raise what these really do. Python as the runner
     # reads the script as its own language and ends with an error.
     runner = {"not-there": tmp_path / "no-such-runner", "a-folder": tmp_path, "refuses": sys.executable}[kind]
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", str(runner))
     monkeypatch.setattr(spawn, "run", _noted(spawn.run, library))
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
     menubar.notify(*_NOTICE)
     assert library == ["runner", _NOTICE]
-    assert len(_notice_lines(caplog)) == 1
+    assert len(_notice_lines(notice_log)) == 1
 
 
 def _uses_of_the_librarys_notice(source: str) -> list[str]:

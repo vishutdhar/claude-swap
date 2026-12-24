@@ -2054,8 +2054,9 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     A notice can name an account. Other programs on the Mac can read the
     runner's arguments, so the script goes to its standard input; and the log
     says how a post failed, never with an error's own words or the runner's,
-    which can quote the script. ``run`` defaults to ``spawn.run``, looked up
-    at call time.
+    which can quote the script. An error is named by the log's own rule
+    (``_class_name``), since a class can be named after the script as well.
+    ``run`` defaults to ``spawn.run``, looked up at call time.
     """
     if not NOTICE_RUNNER:
         failure = "none is named"
@@ -2075,14 +2076,14 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
             else:
                 failure = f"status {status}"
         except Exception as exc:
-            failure = type(exc).__name__
+            failure = _class_name(type(exc))
     _debug_notice("notice not confirmed by the script runner (%s); trying the library", failure)
     try:
         import rumps  # lazy, as everywhere here: this module loads without it
 
         rumps.notification(title, subtitle, message)
     except Exception as exc:
-        _debug_notice("notice not posted by the library either (%s)", type(exc).__name__)
+        _debug_notice("notice not posted by the library either (%s)", _class_name(type(exc)))
 
 
 def _take_worker_snapshot(
