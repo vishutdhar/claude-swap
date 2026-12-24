@@ -2469,6 +2469,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
             self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
             self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
+            # The row whose account a background sign-in is renewing, as it was
+            # drawn when it was clicked; None while none runs.
+            self._relogin_running: ReloginRow | None = None
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
             # never replace them.
@@ -3424,12 +3427,18 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             return menu
 
         def _relogin_menu(self, rumps, *, snap):
-            """One row for each account that can be signed in again (``relogin_rows``)."""
+            """One row for each account that can be signed in again (``relogin_rows``).
+
+            While one is being signed in, every row is off and a last row,
+            after a divider of its own, ends the sign-in. It is there with no
+            account to show as well.
+            """
             menu = rumps.MenuItem("Re-login account")
-            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time())
+            running = self._relogin_running  # read once, for the rows and the last row alike
+            state = {} if running is None else {"signing_in": running}
+            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time(), **state)
             if not rows:
                 menu.add(rumps.MenuItem("No account to sign in", callback=None))
-                return menu
             try:
                 from claude_swap import menubar_panel_view as pv
 
@@ -3441,18 +3450,22 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 if row.divider_before:
                     menu.add(None)
                 menu.add(self._relogin_item(rumps, row, title))
+            if running is not None:
+                menu.add(None)
+                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=None))
             return menu
 
         def _relogin_item(self, rumps, row, title):
             """The menu item of one Re-login row; ``title`` None: its plain title.
 
             The old menu is gone by now, so what AppKit refuses here costs
-            this row its columns or its spoken text and nothing else.
+            this row its columns or its spoken text and nothing else. A row
+            that is off has no click, and the system greys such an item.
             """
             def plain():
                 return rumps.MenuItem(
                     f"{row.account}  {row.time}".rstrip(),
-                    callback=self._make_relogin(row.num, row.email, row.org),
+                    callback=None if row.off else self._make_relogin(row.num, row.email, row.org),
                 )
 
             logger = self.switcher._logger

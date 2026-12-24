@@ -3898,6 +3898,98 @@ def test_relogin_submenu_with_no_account_to_sign_in_is_one_greyed_row(app, entri
     assert item.action() is None and not item.isEnabled()
 
 
+# --- Re-login account: the submenu while one account is being signed in -------------------
+
+_STOP = "Stop signing in"
+_SPOKEN_WHILE_1_RUNS = ["1  Mon  (a@example.com), signing in", *_SPOKEN_RELOGIN_ROWS[1:]]
+
+
+@pytest.fixture
+def running(app, monkeypatch):
+    """Draws the menu while account ``num`` is being signed in, as ``running(num)``; returns the items."""
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now, signing_in=None: _REAL_RELOGIN_ROWS(
+            snap, names_only=names_only, now=_NOW, signing_in=signing_in
+        ),
+    )
+
+    def draw(num):
+        app.snapshot = _relogin_snap()
+        drawn = _REAL_RELOGIN_ROWS(app.snapshot, names_only=app.settings.show_names_only, now=_NOW)
+        (app._relogin_running,) = [row for row in drawn if row.num == num]
+        app.rebuild_menu()
+        return _relogin_items_as_shown(app)
+
+    return draw
+
+
+def _off(item):
+    return item.action() is None and not item.isEnabled()
+
+
+def test_no_account_is_being_signed_in_when_the_app_opens(app):
+    assert app._relogin_running is None
+
+
+@pytest.mark.parametrize("num, first, second", [
+    ("1", "1  Mon  (a@example.com)\tsigning in\u2026", "2  b@example.com\t20d 14h"),
+    ("2", "1  Mon  (a@example.com)\t6d 14h", "2  b@example.com\tsigning in\u2026"),
+])
+def test_relogin_submenu_while_an_account_is_being_signed_in(running, num, first, second):
+    items = running(num)
+    assert [i.title() for i in items] == [first, "", second, "3  Wed  (c@example.com)", "", _STOP]
+    assert [i.isSeparatorItem() for i in items] == [False, True, False, False, True, False]
+    assert all(_off(i) for i in (items[0], items[2], items[3]))
+    # The command is a plain item: its title is the menu's own, with no column.
+    assert items[-1].attributedTitle() is None and items[-1].view() is None
+
+
+def test_relogin_submenu_is_as_it_was_once_the_sign_in_has_ended(app, running):
+    app.snapshot = _relogin_snap()
+    app.rebuild_menu()
+    idle = [(i.title(), i.isSeparatorItem(), i.isEnabled(), i.attributedTitle()) for i in _relogin_items_as_shown(app)]
+    assert running("1")[-1].title() == _STOP  # premise: it was drawn while one ran
+    app._relogin_running = None
+    app.rebuild_menu()
+    assert [
+        (i.title(), i.isSeparatorItem(), i.isEnabled(), i.attributedTitle()) for i in _relogin_items_as_shown(app)
+    ] == idle
+
+
+@pytest.mark.parametrize("path, shown", [
+    ("with its columns", ["1  Mon  (a@example.com)\tsigning in\u2026", "2  b@example.com\t20d 14h"]),
+    ("no columns at all", ["1  Mon  (a@example.com)  signing in\u2026", "2  b@example.com  20d 14h"]),
+    ("with its plain title", ["1  Mon  (a@example.com)  signing in\u2026", "2  b@example.com  20d 14h"]),
+    ("made again", ["1  Mon  (a@example.com)  signing in\u2026", "2  b@example.com  20d 14h"]),
+])
+def test_a_row_that_is_off_has_no_click_on_any_path(app, running, monkeypatch, stubborn, caplog, path, shown):
+    if path == "no columns at all":
+        monkeypatch.setattr(pv, "relogin_titles", lambda _rows: (_ for _ in ()).throw(RuntimeError("no columns")))
+    elif path == "with its plain title":
+        _give_unusable_titles(monkeypatch, {0, 1, 2})
+    elif path == "made again":
+        stubborn(title="123")
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        items = running("1")
+    assert [m for m in caplog.messages if "is made again" in m] == (
+        [f"Re-login row {n} is made again" for n in "123"] if path == "made again" else []
+    )  # premise: the path
+    rows = [i for i in items if not i.isSeparatorItem()][:-1]
+    assert [i.title() for i in rows] == [*shown, "3  Wed  (c@example.com)"]
+    assert all(_off(i) for i in rows)
+    assert [i.accessibilityTitle() for i in rows] == _SPOKEN_WHILE_1_RUNS
+    assert _root_titles(app)[-1] == "Quit"
+
+
+def test_a_sign_in_can_be_stopped_when_its_account_is_gone_from_the_menu(app, running):
+    running("1")
+    app.snapshot = _snap()
+    app.rebuild_menu()
+    items = _relogin_items_as_shown(app)
+    assert [i.title() for i in items] == ["No account to sign in", "", _STOP]
+
+
 # --- Re-login account: the click --------------------------------------------------------
 
 _OWN = ["/venv/bin/cswap"]
