@@ -4562,6 +4562,40 @@ def test_a_click_that_comes_while_the_tick_takes_the_end_finds_the_run_held_or_t
     assert (held.running is not None) is (runs == 2)
 
 
+@pytest.mark.parametrize("ends_at", [None, "later"], ids=["the tick sets the mark", "the tick takes the mark off"])
+def test_a_click_that_found_the_run_held_is_dropped_though_the_tick_then_takes_the_end(
+    app, relogins, background, refreshes, monkeypatch, ends_at
+):
+    # The other way round: a whole tick comes between the two looks of the
+    # click. The first is at the run. Were it at the mark, the click would find
+    # the run free after it, and go by a mark that the tick has changed since.
+    row, held, looks = _drawn_row(app, "2"), app._relogin_background, []
+    app._make_relogin(row)(None)
+    background.wait_for_start()
+    background.end(ends_at=ends_at and _in_27_days())
+
+    def looked(found):
+        looks.append(found)
+        if len(looks) == 1:
+            app.on_sync_tick(None)
+        return found
+
+    class Marks(set):
+        def __contains__(self, account):
+            return looked(super().__contains__(account))
+
+    running = type(held).running
+    if ends_at:
+        app._relogin_marks.add(app._relogin_account(row))  # as it would be, had it been marked while this one ran
+    monkeypatch.setattr(app, "_relogin_marks", Marks(app._relogin_marks))
+    monkeypatch.setattr(type(held), "running", property(lambda runs: looked(running.fget(runs))))
+    monkeypatch.setattr(app._relogin, "_start_thread", lambda target: target())  # the tick is the main thread's
+    app._make_relogin(row)(None)
+    assert (len(relogins), len(background.threads)) == (0, 1)
+    assert held.running is None  # premise: the tick took the end
+    assert (app._relogin_account(row) in app._relogin_marks) is (ends_at is None)
+
+
 def test_the_rows_can_be_clicked_again_at_the_first_rebuild_after_the_end_was_told(app, background, refreshes):
     idle = _relogin_titles(app)
     _press_relogin(app, "2")
