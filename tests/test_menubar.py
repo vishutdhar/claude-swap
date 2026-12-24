@@ -4567,10 +4567,9 @@ def _end_of_a_run_that_meets(error, place):
     pytest.param(lambda said: PermissionError(13, said, said), "PermissionError", "errno 13", id="not-allowed"),
     pytest.param(lambda said: OSError(8, said), "OSError", "errno 8", id="no-program"),
     pytest.param(lambda said: ClaudeSwitchError(said), "ClaudeSwitchError", None, id="one-of-the-tools-own"),
-    # Only a plain whole number is a number, and only one that can be written out.
+    # Only a plain whole number is a number (a long one: below).
     pytest.param(lambda said: OSError(said, said), "OSError", None, id="a-text-as-its-number"),
     pytest.param(lambda said: PermissionError(True, said), "PermissionError", None, id="true-as-its-number"),
-    pytest.param(lambda said: OSError(10 ** 5000, said), "OSError", None, id="a-number-too-long-to-write"),
     # Any other class has no name here, whatever it claims, and one that cannot be asked for it stops nothing.
     pytest.param(lambda said: _named_after(said), "Exception", None, id="named-after-a-secret"),
     pytest.param(lambda said: _nameless("__name__", said), "Exception", None, id="whose-name-cannot-be-read"),
@@ -4585,6 +4584,33 @@ def test_a_line_of_a_background_run_names_an_error_by_the_logs_own_rule(
     assert _told_of(relogin_log, secret) == []
     named = f"{name} ({number})" if number and reason == "NOT_STARTED" else name
     assert [m for m in relogin_log.messages if m.startswith(line)] == [line + named]
+
+
+@pytest.fixture(params=["the interpreter's limit", "no limit"])
+def digits_of_a_number(request):
+    """The interpreter's limit for writing a whole number out, as it comes and switched off."""
+    kept = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(sys.int_info.default_max_str_digits if request.param != "no limit" else 0)
+    yield
+    sys.set_int_max_str_digits(kept)
+
+
+@pytest.mark.parametrize("number, shown", [
+    pytest.param(10 ** 19, " (errno 10000000000000000000)", id="20-characters"),
+    pytest.param(-(10 ** 18), " (errno -1000000000000000000)", id="20-with-the-sign"),
+    pytest.param(10 ** 20, "", id="21-characters"),
+    pytest.param(-(10 ** 19), "", id="21-with-the-sign"),
+    pytest.param(10 ** 5000, "", id="5001-characters"),
+])
+def test_the_number_of_an_error_that_could_not_start_a_helper_is_told_when_its_text_is_short(
+    digits_of_a_number, caplog, number, shown
+):
+    def refuse(_argv):
+        raise OSError(number, "no")
+
+    runs, threads = _run_with(_Child(), start_process=refuse)
+    assert _over(runs, threads) == _did_not_finish("NOT_STARTED")
+    assert caplog.messages == [f"The re-login helper of account 2 could not be started: OSError{shown}"]
 
 
 class _WordedInteger(int):

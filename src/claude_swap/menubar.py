@@ -2272,20 +2272,26 @@ def _failure_name(exc: Exception) -> str:
         return UNNAMED_FAILURE
 
 
+_ERROR_NUMBER_MAX = 20  # characters; no system's error number comes near it
+
+
 def _start_failure_name(exc: Exception) -> str:
     """``_failure_name`` for a helper that could not be started, with the error's
-    number when it has one: "OSError (errno 8)". Never raises.
+    number when it has a short one: "OSError (errno 8)". Never raises.
 
     There the number says what the class does not. It is the one a failed read's
     line has (``_status``), never the system's words for it (``strerror``): an
-    error can carry any text as those.
+    error can carry any text as those. A number can carry one as well, in its
+    digits, and whether a long one can be written out at all is a setting of
+    the interpreter; so only a short one is told.
     """
     name = _failure_name(exc)
     try:
-        status = _status(exc)
-    except Exception:  # a whole number can be too long to be written out
-        status = None
-    return f"{name} ({status})" if status else name
+        status = _status(exc) or ""
+    except Exception:  # longer than the interpreter writes out
+        status = ""
+    _attribute, _space, number = status.partition(" ")
+    return f"{name} ({status})" if 0 < len(number) <= _ERROR_NUMBER_MAX else name
 
 
 @dataclass(frozen=True)
