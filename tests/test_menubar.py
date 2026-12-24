@@ -2743,8 +2743,8 @@ def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(lib
     menubar.notify(*_NOTICE)
     ((args, kwargs),) = calls
     assert args == (["/usr/bin/osascript"],)  # what other programs on the Mac can read
-    assert kwargs["input"] == menubar.notice_script(*_NOTICE).encode("utf-8")
-    assert kwargs["timeout"] == 10
+    # Nothing else is given to it, so no environment of its own either.
+    assert kwargs == {"input": menubar.notice_script(*_NOTICE).encode("utf-8"), "capture_output": True, "timeout": 10}
     assert not spawn._PASS_THROUGH & kwargs.keys()  # nothing that would make it fork
     assert library == []  # posted once
 
