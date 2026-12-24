@@ -21,10 +21,11 @@ import subprocess
 import threading
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from claude_swap import launch_agent, menubar, oauth, process_detection
+from claude_swap import launch_agent, menubar, oauth, process_detection, spawn
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
@@ -2668,6 +2669,155 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
     assert menubar.notice_script("claude-swap", 'Could not "open"', "first\nsecond \\") == (
         r'display notification "first second \\" with title "claude-swap" subtitle "Could not \"open\""'
     )
+
+
+# Three texts that are found again wherever they should not be: each names an account.
+_NOTICE = ("title one@example.com", "subtitle two@example.com", "message three@example.com")
+
+
+@pytest.fixture
+def library(monkeypatch):
+    """The notices the library was asked to post. A stand-in, so no test here needs AppKit."""
+    posted = []
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=lambda *a: posted.append(a)))
+    return posted
+
+
+def _notice_lines(caplog):
+    """What was logged about a notice: debug lines alone, with no text of it and no traceback."""
+    assert "@example.com" not in caplog.text
+    assert all(r.levelno == logging.DEBUG and not r.exc_info for r in caplog.records)
+    return [r.getMessage() for r in caplog.records]
+
+
+def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, caplog):
+    calls = []
+    monkeypatch.setattr(spawn, "run", lambda *a, **kw: calls.append((a, kw)) or _Proc(0))
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE)
+    ((args, kwargs),) = calls
+    assert args == (["/usr/bin/osascript"],)  # what other programs on the Mac can read
+    assert kwargs["input"] == menubar.notice_script(*_NOTICE).encode("utf-8")
+    assert kwargs["timeout"] == 10
+    assert not spawn._PASS_THROUGH & kwargs.keys()  # nothing that would make it fork
+    assert library == []  # posted once
+    assert _notice_lines(caplog) == []
+
+
+def _raises(error):
+    def run(argv, **kwargs):
+        raise error(argv, kwargs["input"].decode("utf-8"))
+    return run
+
+
+# How the runner can fail to post, and the word for it in the log. Each error
+# carries the script, as a real one can.
+_NOT_POSTED = [
+    pytest.param(_raises(lambda argv, said: FileNotFoundError(2, said, argv[0])), "FileNotFoundError", id="not-there"),
+    pytest.param(_raises(lambda argv, said: PermissionError(13, said, argv[0])), "PermissionError", id="not-started"),
+    pytest.param(
+        _raises(lambda argv, said: subprocess.TimeoutExpired(argv + [said], 10, said, said)),
+        "TimeoutExpired", id="out-of-time",
+    ),
+    pytest.param(_raises(lambda argv, said: RuntimeError(said)), "RuntimeError", id="any-other-error"),
+    pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), "status 1", id="refused"),
+    pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), "status -9", id="killed"),
+]
+
+
+@pytest.mark.parametrize("run, reason", _NOT_POSTED)
+def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, caplog, run, reason):
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE, run=run)
+    assert library == [_NOTICE]
+    (line,) = _notice_lines(caplog)
+    assert f"({reason})" in line
+
+
+@pytest.mark.parametrize("none", [None, ""])
+def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, caplog, none):
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
+    started = []
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE, run=lambda *a, **kw: started.append(a) or _Proc(0))
+    assert started == [] and library == [_NOTICE]
+    (line,) = _notice_lines(caplog)
+    assert "(none is named)" in line
+
+
+@pytest.mark.parametrize("run, reason", _NOT_POSTED)
+def test_a_notice_nothing_can_post_raises_nothing(monkeypatch, caplog, run, reason):
+    asked = []
+
+    def notification(*texts):
+        asked.append(texts)
+        raise ValueError(*texts)
+
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE, run=run)
+    assert asked == [_NOTICE]
+    first, second = _notice_lines(caplog)
+    assert f"({reason})" in first and "(ValueError)" in second
+
+
+def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+    assert len(_notice_lines(caplog)) == 2
+
+
+def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
+    posted = []
+
+    def run(_argv, **kwargs):
+        posted.append((threading.get_ident(), kwargs["input"].decode("utf-8")))
+        return _Proc(0)
+
+    menubar.notify("claude-swap", "the first", "1", run=run)
+    menubar.notify("claude-swap", "the second", "2", run=run)
+    here = threading.get_ident()
+    assert posted == [
+        (here, menubar.notice_script("claude-swap", "the first", "1")),
+        (here, menubar.notice_script("claude-swap", "the second", "2")),
+    ]
+
+
+def test_a_real_program_reads_the_script_as_utf8_and_what_it_prints_stays_out_of_our_output(library, tmp_path, capfd):
+    # The menu bar's own output is a log file of launchd's, and a runner can
+    # quote the script. Output that is no text at all fails nothing either.
+    program = tmp_path / "runner.py"
+    program.write_text(
+        "import pathlib, sys\n"
+        "script = sys.stdin.buffer.read()\n"
+        "pathlib.Path(__file__).with_name('got').write_bytes(script)\n"
+        "for output in (sys.stdout, sys.stderr):\n"
+        "    output.buffer.write(script + b'\\xff')\n",
+        encoding="utf-8",
+    )
+    menubar.notify(
+        "claude-swap", "caf\u00e9 \u2192 \u65e5\u672c", "a \u2014 b \udc80",  # the last has no form in UTF-8
+        run=lambda argv, **kwargs: spawn.run([sys.executable, str(program)], **kwargs),
+    )
+    assert (tmp_path / "got").read_bytes().decode("utf-8") == (
+        'display notification "a \u2014 b ?" with title "claude-swap" subtitle "caf\u00e9 \u2192 \u65e5\u672c"'
+    )
+    assert library == []
+    captured = capfd.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+
+
+@pytest.mark.parametrize("kind", ["not-there", "a-folder", "refuses"])
+def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, caplog, kind):
+    # The stand-ins above raise what these really do. Python as the runner
+    # reads the script as its own language and ends with an error.
+    runner = {"not-there": tmp_path / "no-such-runner", "a-folder": tmp_path, "refuses": sys.executable}[kind]
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", str(runner))
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    menubar.notify(*_NOTICE)
+    assert library == [_NOTICE]
+    assert len(_notice_lines(caplog)) == 1
 
 
 # --- snapshot worker logging --------------------------------------------------------

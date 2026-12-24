@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
-from claude_swap import launch_agent, oauth, pace
+from claude_swap import launch_agent, oauth, pace, spawn
 from claude_swap.codex_usage import CodexState, ur_text
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -2006,6 +2006,14 @@ class DashboardLauncher(TerminalLauncher):
 
 # ---- notices ----------------------------------------------------------------------
 
+# The program that posts the notices: the system's script runner. Measured on
+# macOS 27.3: a notice it posts shows as a banner, and the same one posted by
+# the library (``rumps.notification``, the system's older notification
+# interface) does not show. None: no runner, every notice goes to the library.
+NOTICE_RUNNER: str | None = "/usr/bin/osascript"
+NOTICE_TIMEOUT = 10  # seconds
+
+
 def applescript_string(text: str) -> str:
     """``text`` as one string of AppleScript, on one line whatever it holds.
 
@@ -2024,6 +2032,47 @@ def notice_script(title: str, subtitle: str, message: str) -> str:
         f" with title {applescript_string(title)}"
         f" subtitle {applescript_string(subtitle)}"
     )
+
+
+def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
+    """Post one notice; never raises.
+
+    Through the system's script runner, or through the library when that did
+    not post. The caller waits for the runner (a call took 0.15 seconds), so
+    two notices come in the order they were posted. A runner that ran out of
+    time may have posted before it hung; the library is asked all the same,
+    since a notice told twice is better than one not told.
+
+    A notice can name an account. Other programs on the Mac can read the
+    runner's arguments, so the script goes to its standard input; and the log
+    says how a post failed, never with an error's own words or the runner's,
+    which can quote the script. ``run`` defaults to ``spawn.run``, looked up
+    at call time.
+    """
+    log = logging.getLogger("claude-swap")
+    if not NOTICE_RUNNER:
+        failure = "none is named"
+    else:
+        try:
+            proc = (run or spawn.run)(
+                [NOTICE_RUNNER],
+                input=notice_script(title, subtitle, message).encode("utf-8"),
+                capture_output=True,
+                timeout=NOTICE_TIMEOUT,
+            )
+        except Exception as exc:
+            failure = type(exc).__name__
+        else:
+            if proc.returncode == 0:
+                return
+            failure = f"status {proc.returncode}"
+    log.debug("notice not confirmed by the script runner (%s); trying the library", failure)
+    try:
+        import rumps  # lazy, as everywhere here: this module loads without it
+
+        rumps.notification(title, subtitle, message)
+    except Exception as exc:
+        log.debug("notice not posted by the library either (%s)", type(exc).__name__)
 
 
 def _take_worker_snapshot(
