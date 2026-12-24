@@ -2995,13 +2995,14 @@ def notify_in_silence(every_record, capfd):
             assert caught.value is passing
         printed = capfd.readouterr()
         logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
+        made = tuple(records)  # to read a record can make another, and to read that one too could go on for ever
         # An app that another test left running on a thread may write beside it.
-        mine = [r.getMessage() for r in records if r.thread == threading.get_ident()]
+        mine = [r.getMessage() for r in made if r.thread == threading.get_ident()]
         assert mine == ["a line of this test"]
         # No thread writes a line that holds a piece of the notice.
-        assert [(r.getMessage(), marks) for r in records if (marks := _marks_in(r))] == []
+        assert [(r.getMessage(), marks) for r in made if (marks := _marks_in(r))] == []
         assert (printed.out, printed.err) == ("", "")
-        return records
+        return made
 
     return post
 
@@ -3045,6 +3046,30 @@ def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(lib
 
     said = [r.getMessage() for r in notify_in_silence(run)]
     assert "a line of another thread" in said  # premise: it came during the call
+
+
+def test_the_check_of_silence_reads_no_record_that_its_own_reading_makes(library, notify_in_silence):
+    log, read = logging.getLogger("claude-swap"), []
+
+    class Telling:
+        """A value that logs a line about itself each time its text is read."""
+
+        def __str__(self):
+            read.append(self)
+            if len(read) <= 50:  # so that a check that reads those lines too comes to an end here
+                log.debug("a line of its own", extra={"value": self})
+            return "a value"
+
+    def run(_argv, **_kwargs):
+        worker = threading.Thread(
+            target=log.debug, args=("a line of another thread",), kwargs={"extra": {"value": Telling()}},
+        )
+        worker.start()
+        worker.join()
+        return _Proc(0)
+
+    notify_in_silence(run)
+    assert len(read) == 1  # the worker's record alone
 
 
 @pytest.fixture
