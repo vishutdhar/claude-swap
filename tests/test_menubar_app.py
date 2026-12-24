@@ -3475,6 +3475,7 @@ def test_every_notice_of_the_app_reaches_the_stand_in_and_starts_no_program(rota
     app._dashboard._fail("Terminal said no")
     app.on_sync_tick(None)
     app._make_switch_to("2")(None)
+    _wait_idle(app)  # both switches asked for a refresh; its worker ends inside this test
 
     assert notes == [
         ("claude-swap", "Auto-switch failed to start", "no settings"),
