@@ -2891,11 +2891,15 @@ def test_the_library_is_given_the_texts_as_they_came_and_not_as_the_script_has_t
 
 
 @pytest.mark.parametrize("none", [None, ""])
-def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, none):
+@pytest.mark.parametrize("texts", [
+    pytest.param(_NOTICE, id="plain"),
+    pytest.param(_AS_GIVEN, id="with-what-a-script-changes"),  # the library takes a text as it is
+])
+def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, texts, none):
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
     started = []
-    menubar.notify(*_NOTICE, run=lambda *a, **kw: started.append(a) or _Proc(0))
-    assert started == [] and library == [_NOTICE]
+    menubar.notify(*texts, run=lambda *a, **kw: started.append(a) or _Proc(0))
+    assert started == [] and library == [texts]
 
 
 @pytest.mark.parametrize("run", _NOT_POSTED)
