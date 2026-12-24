@@ -2641,6 +2641,35 @@ def test_adapt_snapshot_records_each_accounts_organization():
     assert snap["orgs"] == {"1": "org-a", "2": ""}
 
 
+# --- notices ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, string", [
+    ("Account switched", '"Account switched"'),
+    ("", '""'),
+    ('say "yes"', r'"say \"yes\""'),
+    ("a\\b", r'"a\\b"'),
+    ("ends in \\", r'"ends in \\"'),  # one backslash there would take the closing quote
+    ('a \\" b', r'"a \\\" b"'),  # a backslash before a quote: each gets its own
+    ('" & (do shell script "id") & "', r'"\" & (do shell script \"id\") & \""'),  # still one string
+    ("one\ntwo", '"one two"'),
+    ("one\ttwo", '"one two"'),
+    ("one\x1btwo", '"one two"'),
+    ("one\x00two", '"one two"'),
+    ("one\u2028two", '"one two"'),
+    ("one\r\n\ttwo", '"one two"'),  # a run of them is one space
+    ("caf\u00e9 \u2014 5h \u2192 \u65e5\u672c \U00020000", '"caf\u00e9 \u2014 5h \u2192 \u65e5\u672c \U00020000"'),
+    ("one\udc80two", '"one?two"'),  # half of a surrogate pair cannot be sent as UTF-8
+])
+def test_a_text_is_one_string_of_the_script_on_one_line(text, string):
+    assert menubar.applescript_string(text) == string
+
+
+def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
+    assert menubar.notice_script("claude-swap", 'Could not "open"', "first\nsecond \\") == (
+        r'display notification "first second \\" with title "claude-swap" subtitle "Could not \"open\""'
+    )
+
+
 # --- snapshot worker logging --------------------------------------------------------
 #
 # The worker keeps the last good snapshot when a read fails, so a failing or

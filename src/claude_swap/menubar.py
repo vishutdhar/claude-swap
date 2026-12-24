@@ -1383,9 +1383,9 @@ class ReloginRow:
     divider_before: bool = False  # the first row that is not due, after one that is
 
 
-# What would break a name out of its line, or take the row's one tab: the
-# control characters, the tab and the line breaks among them, and Unicode's
-# own two line breaks.
+# What would break a text out of its line (a row's name, a notice's string), or
+# take the row's one tab: the control characters, the tab and the line breaks
+# among them, and Unicode's own two line breaks.
 _LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
@@ -2002,6 +2002,28 @@ class DashboardLauncher(TerminalLauncher):
             script_dir = Path(script_dir)
             open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
         super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
+
+
+# ---- notices ----------------------------------------------------------------------
+
+def applescript_string(text: str) -> str:
+    """``text`` as one string of AppleScript, on one line whatever it holds.
+
+    The script is sent as UTF-8. Half of a surrogate pair, which an
+    undecodable file name in an error's words holds, has no such form and
+    becomes a question mark.
+    """
+    line = _LINE_CONTROLS_RE.sub(" ", text).encode("utf-8", "replace").decode("utf-8")
+    return '"' + line.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notice_script(title: str, subtitle: str, message: str) -> str:
+    """The one statement that posts a notice."""
+    return (
+        f"display notification {applescript_string(message)}"
+        f" with title {applescript_string(title)}"
+        f" subtitle {applescript_string(subtitle)}"
+    )
 
 
 def _take_worker_snapshot(
