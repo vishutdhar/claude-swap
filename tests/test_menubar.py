@@ -24,6 +24,8 @@ import stat
 import subprocess
 import threading
 import sys
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2858,10 +2860,42 @@ def _library_that_raises(error):
     return SimpleNamespace(notification=notification)
 
 
+def _texts_of(record):
+    """Yields a log record's line, the words of an error attached to it, and each of its values in both forms.
+
+    The forms are ``repr`` and ``str``: an error can show in the one what it
+    leaves out of the other. A part that raises when it is written is passed
+    over, so it hides none of the others.
+    """
+    values = list(vars(record).values())  # a list of its own: another thread may still add to the record
+    # One mapping given to a line stands for its arguments, as logging has it.
+    values += record.args.values() if isinstance(record.args, Mapping) else record.args or ()
+    parts = [record.getMessage, *(partial(form, value) for value in values for form in (repr, str))]
+    if record.exc_info:
+        parts.append(partial(logging.Formatter().formatException, record.exc_info))
+    for written in parts:
+        try:
+            yield written()
+        except Exception:
+            pass
+
+
 def _marks_in(record):
-    """The pieces of ``_NOTICE`` a log record holds: in its line, in an error's words, in anything it was given."""
-    held = f"{logging.Formatter().format(record)} {vars(record)!r}"
-    return [mark for mark in _MARKS if mark in held]
+    """The pieces of ``_NOTICE`` a log record holds, in any of what ``_texts_of`` reads."""
+    texts = list(_texts_of(record))
+    return [mark for mark in _MARKS if any(mark in text for text in texts)]
+
+
+class _Unwritable:
+    """A value that raises when it is written, in either form."""
+
+    def __repr__(self):
+        raise RuntimeError("no form")
+
+    __str__ = __repr__
+
+
+_ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the file name out
 
 
 @pytest.mark.parametrize("given, found", [
@@ -2873,6 +2907,27 @@ def _marks_in(record):
     pytest.param(
         {"msg": "about", "exc_info": (Exception, type("_", (Exception,), {"__str__": lambda _: _NOTICE[0]})(), None)},
         ["title one", "@notice.example"], id="in-the-words-of-its-error",
+    ),
+    # An error names its file only as text, so the text of each value is read too.
+    pytest.param({"msg": "about", "failure": _ABSENT}, [*_MARKS[2:]], id="in-the-text-of-an-extra-value"),
+    pytest.param(
+        {"msg": "about %.0s", "args": (_ABSENT,)}, [*_MARKS[2:]], id="in-the-text-of-an-argument-the-line-does-not-show",
+    ),
+    pytest.param(
+        {"msg": "about", "args": {"failure": _ABSENT}}, [*_MARKS[2:]], id="in-the-text-of-an-argument-given-by-name",
+    ),
+    pytest.param(
+        {"msg": "about", "failure": type("_", (Exception,), {"__str__": lambda _: "failed"})(_NOTICE[2])},
+        [*_MARKS[2:]], id="in-an-extra-value-whose-text-leaves-it-out",
+    ),
+    # What cannot be written hides nothing that stands beside it.
+    pytest.param(
+        {"msg": "about %s", "args": (_Unwritable(),), "failure": _ABSENT}, [*_MARKS[2:]],
+        id="beside-an-argument-that-cannot-be-written",
+    ),
+    pytest.param(
+        {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)}, [*_MARKS[2:]],
+        id="in-the-words-of-its-error-when-its-line-cannot-be-written",
     ),
     pytest.param({"msg": "about %s", "args": ("title two",)}, [], id="nowhere"),
 ])
