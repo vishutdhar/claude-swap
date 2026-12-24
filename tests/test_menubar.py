@@ -2716,10 +2716,15 @@ def failing_log(caplog):
 
 
 def _notice_lines(caplog):
-    """What was logged about a notice: debug lines alone, with no text of it and no traceback."""
+    """What was logged about a notice: debug lines alone, with no text of it and no traceback.
+
+    Told by their words: ``spawn`` has a line of its own, which it writes once
+    in a process, in whichever test first makes it fall back to a fork.
+    """
     assert "@example.com" not in caplog.text
-    assert all(r.levelno == logging.DEBUG and not r.exc_info for r in caplog.records)
-    return [r.getMessage() for r in caplog.records]
+    lines = [r for r in caplog.records if "notice" in r.getMessage()]
+    assert all(r.levelno == logging.DEBUG and not r.exc_info for r in lines)
+    return [r.getMessage() for r in lines]
 
 
 def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, caplog):
