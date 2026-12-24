@@ -11,11 +11,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import concurrent.futures
+import configparser
 import datetime as _dt
 import enum
 import errno
 import json
 import logging
+import operator
 import os
 import plistlib
 import shlex
@@ -2876,19 +2878,42 @@ def _library_that_raises(error):
     return SimpleNamespace(notification=notification)
 
 
-def _readable(*parts):
-    """Yields what each of ``parts`` gives when it is called; one that raises is passed over and hides none of the others.
+# What the reading of a record passes over: an error, and a cancellation of the
+# asyncio kind, which is no ``Exception``. Anything else ends the reading: an
+# interrupt, an exit, and the suite's own guard of the real account store,
+# which nothing may take.
+_PASSED_OVER = (Exception, asyncio.CancelledError)
 
-    Passed over are an error and a cancellation of the asyncio kind, which is
-    no ``Exception``. Anything else ends the reading: an interrupt, an exit,
-    and the suite's own guard of the real account store, which nothing may take.
-    """
+
+def _readable(*parts):
+    """Yields what each of ``parts`` gives when called; one that raises is passed over and hides none of the others."""
     for part in parts:
         try:
             given = part()
-        except (Exception, asyncio.CancelledError):
+        except _PASSED_OVER:
             continue
         yield given
+
+
+def _as_far_as_it_goes(part):
+    """Yields one by one what the list that ``part`` gives holds, up to its end or to where it raises."""
+    try:
+        yield from part()
+    except _PASSED_OVER:
+        pass
+
+
+def _entries_of(mapping):
+    """Yields each name and each value of a mapping.
+
+    A value is asked for by its name, so one that cannot be read hides no
+    other. The values are asked for without their names too: a mapping that
+    cannot give the ones may give the others.
+    """
+    names = [*_as_far_as_it_goes(lambda: mapping)]
+    yield from names
+    yield from _readable(*(partial(operator.getitem, mapping, name) for name in names))
+    yield from _as_far_as_it_goes(lambda: mapping.values())
 
 
 def _texts_of(record):
@@ -2901,8 +2926,7 @@ def _texts_of(record):
     named = dict(vars(record))  # a copy: another thread may still add to the record
     held, args = [*named, *named.values()], record.args
     if isinstance(args, Mapping):  # one mapping given to a line stands for its arguments, as logging has it
-        for some in _readable(lambda: [*args], lambda: [*args.values()]):
-            held += some
+        held += _entries_of(args)
     else:
         held += args or ()
     parts = [record.getMessage, *(partial(form, each) for each in held for form in (repr, str))]
@@ -2931,6 +2955,18 @@ class _Unwritable:
 
 def _no_list(_self):
     raise RuntimeError("no list")
+
+
+def _names_cut_short(self):
+    yield from dict.__iter__(self)
+    raise RuntimeError("changed meanwhile")
+
+
+def _section(**entries):
+    """A section of a settings file: ``configparser`` puts an entry's value together when it is asked for."""
+    settings = configparser.ConfigParser()
+    settings.read_dict({"section": entries})
+    return settings["section"]
 
 
 _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the file name out
@@ -2993,6 +3029,21 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
     pytest.param(
         {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _no_list})(x="ok", failure=_ABSENT)},
         [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-argument-when-they-cannot-give-their-names",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _no_list, "values": _no_list})(x="ok"),
+         "failure": _ABSENT},
+        [_MARKS[2], _MARKS[3]], id="beside-arguments-given-by-name-that-can-give-neither",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _names_cut_short})(
+            {"x": "ok", _MARKS[1]: _Unwritable()},
+        )},
+        [_MARKS[1]], id="in-the-name-of-an-argument-when-they-cannot-give-all-their-names",
+    ),
+    pytest.param(
+        {"msg": "%(ok)s", "args": _section(ok="hello", one=_NOTICE[2], bad="%(missing)s", other=_MARKS[0])},
+        [_MARKS[0], _MARKS[2], _MARKS[3]], id="in-the-arguments-before-and-after-one-that-cannot-be-read",
     ),
     # The words of another line, or of a folder it came from, are not the notice's.
     pytest.param(
