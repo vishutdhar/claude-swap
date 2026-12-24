@@ -3485,10 +3485,11 @@ def note(name, value=True):
 def is_there(name):
     return os.path.exists(os.path.join(FOLDER, name))
 
-def wait(until=lambda: False):
+def wait(until=lambda: False, looks=True):
     # The program ends here when the test is over before ``until()`` holds, or its own minute is.
+    # Without ``looks`` it does not see that the test is over: a signal is what ends it in time.
     while not until():
-        if is_there("the-test-is-over") or time.monotonic() > ENDS_AT:
+        if looks and is_there("the-test-is-over") or time.monotonic() > ENDS_AT:
             sys.exit(0)
         time.sleep(0.01)
 
@@ -3524,7 +3525,7 @@ wait()
 # Only a signal ends this one in time: it never looks whether the test is over.
 _NEVER_LOOKS = """\
 note("ready")
-time.sleep(60)
+wait(looks=False)
 """
 
 # Every system says of its null device that it is a character device, which a
@@ -3757,9 +3758,11 @@ def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_s
 
 @needs_sessions
 def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves_nothing(tmp_path):
-    # The helper is held right before it says what it does on the signal, so
-    # that the stop at the end of the test ends it as the system does.
-    body = _ENDS_ON_TERMINATE.replace("signal.signal(", 'note("held")\ntime.sleep(60)\nsignal.signal(')
+    # The helper is held right before it says what it does on the signal, by a
+    # gate that nobody opens, so that the stop at the end of the test ends it
+    # as the system does.
+    gate = 'note("held")\nwait(lambda: is_there("go-on"), looks=False)\n'
+    body = _ENDS_ON_TERMINATE.replace("signal.signal(", f"{gate}signal.signal(")
     with _a_test_that_fails(tmp_path) as helper_runs:
         runs, helper = helper_runs.make(body)
         runs.start(_ROW, [helper, "2"], None)
