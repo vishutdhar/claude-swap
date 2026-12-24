@@ -1390,6 +1390,11 @@ class ReloginRow:
 _LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
+def _account_on_one_line(email: str, alias: str | None, *, names_only: bool) -> str:
+    """``account_identity`` on one line, whatever a roster edited by hand holds."""
+    return _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
+
+
 def _is_ascii_digits(text: str) -> bool:
     """Plain ASCII digits; ``str.isdigit`` alone takes other scripts' digits too."""
     return text.isascii() and text.isdigit()
@@ -1436,8 +1441,7 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
             note = f"re-login in {time_text}"
             due = oauth.login_time_left(expires_at, False, now) is not None
             urgency = (1, left)
-        name = _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
-        account = f"{number}  {name}"
+        account = f"{number}  {_account_on_one_line(email, alias, names_only=names_only)}"
         row = ReloginRow(
             num=number, email=email, org=orgs.get(num), account=account, time=time_text,
             spoken=f"{account}, {note}" if note else account, due=due,
@@ -1703,6 +1707,44 @@ def relogin_end(
     if after is not None and (before is None or after > before):
         return ReloginEnd(ReloginResult.SIGNED_IN_AGAIN, ends_at=after)
     return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
+
+
+# How long a background sign-in may take, in seconds. The sign-in itself takes
+# a minute; a helper may first wait for locks of its own.
+RELOGIN_RUN_LIMIT = 30 * 60
+
+_RELOGIN_REASONS: dict[ReloginRun, str] = {
+    ReloginRun.STOPPED: "It was stopped. ",
+    ReloginRun.TIMED_OUT: f"It took longer than {RELOGIN_RUN_LIMIT // 60} minutes. ",
+    ReloginRun.NOT_STARTED: "The helper could not be started. ",
+    ReloginRun.ENDED: "",  # nothing the menu bar knows more of
+}
+
+
+def relogin_notice(
+    end: ReloginEnd, *, num: str, email: str, alias: str | None, names_only: bool, now: float
+) -> tuple[str, str]:
+    """The subtitle and the message of the notice that tells how a background sign-in ended.
+
+    The account is named as its row names it. One that moved is named by the
+    number the person clicked: who it was is not in that slot any more.
+    """
+    account = _account_on_one_line(email, alias, names_only=names_only)
+    if end.result is ReloginResult.ACCOUNT_MOVED:
+        return (
+            f"The sign-in of account {num} did not finish",
+            "The account was removed or moved while it ran.",
+        )
+    if end.result is ReloginResult.SIGNED_IN_AGAIN:
+        lasts = oauth.format_countdown(end.ends_at - now)
+        return (
+            f"{account} is signed in again",
+            f"The sign-in lasts {lasts}. You can close its browser window.",
+        )
+    return (
+        f"The sign-in of {account} did not finish",
+        f"{_RELOGIN_REASONS[end.reason]}Click the account again to do it in a Terminal window.",
+    )
 
 
 # Environment variables that decide which profile, data directory, and copy of

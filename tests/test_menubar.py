@@ -2751,6 +2751,70 @@ def test_a_background_sign_in_has_three_ends_and_four_reasons():
     assert [run.name for run in menubar.ReloginRun] == _RUNS
 
 
+# --- what the notice at the end says --------------------------------------------------
+
+def _relogin_notice(result, *, names_only=True, alias="Mon", email="mon@example.com", **end):
+    return menubar.relogin_notice(
+        menubar.ReloginEnd(menubar.ReloginResult[result], **end),
+        num="1", email=email, alias=alias, names_only=names_only, now=_NOW,
+    )
+
+
+_AGAIN = "Click the account again to do it in a Terminal window."
+
+
+@pytest.mark.parametrize("names_only, alias, account", [
+    (True, "Mon", "Mon"),
+    (False, "Mon", "Mon  (mon@example.com)"),
+    (True, None, "mon@example.com"),   # no alias: its address is its name, as in the rows
+    (False, None, "mon@example.com"),
+])
+def test_the_notices_of_a_background_sign_in(names_only, alias, account):
+    how = {"names_only": names_only, "alias": alias}
+    assert _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + 27 * _DAY + 23 * _HOUR, **how) == (
+        f"{account} is signed in again",
+        "The sign-in lasts 27d 23h. You can close its browser window.",
+    )
+    for run, message in [
+        ("STOPPED", f"It was stopped. {_AGAIN}"),
+        ("TIMED_OUT", f"It took longer than 30 minutes. {_AGAIN}"),
+        ("NOT_STARTED", f"The helper could not be started. {_AGAIN}"),
+        ("ENDED", _AGAIN),
+    ]:
+        assert _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun[run], **how) == (
+            f"The sign-in of {account} did not finish", message,
+        )
+    # By its number: the account it was is no longer there to be named.
+    assert _relogin_notice("ACCOUNT_MOVED", **how) == (
+        "The sign-in of account 1 did not finish",
+        "The account was removed or moved while it ran.",
+    )
+
+
+@pytest.mark.parametrize("left, shown", [
+    (27 * _DAY + 23 * _HOUR + 59 * 60, "27d 23h"), (5 * _HOUR + 12 * 60, "5h 12m"), (45 * 60, "45m"),
+])
+def test_a_notice_says_the_time_as_the_rows_do(left, shown):
+    _subtitle, message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + left)
+    assert message == f"The sign-in lasts {shown}. You can close its browser window."
+    assert _relogin_rows(_login_row("1", left))[0].time == shown
+
+
+def test_a_notice_names_the_account_on_one_line_as_the_rows_do():
+    alias, email = "Mon\tday\r\n\x1b\u2028work", "fri\n@example.com"
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, alias=alias, email=email, names_only=False)
+    assert subtitle == "Mon day work  (fri @example.com) is signed in again"
+    (row,) = _relogin_rows(_login_row("4", 20 * _DAY, alias=alias, email=email), names_only=False)
+    assert subtitle == f"{row.account.removeprefix('4  ')} is signed in again"  # one rule for both
+
+
+def test_the_notices_carry_no_long_dash():
+    texts = [_relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY), _relogin_notice("ACCOUNT_MOVED")] + [
+        _relogin_notice("DID_NOT_FINISH", reason=run) for run in menubar.ReloginRun
+    ]
+    assert all(ord(ch) < 128 for text in texts for part in text for ch in part)
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"
