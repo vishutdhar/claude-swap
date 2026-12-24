@@ -3581,17 +3581,23 @@ def test_a_run_that_fails_once_its_helper_was_started_ends_it_as_a_stop_does(
     ]
 
 
-def test_a_run_that_fails_when_its_helper_has_ended_sends_no_signal():
+@pytest.mark.parametrize("status", [0, 3])
+def test_a_run_that_fails_when_its_helper_has_ended_sends_no_signal(caplog, status):
     # It was waited for by then: its number can be another process's.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
     child = _Child()
 
     def poll():
-        child.returncode = 3
+        child.returncode = status
         raise RuntimeError("no answer")
 
     child.poll = poll
     assert _end_step_by_step(child, stopped=False) == _did_not_finish("ENDED")
     assert child.seen == ["the store"]
+    assert caplog.messages == [
+        "The background sign-in of account 2 stopped unexpectedly: RuntimeError",
+        f"The re-login helper of account 2 ended with status {status}",
+    ]
 
 
 def test_a_run_that_fails_ends_its_helper_before_the_line_about_it_is_written(monkeypatch):
