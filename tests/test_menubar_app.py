@@ -4468,7 +4468,7 @@ def test_a_sign_in_that_did_not_finish_is_told_with_its_reason(
         monkeypatch.setattr(runs, "_start_process", lambda _argv: (_ for _ in ()).throw(OSError(8, "Exec format error")))
     _press_relogin(app, "1")
     if how == "a stop":
-        runs.stop()
+        runs.stop(runs.running)
     elif how.startswith("status"):
         background.wait_for_start()
         background.end(status=int(how[-1]))
@@ -4656,6 +4656,30 @@ def test_a_second_click_on_stop_before_it_is_greyed_does_nothing(app, background
     _press_menu_item(stop)
     background.end(status=0)
     assert background.signals == ["terminate"]
+
+
+@pytest.mark.parametrize("second", ["2", "1"], ids=["another account's", "the same account's"])
+def test_the_row_that_stops_a_sign_in_does_nothing_to_the_one_that_came_after(app, background, refreshes, second):
+    # Both clicks were made on the rows of one menu, and the second one's worker
+    # comes late: when the tick has taken the first run's end, and before the
+    # next tick draws the menu again. The row of the first run is still there.
+    clicks = {num: app._make_relogin(_drawn_row(app, num)) for num in ("1", "2")}
+    clicks["1"](None)
+    background.wait_for_start()
+    app.on_sync_tick(None)
+    of_the_first = _stop_row(app)
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    clicks[second](None)
+    background.wait_for_start(2)
+    runs = app._relogin_background
+    assert runs.running.num == second  # premise
+    _press_menu_item(of_the_first)
+    assert runs.stopping is False
+    # The one that is drawn for it does end it.
+    app.on_sync_tick(None)
+    _press_menu_item(_stop_row(app))
+    assert runs.stopping is True
 
 
 def test_a_sign_in_that_was_approved_before_the_stop_stands(app, notes, background, refreshes):

@@ -2381,10 +2381,11 @@ class BackgroundRelogin:
         with self._lock:
             return self._row
 
-    def stop(self) -> None:
-        """End the run that is held; nothing with none, or when it is ending already."""
+    def stop(self, row: ReloginRow) -> None:
+        """End the run of ``row``, the very object :attr:`running` gave; nothing when it
+        is ending already, or when another run is held by now, or none."""
         with self._lock:
-            if self._row is not None:
+            if self._row is row:
                 self._stop.set()
 
     @property
@@ -3816,7 +3817,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             if running is not None:
                 menu.add(None)
                 stopping = self._relogin_background.stopping  # clicked already: greyed until the end
-                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=None if stopping else self.on_stop_relogin))
+                stop = None if stopping else self._make_stop_relogin(running)
+                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=stop))
             return menu
 
         def _relogin_item(self, rumps, row, title):
@@ -4148,10 +4150,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._relogin.start(row)
             return cb
 
-        def on_stop_relogin(self, _sender):
-            """End the background sign-in; its worker does, and the tick tells the end."""
-            self._relogin_background.stop()
-            self._dirty = True  # greys the row on the next tick
+        def _make_stop_relogin(self, row):
+            """The click that ends the background sign-in of ``row``, the run the menu
+            was drawn for, and no later one; its worker ends it, and the tick tells the end."""
+            def cb(_sender):
+                self._relogin_background.stop(row)
+                self._dirty = True  # greys the row on the next tick
+            return cb
 
         def _open_relogin(self, row):
             """Start the re-login of the account ``row`` showed (the launcher's worker thread).
@@ -4198,7 +4203,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             if route is ReloginRoute.REFUSED:
                 return False, moved
             if route is ReloginRoute.HELPER_IN_BACKGROUND:
-                self._relogin_background.start(row, cmd, before)
+                # A row of the run's own: ``stop`` goes by the object, and two
+                # clicks made on one drawn row bring the same one.
+                self._relogin_background.start(replace(row), cmd, before)
                 self._dirty = True  # after the start: a rebuild before it would show no sign-in
                 return True, "started in the background"
             ok, message = open_relogin_from_here(num, cmd, self.switcher.backup_dir)

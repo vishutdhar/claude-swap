@@ -3145,7 +3145,7 @@ def _over(runs, threads, *, before=None, stopped=False):
     """The end of one whole run of account 2."""
     assert runs.start(_ROW, [_HELPER, "2"], before) is True
     if stopped:
-        runs.stop()
+        runs.stop(_ROW)
     threads.run_all()
     done = runs.take()
     assert done.row is _ROW
@@ -3205,7 +3205,7 @@ def test_a_stop_as_soon_as_an_account_is_being_signed_in_ends_the_run():
 
     def start_thread(target):
         assert runs.running is _ROW
-        runs.stop()
+        runs.stop(_ROW)
         threads.append(target)
 
     runs, _threads = _run_with(child, start_thread=start_thread)
@@ -3385,26 +3385,38 @@ def test_a_helper_that_is_still_there_after_both_waits_is_given_up_and_judged_as
 def test_a_second_stop_does_nothing():
     child = _Child(ends_on=("kill",))
     runs, threads = _run_with(child, stop_wait=5)
-    child.wait, wait = lambda timeout: runs.stop() or wait(timeout), child.wait  # during the wait of the first
+    child.wait, wait = lambda timeout: runs.stop(_ROW) or wait(timeout), child.wait  # during the wait of the first
     assert runs.start(_ROW, [_HELPER, "2"], None) and runs.stopping is False
-    runs.stop()
-    runs.stop()
+    runs.stop(_ROW)
+    runs.stop(_ROW)
     assert runs.stopping is True
     threads.run_all()
     assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242)]
     assert runs.stopping is True  # until its end was told
     assert runs.take().end == _did_not_finish("STOPPED")
     assert runs.stopping is False
-    runs.stop()  # and with none running there is nothing to stop
+    runs.stop(_ROW)  # and with none running there is nothing to stop
     assert runs.stopping is False
     child.returncode = None
     assert runs.start(_ROW, [_HELPER, "2"], None) and runs.stopping is False
 
 
+def test_a_stop_is_for_the_run_it_names_and_for_no_other():
+    # A run is told by its row, the object and not what it says: the next run
+    # of the same account can have one that reads the same.
+    runs, _threads = _run_with(_Child())
+    assert runs.start(_ROW, [_HELPER, "2"], None)
+    for of_another in (replace(_ROW, num="3"), replace(_ROW)):
+        runs.stop(of_another)
+        assert runs.stopping is False
+    runs.stop(_ROW)
+    assert runs.stopping is True
+
+
 def test_a_stop_during_the_wait_after_the_limit_leaves_the_limits_reason():
     child = _Child(ends_on=("kill",))
     runs, threads = _run_with(child, limit=0, stop_wait=5)
-    child.wait, wait = lambda timeout: runs.stop() or wait(timeout), child.wait
+    child.wait, wait = lambda timeout: runs.stop(_ROW) or wait(timeout), child.wait
     assert _over(runs, threads) == _did_not_finish("TIMED_OUT")
     assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242)]
 
@@ -3813,7 +3825,7 @@ def _real_runs(folder: Path, *, patience=30):
         left = [runs for runs in made if runs.running is not None]
         for runs in left:
             runs._stop_wait = patience  # read when a wait begins
-            runs.stop()
+            runs.stop(runs.running)
         for thread in threads:
             thread.join(timeout=3 * patience)  # a run has two such waits in there
         # Before any look at a process: a thread that is still there may reap it.
@@ -3958,7 +3970,7 @@ def test_a_helper_that_its_run_gave_up_is_ended_with_its_child_at_the_end_of_the
         runs, helper = helper_runs.make(_IGNORES_TERMINATE, signal_process=signal_process, stop_wait=0.1)
         runs.start(_ROW, [helper, "2"], None)
         helper_runs.notes("ready")
-        runs.stop()
+        runs.stop(_ROW)
         assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
         assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
         assert _still_held(helper_runs.folder) == ["child.lock", "renew-login.lock"]  # premise: both live
@@ -4218,7 +4230,7 @@ def test_the_terminate_signal_reaches_the_helper_alone(helper_runs):
     runs, helper = helper_runs.make(_ENDS_ON_TERMINATE, signal_process=signal_process, stop_wait=30)
     runs.start(_ROW, [helper, "2"], None)
     helper_runs.notes("ready")
-    runs.stop()
+    runs.stop(_ROW)
     told = helper_runs.notes("told")
     assert told["child_lives"] is True  # its child was not signalled: what to end, and when, is the helper's
     assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
@@ -4241,7 +4253,7 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
     runs.start(_ROW, [helper, "2"], None)
     helper_runs.notes("ready")  # it ignores the signal, and its child runs
     if early == "a stop":
-        runs.stop()
+        runs.stop(_ROW)
     else:
         ahead[0] = 1800.0  # its thirty minutes are over
     assert helper_runs.end_of(runs) == _did_not_finish("STOPPED" if early == "a stop" else "TIMED_OUT")
