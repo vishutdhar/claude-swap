@@ -4922,7 +4922,10 @@ def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
 
     monkeypatch.setattr(app._relogin_background, "_start_process", start_process)
     _wait_long_for_each_click(app, monkeypatch)
-    return app, switcher, helper, opened
+    yield app, switcher, helper, opened
+    # A tick that sees another account in use reads again, and so does one that
+    # tells of a new sign-in. The wait is here, so a test that failed has it too.
+    _wait_idle(app, timeout=30)
 
 
 def _tell_the_end(app):
@@ -4963,7 +4966,6 @@ def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
     _press_relogin(app, "1")
     if runs_the_helper:
         _tell_the_end(app)
-    _wait_idle(app, timeout=30)  # a tick that sees another account in use reads again
     assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
 
 
@@ -4980,7 +4982,6 @@ def test_a_relogin_click_asks_about_the_account_that_was_clicked(
     _press_relogin(app, healthy)
     _tell_the_end(app)
     _press_relogin(app, signed_out)
-    _wait_idle(app, timeout=30)
     assert opened == [(healthy, [helper, healthy]), (signed_out, [*_OWN, "login", signed_out])]
 
 
@@ -4995,7 +4996,6 @@ def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store
     _press_relogin(app, "1")
     _press_relogin(app, "2")
     _tell_the_end(app)
-    _wait_idle(app, timeout=30)
     assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
 
 
@@ -5050,7 +5050,6 @@ def test_a_background_run_is_judged_by_the_store_and_not_by_the_apps_cache(
     assert [subtitle for _app, subtitle, _message in notes] == [told]
     if days_stored:  # and the views read the new login at once
         assert _draw_from_store(app, switcher, tmp_path)["2"] == "21d 14h"
-    _wait_idle(app, timeout=30)
 
 
 # The accounts whose slots change hands. One address in two organizations is two accounts.
