@@ -5,8 +5,9 @@
 Writes the dropdown (four accounts, then the Codex block), the Codex
 header states, the accounts' limit-resets (UR) pills, four account
 states (a guard hold beside a pause, a confirmed quota rejection, a login
-due within a week, a dead login) and the Re-login submenu, each in light and
-dark, to OUT_DIR; with scenes named (``SCENES``), those alone.
+due within a week, a dead login) and the Re-login submenu, as it is and while
+an account is being signed in, each in light and dark, to OUT_DIR; with
+scenes named (``SCENES``), those alone.
 OUT_DIR is
 ~/Code/cswap-captures/codex-block or a folder inside it, and nothing else:
 any other folder, or one that leads out of it through a symlink, is
@@ -174,9 +175,10 @@ def login_dead():
     ]
 
 
-def relogin_submenu():
+def relogin_submenu(signing_in=None):
     """The Re-login submenu's rows, by the menu's own row builder: a login
-    due within a week, three others, a dead one and one with no time known."""
+    due within a week, three others, a dead one and one with no time known.
+    ``signing_in`` is the row of the account that is being signed in."""
     days_left = {
         "1": ("work", 6 * DAY + 14 * HOUR), "2": ("spare", 20 * DAY + 15 * HOUR),
         "3": ("third", 25 * DAY + 4 * HOUR), "4": ("fourth", 22 * DAY + 10 * HOUR),
@@ -196,28 +198,41 @@ def relogin_submenu():
         taken_at=NOW,
     )
     return menubar.relogin_rows(
-        menubar._adapt_snapshot(raw, marker_path=_NoHolds()), names_only=True, now=NOW
+        menubar._adapt_snapshot(raw, marker_path=_NoHolds()), names_only=True, now=NOW, signing_in=signing_in
     )
 
 
-def draw_submenu(rows, path: str, appearance: str) -> None:
+def relogin_submenu_running():
+    """The same rows while the account of the dead login, the first, is being signed in."""
+    return relogin_submenu(signing_in=relogin_submenu()[0])
+
+
+def draw_submenu(rows, path: str, appearance: str, *, command: str | None = None) -> None:
     """Draw Re-login rows as a menu lays them out into a PNG, two pixels to a point.
 
     The titles are the ones the menu's items carry (``pv.relogin_titles``),
     and AppKit is asked for the size of a menu that holds them, of a row and
-    of a separator. The rest is a stand-in: a real menu's material, highlight
-    and shadow cannot be drawn without the running app, so this is a look at
-    layout and wording.
+    of a separator. ``command`` is the title of a plain item that can be
+    clicked, drawn last after a divider. The rest is a stand-in: a real
+    menu's material, highlight and shadow cannot be drawn without the running
+    app, so this is a look at layout and wording.
     """
     from AppKit import (
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBezierPath, NSBitmapImageRep,
-        NSCalibratedRGBColorSpace, NSColor, NSForegroundColorAttributeName, NSGraphicsContext, NSMenu, NSMenuItem,
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAttributedString, NSBezierPath,
+        NSBitmapImageRep, NSCalibratedRGBColorSpace, NSColor, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSGraphicsContext, NSMenu, NSMenuItem,
     )
     from Foundation import NSMakeRect
 
     from claude_swap import menubar_panel_view as pv
 
     titles = pv.relogin_titles(rows)
+    dividers_before = [row.divider_before for row in rows]
+    if command is not None:  # a plain title is drawn in the menu's font
+        titles = titles + [NSAttributedString.alloc().initWithString_attributes_(
+            command, {NSFontAttributeName: NSFont.menuFontOfSize_(0.0)}
+        )]
+        dividers_before.append(True)
 
     def menu_size(items):
         menu = NSMenu.alloc().init()
@@ -233,9 +248,8 @@ def draw_submenu(rows, path: str, appearance: str) -> None:
     row_h = pv.native_item_height()
     one = menu_size([item(titles[0])]).height
     divider_h = menu_size([item(titles[0]), NSMenuItem.separatorItem(), item(titles[0])]).height - one - row_h
-    dividers = sum(row.divider_before for row in rows)
     width = menu_size([item(title) for title in titles]).width
-    height = one + (len(rows) - 1) * row_h + dividers * divider_h
+    height = one + (len(titles) - 1) * row_h + sum(dividers_before) * divider_h
     side = (width - max(title.size().width for title in titles)) / 2  # the menu's own margin
     around, scale = 20.0, 2
 
@@ -260,8 +274,8 @@ def draw_submenu(rows, path: str, appearance: str) -> None:
         NSColor.separatorColor().setStroke()
         panel.stroke()
         top = around + height - (one - row_h) / 2  # below the menu's own top margin
-        for row, title in zip(rows, titles):
-            if row.divider_before:
+        for divider_before, title in zip(dividers_before, titles):
+            if divider_before:
                 NSColor.separatorColor().setFill()
                 NSBezierPath.fillRect_(NSMakeRect(around + side, top - (divider_h + 1.0) / 2, width - 2 * side, 1.0))
                 top -= divider_h
@@ -315,8 +329,10 @@ SCENES = {
     "claude-login-due": (login_due, False),
     "claude-login-dead": (login_dead, False),
     "relogin-submenu": (relogin_submenu, False),
+    "relogin-submenu-running": (relogin_submenu_running, False),
 }
-SUBMENUS = frozenset({"relogin-submenu"})  # drawn by ``draw_submenu``: menu rows, not panels
+# Drawn by ``draw_submenu``: menu rows, not panels. Each with its last row's command, if it has one.
+SUBMENUS = {"relogin-submenu": None, "relogin-submenu-running": menubar.RELOGIN_STOP}
 
 
 APPEARANCES = (("darkAqua", "dark"), ("aqua", "light"))
@@ -365,7 +381,7 @@ def main(argv: list[str]) -> int:
         build, highlighted = SCENES[name]
         try:
             if name in SUBMENUS:
-                draw_submenu(build(), str(path), appearance)
+                draw_submenu(build(), str(path), appearance, command=SUBMENUS[name])
             else:
                 pv.render_png(build(), str(path), appearance, highlighted=highlighted)
         except OSError as exc:
