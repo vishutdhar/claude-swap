@@ -2896,22 +2896,34 @@ def notify_in_silence(every_record, capfd):
     return post
 
 
-@pytest.mark.parametrize("rumps", [
+_POSTED = pytest.param(lambda argv, **kw: _Proc(0), id="posted")
+_LIBRARIES = [
     pytest.param(SimpleNamespace(notification=lambda *texts: None), id="the-library-posts"),
     pytest.param(_library_that_raises(ValueError), id="the-library-raises"),
     pytest.param(_library_that_raises(_named_after), id="the-librarys-error-is-named-after-the-script"),
     pytest.param(None, id="the-library-is-not-installed"),
-])
-@pytest.mark.parametrize("run", [
-    pytest.param(lambda argv, **kw: _Proc(0), id="posted"),
-    pytest.param(None, id="no-runner-named"),
-    *_NOT_POSTED,
-])
+]
+
+
+@pytest.mark.parametrize("rumps", _LIBRARIES)
+@pytest.mark.parametrize("run", [_POSTED, pytest.param(None, id="no-runner-named"), *_NOT_POSTED])
 def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, notify_in_silence, run, rumps):
     monkeypatch.setitem(sys.modules, "rumps", rumps)
     if run is None:
         monkeypatch.setattr(menubar, "NOTICE_RUNNER", None)
     notify_in_silence(run)
+
+
+@pytest.mark.parametrize("rumps", _LIBRARIES)
+@pytest.mark.parametrize("run", [_POSTED, *_NOT_POSTED])
+def test_notify_is_as_silent_with_the_tools_own_starter(monkeypatch, notify_in_silence, run, rumps):
+    # As the app calls it: no ``run`` is given.
+    started = []
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", "/no/such/runner")
+    monkeypatch.setattr(spawn, "run", _noted(run, started))
+    notify_in_silence()
+    assert started == ["runner"]  # premise: the starter was asked
 
 
 def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(library, notify_in_silence):
