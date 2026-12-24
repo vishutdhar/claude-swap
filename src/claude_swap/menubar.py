@@ -2416,16 +2416,21 @@ class BackgroundRelogin:
             except Exception as exc:
                 failure = _failure_name(exc)
             if failure is not None:
-                self._logger.warning(
-                    "The background sign-in of account %s stopped unexpectedly: %s", row.num, failure
-                )
+                self._unforeseen(row, failure)
             end = self._judge(row, before, run)
         finally:
             with self._lock:
                 self._done = ReloginDone(row, end)
 
+    def _unforeseen(self, row: ReloginRow, why: str) -> None:
+        self._logger.warning("The background sign-in of account %s stopped unexpectedly: %s", row.num, why)
+
     def _run(self, row: ReloginRow, argv: list[str], stop: threading.Event) -> ReloginRun:
-        """Start the helper and wait for it to end, by itself or early."""
+        """Start the helper and wait for it to end, by itself or early.
+
+        Once it was started, whatever fails here ends it as a stop does: with
+        a helper that nobody waits for, the next run could start beside it.
+        """
         deadline = self._clock() + self._limit
         if dashboard_cwd() is None:
             # As for the Terminal window (``_open_from_here``): the helper runs
@@ -2442,17 +2447,24 @@ class BackgroundRelogin:
             self._not_started(row, failure)
             return ReloginRun.NOT_STARTED
         run = ReloginRun.ENDED
-        while proc.poll() is None:
-            if stop.wait(self._poll):
-                early = ReloginRun.STOPPED
-            elif self._clock() >= deadline:
-                early = ReloginRun.TIMED_OUT
-            else:
-                continue
-            if proc.poll() is None:  # else it ended by itself since the last look
-                run = early
+        try:
+            while proc.poll() is None:
+                if stop.wait(self._poll):
+                    early = ReloginRun.STOPPED
+                elif self._clock() >= deadline:
+                    early = ReloginRun.TIMED_OUT
+                else:
+                    continue
+                if proc.poll() is None:  # else it ended by itself since the last look
+                    run = early
+                    self._end_early(row, proc)
+                break
+        except Exception as exc:
+            failure = _failure_name(exc)
+        if failure is not None:
+            self._unforeseen(row, failure)
+            if proc.returncode is None:  # else it was waited for, and its number is not its own any more
                 self._end_early(row, proc)
-            break
         # The status alone. It decides nothing, and the helper's output is not kept.
         # Only a plain whole number is one; None is that of a helper no signal has ended.
         status = proc.returncode
@@ -2470,6 +2482,10 @@ class BackgroundRelogin:
         A signal that could not be sent does not end the wait: the helper may
         end all the same, and a run left here would lose sight of it. The log
         has a line for it, or nothing would say why a helper was given up.
+
+        A wait that fails says no more than one whose time ran out, that the
+        helper has not ended yet, and like it has no line. Each step is tried
+        once.
         """
         for kill in (False, True):
             failure = None
@@ -2484,7 +2500,7 @@ class BackgroundRelogin:
             try:
                 proc.wait(timeout=self._stop_wait)
                 return
-            except subprocess.TimeoutExpired:
+            except Exception:  # ``TimeoutExpired``, or an error of the wait itself
                 continue
 
     def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:

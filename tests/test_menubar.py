@@ -3453,11 +3453,113 @@ def test_a_run_that_fails_in_an_unforeseen_way_still_ends(caplog, after, end):
     def broken():
         raise RuntimeError("no such process")
 
+    caplog.set_level(logging.INFO, logger="claude-swap")
     child = _Child()
     child.poll = broken
     runs, threads = _run_with(child, look=lambda _row: LoginExpiry(held=True, expires_at=after))
     assert _over(runs, threads, before=_SAME) == end
-    assert caplog.messages == ["The background sign-in of account 2 stopped unexpectedly: RuntimeError"]
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("WARNING", "The background sign-in of account 2 stopped unexpectedly: RuntimeError"),
+        ("INFO", "The re-login helper of account 2 ended with status -15"),  # it was ended: see below
+    ]
+
+
+# No helper is left unwatched: the next run could start beside it. Below, a call
+# of the run's, or on its helper, raises whenever it is made while the helper lives.
+
+_each_way_it_ends = pytest.mark.parametrize("ends_on, steps, status", [
+    (("terminate", "kill"), [("terminate", 4242)], "status -15"),
+    (("kill",), [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ((), [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),  # each step once, and no more
+], ids=["on the terminate signal", "on the kill signal", "on neither"])
+
+
+def _end_step_by_step(child, *, stopped, wait_fails=False, **how):
+    """The end of a whole run whose helper is ``child``; its steps, the look at the store too, are in ``child.seen``.
+
+    At each step a tick comes, and a click for another account: no run starts
+    for it. With ``wait_fails`` a wait raises, and not because its time ran out.
+    """
+    wait, started = child.wait, []
+
+    def failing_wait(timeout):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return wait(timeout)
+        raise OSError(errno.EIO, "no answer")
+
+    def a_tick_and_a_click():
+        runs.take()
+        started.append(runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None))
+
+    def signal_process(pid, *, kill):
+        a_tick_and_a_click()
+        child.signalled(pid, kill=kill)
+
+    def look(_row):
+        a_tick_and_a_click()
+        child.seen.append("the store")
+        return LoginExpiry(held=True)
+
+    if wait_fails:
+        child.wait = failing_wait
+    runs, threads = _run_with(child, look=look, signal_process=signal_process, stop_wait=5, **how)
+    end = _over(runs, threads, stopped=stopped)
+    assert not any(started)
+    return end
+
+
+@_each_way_it_ends
+def test_an_error_of_the_wait_for_a_helper_counts_as_not_ended_yet(caplog, ends_on, steps, status):
+    # The next step follows, as after a wait whose time ran out.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child = _Child(ends_on=ends_on)
+    assert _end_step_by_step(child, stopped=True, wait_fails=True) == _did_not_finish("STOPPED")
+    assert child.seen == [*steps, "the store"]
+    assert caplog.messages == [f"The re-login helper of account 2 ended with {status}"]
+
+
+@_each_way_it_ends
+@pytest.mark.parametrize("wait_fails", [False, True])
+@pytest.mark.parametrize("call, answers, stopped", [
+    pytest.param("poll", [], False, id="at the first look at it"),
+    pytest.param("clock", [100.0], False, id="at the clock"),  # the first answer is for the thirty minutes
+    pytest.param("poll", [None], True, id="at the look before a stop"),
+])
+def test_a_run_that_fails_once_its_helper_was_started_ends_it_as_a_stop_does(
+    caplog, ends_on, steps, status, wait_fails, call, answers, stopped
+):
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child, left = _Child(ends_on=ends_on), iter(answers)
+
+    def fails():
+        for answer in left:
+            return answer
+        raise RuntimeError("no answer")
+
+    if call == "poll":
+        child.poll = fails
+    how = {"clock": fails} if call == "clock" else {}
+    # Its reason is that of a run which ended by itself: what failed is no stop.
+    end = _end_step_by_step(child, stopped=stopped, wait_fails=wait_fails, **how)
+    assert end == _did_not_finish("ENDED")
+    assert child.seen == [*steps, "the store"]
+    assert caplog.messages == [
+        "The background sign-in of account 2 stopped unexpectedly: RuntimeError",
+        f"The re-login helper of account 2 ended with {status}",
+    ]
+
+
+def test_a_run_that_fails_when_its_helper_has_ended_sends_no_signal():
+    # It was waited for by then: its number can be another process's.
+    child = _Child()
+
+    def poll():
+        child.returncode = 3
+        raise RuntimeError("no answer")
+
+    child.poll = poll
+    assert _end_step_by_step(child, stopped=False) == _did_not_finish("ENDED")
+    assert child.seen == ["the store"]
 
 
 # The stand-in programs of the real runs: a helper, a child that a helper starts,
@@ -5111,6 +5213,7 @@ _MET_BY_A_RUN = [
     pytest.param("start_thread", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="thread"),
     pytest.param("start_process", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="start"),
     pytest.param("clock", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="unforeseen"),
+    pytest.param("helper", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="with-a-helper"),
     pytest.param("signal_process", "STOPPED", "The re-login helper of account 2 could not be signalled: ", id="signal"),
     pytest.param("look", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="store"),
 ]
@@ -5118,14 +5221,16 @@ _MET_BY_A_RUN = [
 
 def _end_of_a_run_that_meets(error, place):
     """The end of a whole run of account 2, with ``error`` raised at ``place``, once."""
-    child = _Child(None if place == "signal_process" else 0)
+    child = _Child(None if place in ("signal_process", "helper") else 0)
 
     def meet(*args, **kwargs):
         if kwargs.get("kill"):  # the terminate signal could not be sent, and this one can
             return child.signalled(*args, **kwargs)
         raise error
 
-    runs, threads = _run_with(child, **{place: meet})
+    if place == "helper":  # at the look whether it lives, and then at the terminate signal and the wait too
+        child.poll = child.wait = meet
+    runs, threads = _run_with(child, **{"signal_process" if place == "helper" else place: meet})
     return _over(runs, threads, stopped=place == "signal_process")
 
 
