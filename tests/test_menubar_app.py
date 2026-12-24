@@ -24,7 +24,7 @@ import objc  # noqa: E402
 
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
-from claude_swap.switcher import ClaudeAccountSwitcher  # noqa: E402
+from claude_swap.switcher import ClaudeAccountSwitcher, LoginExpiry  # noqa: E402
 from tests.test_menubar import _full_log, _named_after, _nameless, _secret, _told_of  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
@@ -59,11 +59,13 @@ class _FakeSwitcher:
     sign_ins: dict = {}  # slot number -> when its sign-in ends, as the store has it now; an error: it cannot be read
     login_cache_drops = 0
 
-    def read_login_expires_at(self, num):
+    def read_login_expires_at(self, num, email, org):
+        if not self._holds_identity(self._get_sequence_data()["accounts"].get(num) or {}, email, org):
+            return LoginExpiry(held=False)
         ends_at = self.sign_ins.get(num)
         if isinstance(ends_at, Exception):
             raise ends_at
-        return ends_at
+        return LoginExpiry(held=True, expires_at=ends_at)
 
     def drop_login_cache(self):
         self.login_cache_drops += 1
@@ -4232,7 +4234,7 @@ def test_a_relogin_click_while_one_runs_is_dropped_and_says_nothing(
     asked = []
     with monkeypatch.context() as watched:
         for read in ("live_login_signed_out", "read_login_expires_at"):
-            watched.setattr(app.switcher, read, lambda num, read=read: asked.append((read, num)))
+            watched.setattr(app.switcher, read, lambda *which, read=read: asked.append((read, *which)))
         for num in ("3", "2"):
             _press_relogin(app, num)
     assert asked == []  # nothing is chosen or prepared for it
@@ -4688,6 +4690,62 @@ def test_a_background_run_is_judged_by_the_store_and_not_by_the_apps_cache(
     _wait_idle(app)
 
 
+def test_a_relogin_click_starts_nothing_when_its_slot_changes_hands_before_its_time_is_read(
+    relogin_store, notes, monkeypatch, tmp_path
+):
+    # The roster check of the click found account 1 in slot 1, and the program
+    # was chosen for it. The look for "before" is the last one of the app, and
+    # finds account 2 there: ``<helper> 1`` would sign in that one.
+    app, switcher, _helper, opened = relogin_store
+    _draw_from_store(app, switcher, tmp_path)
+    another_program, read = ClaudeAccountSwitcher(), switcher.read_login_expires_at
+
+    def read_after_an_exchange(*which):
+        another_program.swap_accounts("1", "2")
+        return read(*which)
+
+    monkeypatch.setattr(switcher, "read_login_expires_at", read_after_an_exchange)
+    _press_relogin(app, "1")
+    assert opened == []  # in the background or in a window
+    assert _refused_relogin(app, notes, "1")
+    assert app._relogin_marks == set()
+    assert _STOP not in _relogin_titles(app)
+
+
+@pytest.mark.parametrize("before_look, told", [
+    (1, ("The sign-in of account 1 did not finish", "The account was removed or moved while it ran.")),
+    (2, ("The sign-in of a@example.com did not finish", "Click the account again to do it in a Terminal window.")),
+], ids=["before the look", "after the look"])
+def test_who_holds_the_slot_and_when_its_sign_in_ends_come_from_one_look_at_the_end(
+    relogin_store, notes, monkeypatch, tmp_path, before_look, told
+):
+    # Slots 1 and 2 are exchanged once the helper has ended, and account 2's
+    # sign-in ends later than account 1's. Asked for its holder in one look and
+    # for its login in the next, slot 1 would say that account 1 is renewed.
+    app, switcher, _helper, _opened = relogin_store
+    later = json.loads(_full_login("2"))
+    later["claudeAiOauth"]["refreshTokenExpiresAt"] = int((_NOW + 25.6 * _DAY) * 1000)
+    switcher._write_account_credentials("2", "b@example.com", json.dumps(later))
+    _draw_from_store(app, switcher, tmp_path)
+    workers, looks = [], []
+    monkeypatch.setattr(app._relogin_background, "_start_thread", workers.append)
+    _press_relogin(app, "1")
+    another_program, roster = ClaudeAccountSwitcher(), switcher._get_sequence_data
+
+    def look():
+        looks.append(1)
+        if len(looks) == before_look:
+            another_program.swap_accounts("1", "2")
+        return roster()
+
+    monkeypatch.setattr(switcher, "_get_sequence_data", look)
+    workers.pop()()  # the whole run, on this thread
+    monkeypatch.setattr(switcher, "_get_sequence_data", roster)
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", *told)]
+    assert len(looks) == 1
+
+
 def _live_login_unread(_num):
     raise menubar.ClaudeSwitchError("~/.claude.json exists but could not be parsed")
 
@@ -4947,7 +5005,7 @@ def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, m
     # Drawing the submenu and the ticks read no roster, judge no helper and say nothing.
     monkeypatch.setattr(app.switcher, "_get_sequence_data", lambda: pytest.fail("the roster was read"))
     monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
-    monkeypatch.setattr(app.switcher, "read_login_expires_at", lambda _num: pytest.fail("a login was read"))
+    monkeypatch.setattr(app.switcher, "read_login_expires_at", lambda *_which: pytest.fail("a login was read"))
     monkeypatch.setattr(menubar, "relogin_helper_problem", lambda _path: pytest.fail("the helper was judged"))
     app.settings.relogin_helper = str(tmp_path / "missing")
     app.rebuild_menu()
@@ -4973,7 +5031,7 @@ _MET_BY_THE_ITEM = [
 def item_meets(app, relogins, notes, background, stubborn, monkeypatch):
     """The item meets ``error`` at ``place``, as ``item_meets(place, error)``, and goes on as it must."""
     def meets(place, error):
-        def fail(_what):
+        def fail(*_what):
             raise error
 
         if place in ("live_login_signed_out", "read_login_expires_at"):

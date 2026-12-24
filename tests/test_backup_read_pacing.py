@@ -428,6 +428,12 @@ class TestWhenASignInEndsReadsFresh:
         (row,) = [a for a in s.accounts_snapshot(fetch=set()).accounts if a.number == num]
         return row.login_expires_at
 
+    @staticmethod
+    def _store(s: ClaudeAccountSwitcher, num: str) -> float | None:
+        answer = s.read_login_expires_at(num, _email(int(num)), f"org-{num}")
+        assert answer.held
+        return answer.expires_at
+
     def test_a_login_another_program_stored_is_read_past_the_cache(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain
     ):
@@ -437,7 +443,7 @@ class TestWhenASignInEndsReadsFresh:
         block_real_keychain.data[_backup_key(2)] = self._until("new", 2000)
         assert self._row(s, "2") == 1000  # premise: the views are behind the store
 
-        assert s.read_login_expires_at("2") == 2000
+        assert self._store(s, "2") == 2000
         # The views follow at once when they are told to, and not before.
         assert self._row(s, "2") == 1000
         s.drop_login_cache()
@@ -456,8 +462,8 @@ class TestWhenASignInEndsReadsFresh:
         assert self._row(s, "2") == 2000  # and the cache holds it
         block_real_keychain.data[_backup_key(2)] = block_real_keychain.data[live] = self._until("new", 3000)
 
-        assert s.read_login_expires_at("1") == 1000
-        assert s.read_login_expires_at("2") == 3000
+        assert self._store(s, "1") == 1000
+        assert self._store(s, "2") == 3000
 
 
 class TestStrikeBindingReadsFresh:

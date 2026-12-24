@@ -597,7 +597,13 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
+@dataclasses.dataclass(frozen=True)
+class LoginExpiry:
+    """What one look at the store says of an account in a slot
+    (:meth:`ClaudeAccountSwitcher.read_login_expires_at`)."""
 
+    held: bool  # the slot holds the account that was asked for; else nothing more was read
+    expires_at: float | None = None  # when its sign-in ends; None: its login carries no such time
 
 
 class ClaudeAccountSwitcher:
@@ -2906,22 +2912,29 @@ class ClaudeAccountSwitcher:
             return None
         return sentinel == USAGE_NO_CREDENTIALS
 
-    def read_login_expires_at(self, account_num: str) -> float | None:
-        """When the sign-in of slot ``account_num`` ends, as the store has it
-        now; ``None`` when its login carries no such time.
+    def read_login_expires_at(self, account_num: str, email: str, org: str | None) -> LoginExpiry:
+        """When the sign-in of the account ``(email, org)`` in slot
+        ``account_num`` ends, as the store has it now.
 
-        The time a snapshot gives the slot (``AccountSnapshot.login_expires_at``):
-        from the live login for the account in use (:meth:`_active_slot`),
-        from the stored login for any other. A snapshot's stored logins can be
-        up to a minute old (``credentials.BACKUP_READ_CACHE_TTL_S``); here each
-        is read again, for a caller that compares two answers with another
-        program's sign-in between them.
+        One read of the roster says whether the slot holds that account
+        (:meth:`_holds_identity`) and which login is its own. Asked in two,
+        the slot could change hands in between, and another account's time
+        would be taken for this one's. A slot that holds another account, or
+        none, is an answer (``held``) and no failure; no login is read then.
 
-        Raises when the read fails, which ``None`` would hide: ConfigError for
-        the roster or the live config, AccountNotFoundError for a slot that is
-        not there, CredentialReadError for the login itself. A Keychain
-        failure that the login file covered counts as one, as in
-        :meth:`live_login_signed_out`: the file can be behind the Keychain.
+        The time is the one a snapshot gives the slot
+        (``AccountSnapshot.login_expires_at``): from the live login for the
+        account in use (:meth:`_active_slot`), from the stored login for any
+        other. A snapshot's stored logins can be up to a minute old
+        (``credentials.BACKUP_READ_CACHE_TTL_S``); here each is read again,
+        for a caller that compares two answers with another program's sign-in
+        between them.
+
+        Raises when the read fails, which no time would hide: ConfigError for
+        the roster or the live config, CredentialReadError for the login
+        itself. A Keychain failure that the login file covered counts as one,
+        as in :meth:`live_login_signed_out`: the file can be behind the
+        Keychain.
 
         Writes nothing to the store, the Keychain or the config, fetches
         nothing and takes no account lock, so it can run beside a snapshot
@@ -2929,9 +2942,8 @@ class ClaudeAccountSwitcher:
         """
         num = str(account_num)
         data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{num} does not exist")
+        if not self._holds_identity(data.get("accounts", {}).get(num) or {}, email, org):
+            return LoginExpiry(held=False)
         named = self._identity_triple_of(
             self._read_json(self._get_claude_config_path(), strict=True)
         )
@@ -2943,10 +2955,10 @@ class ClaudeAccountSwitcher:
                 active = self._read_active_credentials()
             login, unreadable = active.value, active.degraded or active.value is None
         else:
-            login, unreadable = self._read_account_credentials_ex(num, record.get("email", ""))
+            login, unreadable = self._read_account_credentials_ex(num, email)
         if unreadable:
             raise CredentialReadError(f"The login of Account-{num} could not be read")
-        return oauth.login_expires_at_epoch(login)
+        return LoginExpiry(held=True, expires_at=oauth.login_expires_at_epoch(login))
 
     def drop_login_cache(self) -> None:
         """Forget the stored logins kept for views, so that the next snapshot

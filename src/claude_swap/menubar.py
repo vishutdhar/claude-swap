@@ -54,6 +54,7 @@ from claude_swap.switcher import (
     SENTINEL_NOTES,
     TOKEN_PLACEHOLDER_DOMAIN,
     USAGE_RELOGIN_REQUIRED,
+    LoginExpiry,
     sentinel_note,
 )
 
@@ -1662,13 +1663,22 @@ class ReloginRoute(Enum):
     """Where a click on a Re-login row runs."""
 
     DROPPED = auto()  # nowhere, and nothing is said
+    REFUSED = auto()  # nowhere, and the click is told that its account left the slot
     OWN_IN_TERMINAL = auto()
     HELPER_IN_TERMINAL = auto()
     HELPER_IN_BACKGROUND = auto()
 
 
+class ReloginRead(Enum):
+    """What the read of the time an account's sign-in ends came to, at a click."""
+
+    DONE = auto()  # also when the login carries no such time
+    NOT_HELD = auto()  # the slot holds another account by now, or none
+    FAILED = auto()
+
+
 def relogin_route(
-    *, running: bool, program: ReloginProgram | None, marked: bool, read_before: Callable[[], bool]
+    *, running: bool, program: ReloginProgram | None, marked: bool, read_before: Callable[[], ReloginRead]
 ) -> ReloginRoute:
     """Where a click runs, the first of these that holds.
 
@@ -1679,21 +1689,27 @@ def relogin_route(
        link and takes a pasted code.
     3. The account is ``marked``, its last background sign-in did not finish:
        the helper in a Terminal window, where it can take a code as well.
-    4. ``read_before`` answers no, the time the account's sign-in ends could
-       not be read: the helper in a Terminal window, where it says itself how
-       it went. Out of sight nobody could tell, with nothing to compare.
+    4. ``read_before`` looks when the account's sign-in ends. It found another
+       account in the slot, or none: the click is refused, as it is when the
+       roster check finds that. It failed: the helper in a Terminal window,
+       where it says itself how it went. Out of sight nobody could tell, with
+       nothing to compare.
     5. The helper in the background.
 
-    ``read_before`` makes the read and says whether it succeeded. It asks the
-    keychain, so it is called at step 4 and at no other.
+    ``read_before`` asks the keychain, so it is called at step 4 and at no
+    other.
     """
     if running:
         return ReloginRoute.DROPPED
     if program is not ReloginProgram.HELPER:
         return ReloginRoute.OWN_IN_TERMINAL
-    if marked or not read_before():
+    if marked:
         return ReloginRoute.HELPER_IN_TERMINAL
-    return ReloginRoute.HELPER_IN_BACKGROUND
+    return {
+        ReloginRead.NOT_HELD: ReloginRoute.REFUSED,
+        ReloginRead.FAILED: ReloginRoute.HELPER_IN_TERMINAL,
+        ReloginRead.DONE: ReloginRoute.HELPER_IN_BACKGROUND,
+    }[read_before()]
 
 
 class ReloginRun(Enum):
@@ -2271,18 +2287,17 @@ class BackgroundRelogin:
     taken, and a start in between is refused: the helper is one program for
     every account, and would refuse a second run of itself minutes later.
 
-    ``held(row)`` says whether the row's account still holds its slot, and
-    ``ends_at(num)`` when the sign-in of a slot ends, both as the store has it
-    at that moment and both raising when it cannot be read. The rest are seams
-    for tests, and the waits, in seconds.
+    ``look(row)`` says whether the row's account still holds its slot and when
+    its sign-in ends, from one look at the store at that moment, and raises
+    when the store cannot be read. The rest are seams for tests, and the
+    waits, in seconds.
     """
 
     def __init__(
         self,
         logger,
         *,
-        held: Callable[[ReloginRow], bool],
-        ends_at: Callable[[str], float | None],
+        look: Callable[[ReloginRow], LoginExpiry],
         start_process=None,
         signal_process=None,
         start_thread=None,
@@ -2293,8 +2308,7 @@ class BackgroundRelogin:
         poll: float = 0.2,
     ):
         self._logger = logger
-        self._held = held
-        self._ends_at = ends_at
+        self._look = look
         self._start_process = start_process or start_relogin_helper
         self._signal_process = signal_process or signal_relogin_helper
         self._start_thread = start_thread or (
@@ -2425,19 +2439,21 @@ class BackgroundRelogin:
     def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:
         """How the sign-in ended, as the store has it now (``relogin_end``).
 
-        A store that cannot be read shows no new sign-in, nor that the
+        One look gives the slot's holder and the time: in two, the slot could
+        change hands in between and another account's sign-in be told as this
+        one's. A store that cannot be read shows no new sign-in, nor that the
         account moved: the sign-in did not finish as far as anyone can tell.
         """
-        held, after, failure = True, None, None
+        now_held, failure = LoginExpiry(held=True), None
         try:
-            held = self._held(row)
-            if held:
-                after = self._ends_at(row.num)
+            now_held = self._look(row)
         except Exception as exc:
             failure = _failure_name(exc)  # its name alone: a message could quote what was read
         if failure is not None:
             self._logger.debug("How the sign-in of account %s ended could not be read: %s", row.num, failure)
-        return relogin_end(held=held, before=before, after=after, now=self._now(), run=run)
+        return relogin_end(
+            held=now_held.held, before=before, after=now_held.expires_at, now=self._now(), run=run
+        )
 
 
 # ---- notices ----------------------------------------------------------------------
@@ -2743,10 +2759,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
             self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
             # Runs a helper out of sight; the sync tick takes the end of a run.
-            self._relogin_background = BackgroundRelogin(
-                switcher._logger, held=self._relogin_held,
-                ends_at=lambda num: self.switcher.read_login_expires_at(num),
-            )
+            self._relogin_background = BackgroundRelogin(switcher._logger, look=self._relogin_look)
             # The row whose account such a run is renewing, as it was drawn
             # when it was clicked: set before the run starts, cleared once its
             # end was taken; None while none runs.
@@ -4093,8 +4106,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             starts between the look at ``_relogin_running`` and the start.
             """
             num = row.num
+            moved = f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
             if not self._relogin_held(row):
-                return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+                return False, moved
             running = self._relogin_running is not None
             program, cmd = (None, []) if running else self._relogin_program(num)
             before = None
@@ -4102,14 +4116,15 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             def read_before():
                 nonlocal before
                 try:
-                    before = self.switcher.read_login_expires_at(num)
-                    return True
+                    found = self._relogin_look(row)
+                    before = found.expires_at
+                    return ReloginRead.DONE if found.held else ReloginRead.NOT_HELD
                 except Exception as e:
                     failure = _failure_name(e)  # its name alone: a message could quote what was read
                 self.switcher._logger.debug(
                     "When the sign-in of account %s ends could not be read: %s", num, failure
                 )
-                return False
+                return ReloginRead.FAILED
 
             account = self._relogin_account(row)
             route = relogin_route(
@@ -4117,6 +4132,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             )
             if route is ReloginRoute.DROPPED:
                 return True, "a sign-in is running"
+            if route is ReloginRoute.REFUSED:
+                return False, moved
             if route is ReloginRoute.HELPER_IN_BACKGROUND:
                 self._relogin_running = row  # before the start: the tick may take the end of a short run at once
                 self._dirty = True
@@ -4162,6 +4179,10 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             """Whether the account of ``row`` still holds its slot, as the store has it now."""
             roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
             return self.switcher._holds_identity(roster.get(row.num) or {}, row.email, row.org)
+
+        def _relogin_look(self, row):
+            """The same and when its sign-in ends, from one look (``LoginExpiry``)."""
+            return self.switcher.read_login_expires_at(row.num, row.email, row.org)
 
         @staticmethod
         def _relogin_account(row):

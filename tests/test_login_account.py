@@ -14,7 +14,6 @@ import pytest
 
 from claude_swap import credentials, macos_keychain, signin
 from claude_swap.exceptions import (
-    AccountNotFoundError,
     ConfigError,
     CredentialReadError,
     SignInError,
@@ -24,7 +23,7 @@ from claude_swap.exceptions import (
 from claude_swap.json_output import USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
-from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.switcher import ClaudeAccountSwitcher, LoginExpiry
 
 REQUIRE_CODE_INPUT = signin.require_code_input
 
@@ -810,9 +809,17 @@ def _creds_until(tag: str, ends_at: float) -> str:
     return json.dumps(login)
 
 
+def _ends_at(s: ClaudeAccountSwitcher, num: str) -> float | None:
+    """The answer for slot ``num``, asked of the account the roster has there."""
+    record = s._get_sequence_data()["accounts"][num]
+    answer = s.read_login_expires_at(num, record["email"], record.get("organizationUuid"))
+    assert answer.held
+    return answer.expires_at
+
+
 def _until(s: ClaudeAccountSwitcher) -> dict[str, float | None]:
     """The answer for each slot."""
-    return {num: s.read_login_expires_at(num) for num in s._get_sequence_data()["accounts"]}
+    return {num: _ends_at(s, num) for num in s._get_sequence_data()["accounts"]}
 
 
 def _snapshot_until(s: ClaudeAccountSwitcher) -> dict[str, float | None]:
@@ -866,8 +873,8 @@ def test_a_live_login_that_cannot_be_read_has_no_answer_for_the_account_in_use(t
     _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
     get_credentials_path().mkdir()  # a read that fails on every system
     with pytest.raises(CredentialReadError):
-        s.read_login_expires_at("1")
-    assert s.read_login_expires_at("2") == 2000.0  # its own login could be read
+        _ends_at(s, "1")
+    assert _ends_at(s, "2") == 2000.0  # its own login could be read
 
 
 def test_a_stored_login_that_cannot_be_read_has_no_answer(temp_home: Path):
@@ -876,8 +883,8 @@ def test_a_stored_login_that_cannot_be_read_has_no_answer(temp_home: Path):
     s._store._delete_account_credentials("2", "b@example.com")
     s._store._backup_enc_path("2", "b@example.com").mkdir()  # there, and no file
     with pytest.raises(CredentialReadError):
-        s.read_login_expires_at("2")
-    assert s.read_login_expires_at("1") == 3000.0
+        _ends_at(s, "2")
+    assert _ends_at(s, "1") == 3000.0
 
 
 @pytest.mark.parametrize("in_the_file", [None, _creds_until("behind", 3000)], ids=["no file", "a login"])
@@ -899,7 +906,7 @@ def test_a_keychain_that_does_not_answer_has_no_answer_for_any_account(
     monkeypatch.setattr(macos_keychain, "get_password", locked)
     for num in ("1", "2"):
         with pytest.raises(CredentialReadError):
-            s.read_login_expires_at(num)
+            _ends_at(s, num)
 
 
 @pytest.mark.parametrize("torn", ["config", "roster"])
@@ -910,13 +917,53 @@ def test_a_store_that_cannot_be_read_has_no_answer_for_when_a_sign_in_ends(temp_
     path = s._get_claude_config_path() if torn == "config" else s.sequence_file
     path.write_text('{"cut": {', encoding="utf-8")
     with pytest.raises(ConfigError, match="could not be parsed"):
-        s.read_login_expires_at("2")
+        s.read_login_expires_at("2", *B[:2])
 
 
-def test_a_slot_that_is_not_there_has_no_answer_for_when_its_sign_in_ends(temp_home: Path):
+@pytest.mark.parametrize("num, email, org", [
+    ("2", "a@example.com", "org-b"),  # another address holds the slot,
+    ("2", "b@example.com", "org-a"),  # the same one in another organization,
+    ("2", "b@example.com", ""),       # or in one where the account had none
+    ("1", "b@example.com", "org-b"),  # the account in use, whose login is the live one
+    ("3", "b@example.com", "org-b"),  # nobody does
+    ("2", "c@example.com", None),     # known by its address alone, and that is another
+])
+def test_a_slot_that_holds_another_account_or_none_is_an_answer_and_its_login_is_not_read(
+    temp_home: Path, monkeypatch, num, email, org
+):
     s = _switcher(temp_home, stored=((1, A), (2, B)))
-    with pytest.raises(AccountNotFoundError):
-        s.read_login_expires_at("3")
+    s._write_credentials(_creds_until("live1", 3000))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    for read in ("_read_account_credentials_ex", "_read_account_credentials", "_read_active_credentials"):
+        monkeypatch.setattr(s, read, lambda *_a, **_kw: pytest.fail("a login was read"))
+    assert s.read_login_expires_at(num, email, org) == LoginExpiry(held=False, expires_at=None)
+
+
+def test_an_account_whose_organization_is_not_known_is_held_by_its_address(temp_home: Path):
+    """The store's rule for a caller that never saw an organization."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    assert s.read_login_expires_at("2", "b@example.com", None) == LoginExpiry(held=True, expires_at=2000.0)
+
+
+def test_who_holds_the_slot_and_whose_login_is_read_are_of_one_read_of_the_roster(temp_home: Path, monkeypatch):
+    """The slots are exchanged right after that read: what was the account's
+    own login is gone, and the other one's is not taken for it."""
+    s, another_program = _switcher(temp_home, stored=((1, A), (2, B))), ClaudeAccountSwitcher()
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    roster, looks = s._get_sequence_data, []
+
+    def look():
+        data = roster()
+        if not looks:
+            another_program.swap_accounts("1", "2")
+        looks.append(data["accounts"]["2"]["email"])
+        return data
+
+    monkeypatch.setattr(s, "_get_sequence_data", look)
+    assert s.read_login_expires_at("2", *B[:2]) == LoginExpiry(held=True, expires_at=None)
+    assert looks == ["b@example.com"]
+    assert s.read_login_expires_at("2", *B[:2]) == LoginExpiry(held=False)  # premise: it did change hands
 
 
 def test_asking_when_a_sign_in_ends_writes_nothing(temp_home: Path, block_real_keychain):

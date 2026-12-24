@@ -42,7 +42,7 @@ from claude_swap import launch_agent, menubar, oauth, process_detection, spawn
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, LoginExpiry
 from tests.conftest import RealStoreWriteBlocked
 
 
@@ -2793,33 +2793,37 @@ def _not_asked():
     pytest.fail("the time the sign-in ends was read")
 
 
-@pytest.mark.parametrize("running, program, marked, read_before, route", [
+@pytest.mark.parametrize("running, program, marked, read, route", [
     # A sign-in is running: dropped, whatever else holds.
-    (True, "OWN", False, _not_asked, "DROPPED"),
-    (True, "OWN", True, _not_asked, "DROPPED"),
-    (True, "HELPER", False, _not_asked, "DROPPED"),
-    (True, "HELPER", True, _not_asked, "DROPPED"),
+    (True, "OWN", False, None, "DROPPED"),
+    (True, "OWN", True, None, "DROPPED"),
+    (True, "HELPER", False, None, "DROPPED"),
+    (True, "HELPER", True, None, "DROPPED"),
     # The tool's own command needs a terminal, with a mark or without one.
-    (False, "OWN", False, _not_asked, "OWN_IN_TERMINAL"),
-    (False, "OWN", True, _not_asked, "OWN_IN_TERMINAL"),
+    (False, "OWN", False, None, "OWN_IN_TERMINAL"),
+    (False, "OWN", True, None, "OWN_IN_TERMINAL"),
     # The helper, after a background sign-in that did not finish.
-    (False, "HELPER", True, _not_asked, "HELPER_IN_TERMINAL"),
+    (False, "HELPER", True, None, "HELPER_IN_TERMINAL"),
+    # The slot changed hands since the click's own check of the roster: nothing runs for whoever is there.
+    (False, "HELPER", False, "NOT_HELD", "REFUSED"),
     # The helper, when nobody could tell afterwards whether it did anything.
-    (False, "HELPER", False, lambda: False, "HELPER_IN_TERMINAL"),
-    (False, "HELPER", False, lambda: True, "HELPER_IN_BACKGROUND"),
+    (False, "HELPER", False, "FAILED", "HELPER_IN_TERMINAL"),
+    (False, "HELPER", False, "DONE", "HELPER_IN_BACKGROUND"),
 ])
-def test_where_a_relogin_click_runs(running, program, marked, read_before, route):
+def test_where_a_relogin_click_runs(running, program, marked, read, route):
     # The read asks the keychain, so it is made at the one step it decides.
     answer = menubar.relogin_route(
-        running=running, program=menubar.ReloginProgram[program], marked=marked, read_before=read_before
+        running=running, program=menubar.ReloginProgram[program], marked=marked,
+        read_before=(lambda: menubar.ReloginRead[read]) if read else _not_asked,
     )
     assert answer is menubar.ReloginRoute[route]
 
 
-def test_a_relogin_click_has_four_places_to_go():
+def test_a_relogin_click_has_five_answers_and_its_read_three():
     assert [route.name for route in menubar.ReloginRoute] == [
-        "DROPPED", "OWN_IN_TERMINAL", "HELPER_IN_TERMINAL", "HELPER_IN_BACKGROUND",
+        "DROPPED", "REFUSED", "OWN_IN_TERMINAL", "HELPER_IN_TERMINAL", "HELPER_IN_BACKGROUND",
     ]
+    assert [read.name for read in menubar.ReloginRead] == ["DONE", "NOT_HELD", "FAILED"]
 
 
 def test_a_relogin_click_is_dropped_before_a_program_is_chosen():
@@ -2982,12 +2986,17 @@ class _Child:
             self.returncode = {"terminate": -15, "kill": -9}[name]
 
 
+def _nothing_new(_row):
+    """What the store says of an account that is still in its slot, whose login carries no time."""
+    return LoginExpiry(held=True)
+
+
 def _run_with(child, **how):
     """A run object whose helper is ``child``, and the worker threads it asked for."""
     threads = _ManualThreads()
     how = {
-        "held": lambda _row: True, "ends_at": lambda _num: None, "start_process": lambda _argv: child,
-        "signal_process": child.signalled, "start_thread": threads, "now": lambda: _NOW, "poll": 0, **how,
+        "look": _nothing_new, "start_process": lambda _argv: child, "signal_process": child.signalled,
+        "start_thread": threads, "now": lambda: _NOW, "poll": 0, **how,
     }
     return menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how), threads
 
@@ -3055,21 +3064,22 @@ def test_the_store_says_how_a_background_run_ended(caplog, held, before, after, 
     caplog.set_level(logging.DEBUG, logger="claude-swap")
     child, asked = _Child(status if reason == "ENDED" else None), []
 
-    def ends_at(num):
+    def look(row):
+        # Whatever the login of the account that is there says, when that is another one.
         assert child.returncode is not None or reason == "NOT_STARTED"  # it had ended by then
-        return asked.append(num) or after
+        return asked.append(row) or LoginExpiry(held=held, expires_at=after)
 
     def refuse(_argv):
         raise OSError(8, "Exec format error", _HELPER)
 
     extra = {"limit": 0} if reason == "TIMED_OUT" else {"start_process": refuse} if reason == "NOT_STARTED" else {}
-    runs, threads = _run_with(child, held=lambda row: held and row is _ROW, ends_at=ends_at, **extra)
+    runs, threads = _run_with(child, look=look, **extra)
     assert _over(runs, threads, before=before, stopped=reason == "STOPPED") == menubar.ReloginEnd(
         menubar.ReloginResult[result],
         reason=menubar.ReloginRun[reason] if result == "DID_NOT_FINISH" else None,
         ends_at=after if result == "SIGNED_IN_AGAIN" else None,
     )
-    assert asked == (["2"] if held else [])  # a slot that is not the account's says nothing of it
+    assert asked == [_ROW]  # one look: the slot's holder and the time are of one moment
     said = [(r.levelname, r.getMessage()) for r in caplog.records]
     if reason == "NOT_STARTED":
         assert said == [("WARNING", "The re-login helper of account 2 could not be started: OSError (errno 8)")]
@@ -3145,14 +3155,13 @@ def test_a_run_whose_thread_cannot_start_has_an_end_all_the_same(caplog):
     assert caplog.messages == ["The re-login helper of account 2 could not be started: RuntimeError"]
 
 
-@pytest.mark.parametrize("unreadable", ["held", "ends_at"])
-def test_a_store_that_cannot_be_read_at_the_end_shows_no_new_sign_in(caplog, unreadable):
+def test_a_store_that_cannot_be_read_at_the_end_shows_no_new_sign_in(caplog):
     # Nor does it show that the account moved. The error's own words can quote what was read.
-    def torn(_what):
+    def torn(_row):
         raise ClaudeSwitchError("b@example.com could not be read")
 
     caplog.set_level(logging.DEBUG, logger="claude-swap")
-    runs, threads = _run_with(_Child(status=0), **{unreadable: torn})
+    runs, threads = _run_with(_Child(status=0), look=torn)
     assert _over(runs, threads, before=_SAME) == _did_not_finish("ENDED")
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
         ("INFO", "The re-login helper of account 2 ended with status 0"),
@@ -3266,8 +3275,7 @@ def helper_runs(tmp_path):
         helper.write_text(_HELPER_PROGRAM.replace("{python}", sys.executable).replace("{body}", body), encoding="utf-8")
         helper.chmod(0o755)
         how = {
-            "held": lambda _row: True, "ends_at": lambda _num: None, "start_process": start_process,
-            "start_thread": start_thread, "poll": 0.01, **how,
+            "look": _nothing_new, "start_process": start_process, "start_thread": start_thread, "poll": 0.01, **how,
         }
         return menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how), str(helper)
 
@@ -3409,7 +3417,7 @@ _A_MENU_BAR = """\
 import logging, sys, time
 from claude_swap import menubar
 
-runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), held=lambda row: True, ends_at=lambda num: None)
+runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), look=lambda row: menubar.LoginExpiry(held=True))
 row = menubar.ReloginRow(num="2", email="b@example.com", org="", account="2", time="", spoken="2", due=False)
 runs.start(row, [sys.argv[1], "2"], None)
 time.sleep(60)
@@ -4335,8 +4343,7 @@ _MET_BY_A_RUN = [
     pytest.param("start_thread", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="thread"),
     pytest.param("start_process", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="start"),
     pytest.param("signal_process", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="signal"),
-    pytest.param("held", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="roster"),
-    pytest.param("ends_at", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="login"),
+    pytest.param("look", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="store"),
 ]
 
 
