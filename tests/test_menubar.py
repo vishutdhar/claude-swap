@@ -3072,6 +3072,7 @@ _ROW = menubar.ReloginRow(
 )
 _HELPER = "/opt/my tools/renew-login"
 _SESSIONS = hasattr(os, "setsid")  # a process can be given a session, and with it a group, of its own
+needs_sessions = pytest.mark.skipif(not _SESSIONS, reason="needs sessions, process groups and a terminate signal")
 
 
 class _Child:
@@ -3456,18 +3457,23 @@ sys.exit(3)
 """
 # It has a child in its group, as one that opened a tunnel or a browser has. The
 # child has no handler of its own: a terminate signal sent to the group ends it.
+#
+# What a helper does on the terminate signal is set before it has a child, and
+# the signal is only noted as it comes. Else a stop could end the helper alone,
+# before its answer was set or halfway through the start, and leave the child.
 _ENDS_ON_TERMINATE = """\
+told = []
+signal.signal(signal.SIGTERM, lambda _signal, _frame: told.append(True))
 its_child = child("child")
-
-def leave(_signal, _frame):
-    time.sleep(0.2)
-    note("told", {"child_lives": its_child.poll() is None})
-    its_child.kill()
-    its_child.wait()
-    sys.exit(0)
-
-signal.signal(signal.SIGTERM, leave)
-wait()
+note("ready", True)
+for _ in range(3000):
+    if told:
+        break
+    time.sleep(0.02)
+time.sleep(0.2)
+note("told", {"child_lives": its_child.poll() is None})
+its_child.kill()
+its_child.wait()
 """
 _IGNORES_TERMINATE = """\
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -3617,6 +3623,23 @@ def test_a_test_that_leaves_a_run_going_fails(tmp_path):
     assert all(proc.returncode is not None for proc in helper_runs.procs)
 
 
+@needs_sessions
+def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves_no_child(tmp_path):
+    # The helper is held right before it says what it does on the signal, so
+    # that the stop at the end of the test ends it as the system does.
+    folder = tmp_path / "my tools"
+    body = _ENDS_ON_TERMINATE.replace("signal.signal(", 'note("held", True)\ntime.sleep(60)\nsignal.signal(')
+    with pytest.raises(RuntimeError, match="the test failed"):
+        with _real_runs(folder) as helper_runs:
+            runs, helper = helper_runs.make(body)
+            runs.start(_ROW, [helper, "2"], None)
+            helper_runs.notes("held")
+            raise RuntimeError("the test failed")
+    (proc,) = helper_runs.procs
+    assert proc.returncode is not None
+    assert not (folder / "child").exists()  # none was started by then: nobody would end it
+
+
 @pytest.fixture
 def something_to_read():
     """This process has a line on its standard input. The test runner gives it
@@ -3682,9 +3705,6 @@ def test_a_real_start_that_fails_is_a_helper_that_could_not_be_started(helper_ru
     (line,) = caplog.messages
     # The class of the error, and its number when it has one: which they are is the system's.
     assert re.fullmatch(r"The re-login helper of account 2 could not be started: \w+Error( \(errno \d+\))?", line)
-
-
-needs_sessions = pytest.mark.skipif(not _SESSIONS, reason="needs sessions, process groups and a terminate signal")
 
 
 @needs_sessions
