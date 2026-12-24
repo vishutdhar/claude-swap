@@ -4920,9 +4920,21 @@ def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
         process.end(0)
         return process
 
+    workers = []
+
+    def start_thread(target):
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        workers.append(worker)  # once it has started: one the system refused cannot be waited for
+
     monkeypatch.setattr(app._relogin_background, "_start_process", start_process)
+    monkeypatch.setattr(app._relogin_background, "_start_thread", start_thread)
     _wait_long_for_each_click(app, monkeypatch)
     yield app, switcher, helper, opened
+    # Its helper has ended, so a worker has only its look at the store left.
+    for worker in workers:
+        worker.join(30)
+    assert not any(worker.is_alive() for worker in workers), "the worker of a background sign-in is still alive"
     # A tick that sees another account in use reads again, and so does one that
     # tells of a new sign-in. The wait is here, so a test that failed has it too.
     _wait_idle(app, timeout=30)
