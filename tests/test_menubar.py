@@ -3621,6 +3621,36 @@ def test_a_run_that_fails_ends_its_helper_before_the_line_about_it_is_written(mo
     assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))  # the run has its end all the same
 
 
+@pytest.mark.parametrize("stopped", [True, False], ids=["a stop", "a run that fails"])
+def test_a_signal_that_could_not_be_sent_is_told_once_every_step_was_tried(monkeypatch, stopped):
+    # The same rule for the lines about the signals: a log that raises comes in between no two steps.
+    child = _Child(ends_on=())
+
+    def poll():
+        raise RuntimeError("no answer")
+
+    def signal_process(pid, *, kill):
+        child.signalled(pid, kill=kill)
+        raise RuntimeError("no signal")
+
+    def warning(*_args):
+        child.seen.append("a line")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    if not stopped:
+        child.poll = poll
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    runs, threads = _run_with(child, signal_process=signal_process, stop_wait=5)
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    if stopped:
+        runs.stop(_ROW)
+    with pytest.raises(OSError, match="No space left on device"):
+        threads.run_all()
+    steps = child.seen[:child.seen.index("a line")]
+    assert steps == [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)]
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))
+
+
 # The stand-in programs of the real runs: a helper, a child that a helper starts,
 # and a menu bar. Each is a file in the test's folder, and leaves its notes there.
 #

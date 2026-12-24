@@ -2489,29 +2489,29 @@ class BackgroundRelogin:
 
         A signal that could not be sent does not end the wait: the helper may
         end all the same, and a run left here would lose sight of it. The log
-        has a line for it, or nothing would say why a helper was given up.
+        has a line for it, or nothing would say why a helper was given up. It
+        is written once the steps are over: were it to raise in between, the
+        steps that are left would not be tried.
 
         A wait that fails says no more than one whose time ran out, that the
         helper has not ended yet, and like it has no line. Each step is tried
         once. When the helper's status is known by then it was waited for, and
         its number is not its own any more: no signal follows.
         """
+        failures = []
         for kill in (False, True):
-            failure = None
             try:
                 self._signal_process(proc.pid, kill=kill)
             except Exception as exc:
-                failure = _failure_name(exc)
-            if failure is not None:
-                self._logger.warning(
-                    "The re-login helper of account %s could not be signalled: %s", row.num, failure
-                )
+                failures.append(_failure_name(exc))
             try:
                 proc.wait(timeout=self._stop_wait)
-                return
+                break
             except Exception:  # ``TimeoutExpired``, or an error of the wait itself
                 if proc.returncode is not None:
-                    return
+                    break
+        for failure in failures:
+            self._logger.warning("The re-login helper of account %s could not be signalled: %s", row.num, failure)
 
     def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:
         """How the sign-in ended, as the store has it now (``relogin_end``).
