@@ -3546,10 +3546,11 @@ def _still_held(folder: Path) -> list[str]:
 def _real_runs(folder: Path, *, patience=30):
     """Real runs of a stand-in helper: ``make(body, **how)`` returns ``(run object, helper)``.
 
-    ``start(argv)`` starts a process of the test's own and ``menu_bar(helper)``
-    a stand-in menu bar. ``procs`` holds what was started and ``threads`` the
-    workers of the runs; ``notes(name)`` waits for what a stand-in wrote, and
-    ``ended(name)`` for the end of the one that holds a lock.
+    The helper's file names ``python`` as its interpreter. ``start(argv)``
+    starts a process of the test's own and ``menu_bar(helper)`` a stand-in menu
+    bar. ``procs`` holds what was started and ``threads`` the workers of the
+    runs; ``notes(name)`` waits for what a stand-in wrote, and ``ended(name)``
+    for the end of the one that holds a lock.
 
     However the test ends, no process and no thread of it is left, and every
     process it started was waited for. Where that cannot be had, and where a
@@ -3566,9 +3567,9 @@ def _real_runs(folder: Path, *, patience=30):
     folder.mkdir()
     procs, threads, made = [], [], []
 
-    def program(name, text):
+    def program(name, text, python=sys.executable):
         # With forward slashes: to Python a backslash in that text is an escape.
-        text = text.replace("{python}", shlex.quote(Path(sys.executable).as_posix()))
+        text = text.replace("{python}", shlex.quote(Path(python).as_posix()))
         (folder / name).write_text(text, encoding="utf-8")
         (folder / name).chmod(0o755)
         return str(folder / name)
@@ -3588,8 +3589,8 @@ def _real_runs(folder: Path, *, patience=30):
         threads.append(threading.Thread(target=target, daemon=True))
         threads[-1].start()
 
-    def make(body, **how):
-        helper = program("renew-login", _HELPER_PROGRAM + body)
+    def make(body, *, python=sys.executable, **how):
+        helper = program("renew-login", _HELPER_PROGRAM + body, python)
         how = {
             "look": _nothing_new, "start_process": start_process, "start_thread": start_thread, "poll": 0.01, **how,
         }
@@ -3849,6 +3850,24 @@ def test_a_run_starts_the_helper_file_itself(helper_runs):
     runs.start(_ROW, [helper, "2"], None)
     assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
     assert helper_runs.notes("report")["argv"] == ["2"]
+
+
+def test_the_stand_in_helper_starts_from_an_interpreter_whose_path_holds_a_space(helper_runs, tmp_path):
+    # The path of the tests' own holds one only where the checkout's does. This
+    # one leaves its mark and hands its arguments on to the tests' own.
+    python = tmp_path / "an interpreter" / "python3"
+    python.parent.mkdir()
+    marked = 'CSWAP_TEST_MARK="by way of it"\nexport CSWAP_TEST_MARK'
+    python.write_text(f'#!/bin/sh\n{marked}\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    # A system that runs no file by its first line has the file read by Python, that path in it.
+    runs, helper = helper_runs.make(_REPORTS, python=python, **({"start_process": None} if _SESSIONS else {}))
+    runs.start(_ROW, [helper, "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
+    report = helper_runs.notes("report")
+    assert report["argv"] == ["2"]
+    if _SESSIONS:
+        assert report["env"]["CSWAP_TEST_MARK"] == "by way of it"
 
 
 def test_a_helper_that_writes_a_lot_is_not_held_up_and_none_of_it_is_kept(helper_runs, caplog, capfd):
