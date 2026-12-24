@@ -69,8 +69,11 @@ The suite turns the runner off for the app's tests (the constant names none), so
 13. No name of the package's source stands for a debug line of a notice any more: the helpers that wrote and named those lines are gone, and the scan of item 6 finds no logging call inside `notify`.
 14. A stand-in runner that counts as false when asked for its truth is still the one that is used.
 15. The silence of item 5 holds on the default path as well: no stand-in is given, a runner is named, and the tool's program starter is replaced by a stand-in.
-16. No record of any thread during the call holds a value of the test's notice; a record of another thread that holds none is allowed.
-17. An exit, a cancellation of the asyncio kind and a keyboard interrupt each pass through `notify`, raised by the runner's call, by the read of its status and by the library; a cancellation of the `concurrent.futures` kind from the runner goes to the library.
+16. No record that any logger of the process makes during the call, on any thread, holds a value of the test's notice; a record of another thread that holds none is allowed. What the check sees and reads is this, and no more is claimed for it:
+    - it sees every record at the place where Python's logging makes one (the record factory), so also the record of a logger that does not hand its records up and has a handler of its own. A call below a logger's level makes no record and writes nothing;
+    - it reads a record's line as written out, each of its arguments and each of its other values both as they are written (`repr`) and as text (`str`), and the words of an error attached to it;
+    - the notice's three texts are made-up words that stand in no other text of the suite, none of them inside another, so an ordinary sentence of another test (one with "title" or "message" in it) holds none.
+17. An exit, a cancellation of the asyncio kind and a keyboard interrupt each pass through `notify`, raised by the runner's call, by the read of its status and by the library; a cancellation of the `concurrent.futures` kind from the runner goes to the library. On each of these nine paths the silence of items 5 and 16 holds as well.
 
 ## 6. Review
 
