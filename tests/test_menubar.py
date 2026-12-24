@@ -2939,6 +2939,10 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
 @pytest.mark.parametrize("given, found", [
     pytest.param({"msg": "about %s", "args": (_MARKS[0],)}, [_MARKS[0]], id="in-its-line"),
     pytest.param(
+        {"msg": "%s%s@%s.example", "args": ("dres", "polk", "wubnik")}, [_MARKS[2], _MARKS[3]],
+        id="in-its-line-alone-which-puts-it-together",
+    ),
+    pytest.param(
         {"msg": "about %.0s", "args": (_MARKS[1],)}, [_MARKS[1]], id="in-an-argument-the-line-does-not-show",
     ),
     pytest.param({"msg": "about", "notice": _MARKS[2]}, [_MARKS[2]], id="in-an-extra-value"),
