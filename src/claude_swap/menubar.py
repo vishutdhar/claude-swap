@@ -2307,6 +2307,8 @@ class BackgroundRelogin:
     :meth:`take`. One run is held from its :meth:`start` until its end was
     taken, and a start in between is refused: the helper is one program for
     every account, and would refuse a second run of itself minutes later.
+    :attr:`running` alone says which account is being signed in, and whoever
+    sees one there can :meth:`stop` it: the two begin and end together.
 
     ``look(row)`` says whether the row's account still holds its slot and when
     its sign-in ends, from one look at the store at that moment, and raises
@@ -2341,7 +2343,8 @@ class BackgroundRelogin:
         self._stop_wait = stop_wait
         self._poll = poll
         self._lock = threading.Lock()
-        self._stop: threading.Event | None = None  # of the run that is held; None: none is
+        self._row: ReloginRow | None = None  # of the run that is held; None: none is
+        self._stop = threading.Event()  # the same run's, a new one for each
         self._done: ReloginDone | None = None  # its end, until the tick takes it
 
     def start(self, row: ReloginRow, argv: list[str], before: float | None) -> bool:
@@ -2351,9 +2354,10 @@ class BackgroundRelogin:
         (None: its login carries no time).
         """
         with self._lock:
-            if self._stop is not None:
+            if self._row is not None:
                 return False
-            stop = self._stop = threading.Event()
+            self._row, stop = row, threading.Event()
+            self._stop = stop
         failure = None
         try:
             self._start_thread(lambda: self._work(row, argv, before, stop))
@@ -2364,24 +2368,30 @@ class BackgroundRelogin:
             self._over(row, ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.NOT_STARTED))
         return True
 
+    @property
+    def running(self) -> ReloginRow | None:
+        """The row of the run that is held, as it was clicked; None while none is."""
+        with self._lock:
+            return self._row
+
     def stop(self) -> None:
         """End the run that is held; nothing with none, or when it is ending already."""
         with self._lock:
-            if self._stop is not None:
+            if self._row is not None:
                 self._stop.set()
 
     @property
     def stopping(self) -> bool:
         """Whether the run that is held was told to stop."""
-        stop = self._stop
-        return stop is not None and stop.is_set()
+        with self._lock:
+            return self._row is not None and self._stop.is_set()
 
     def take(self) -> ReloginDone | None:
         """Return the end of the run, once (main thread); the next one can start then."""
         with self._lock:
             done, self._done = self._done, None
             if done is not None:
-                self._stop = None
+                self._row = None
             return done
 
     def _over(self, row: ReloginRow, end: ReloginEnd) -> None:
@@ -2780,11 +2790,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
             self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
             # Runs a helper out of sight; the sync tick takes the end of a run.
+            # It alone knows which account is being signed in (``running``).
             self._relogin_background = BackgroundRelogin(switcher._logger, look=self._relogin_look)
-            # The row whose account such a run is renewing, as it was drawn
-            # when it was clicked: set before the run starts, cleared once its
-            # end was taken; None while none runs.
-            self._relogin_running: ReloginRow | None = None
             # The accounts whose last background sign-in did not finish
             # (``_relogin_account``): the next click runs the helper in a
             # Terminal window. In memory only.
@@ -3752,7 +3759,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             it was clicked. It is there with no account to show as well.
             """
             menu = rumps.MenuItem("Re-login account")
-            running = self._relogin_running  # read once, for the rows and the last row alike
+            running = self._relogin_background.running  # read once, for the rows and the last row alike
             state = {} if running is None else {"signing_in": running}
             rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time(), **state)
             if not rows:
@@ -4124,13 +4131,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
             ``relogin_route`` says where it runs. One click is worked on at a
             time (the launcher's flag), and every run starts here, so none
-            starts between the look at ``_relogin_running`` and the start.
+            starts between the look at ``running`` and the start.
             """
             num = row.num
             moved = f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
             if not self._relogin_held(row):
                 return False, moved
-            running = self._relogin_running is not None
+            running = self._relogin_background.running is not None
             program, cmd = (None, []) if running else self._relogin_program(num)
             before = None
 
@@ -4156,9 +4163,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             if route is ReloginRoute.REFUSED:
                 return False, moved
             if route is ReloginRoute.HELPER_IN_BACKGROUND:
-                self._relogin_running = row  # before the start: the tick may take the end of a short run at once
-                self._dirty = True
                 self._relogin_background.start(row, cmd, before)
+                self._dirty = True  # after the start: a rebuild before it would show no sign-in
                 return True, "started in the background"
             ok, message = open_relogin_from_here(num, cmd, self.switcher.backup_dir)
             if ok and route is ReloginRoute.HELPER_IN_TERMINAL:
@@ -4172,7 +4178,6 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             if done is None:
                 return
             row, end = done.row, done.end
-            self._relogin_running = None
             self._dirty = True  # the next tick draws rows that can be clicked
             if end.result is ReloginResult.DID_NOT_FINISH:
                 self._relogin_marks.add(self._relogin_account(row))

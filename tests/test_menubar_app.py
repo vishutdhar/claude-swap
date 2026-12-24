@@ -3926,7 +3926,13 @@ _SPOKEN_WHILE_1_RUNS = ["1  Mon  (a@example.com), signing in", *_SPOKEN_RELOGIN_
 
 @pytest.fixture
 def running(app, monkeypatch):
-    """Draws the menu while account ``num`` is being signed in, as ``running(num)``; returns the items."""
+    """Draws the menu while account ``num`` is being signed in, as ``running(num)``; returns the items.
+
+    The run stands still before its helper is started, until ``running.end()``.
+    """
+    runs, workers = app._relogin_background, []
+    monkeypatch.setattr(runs, "_start_thread", workers.append)
+    monkeypatch.setattr(runs, "_start_process", lambda _argv: (_ for _ in ()).throw(OSError(2, "no helper here")))
     monkeypatch.setattr(
         menubar, "relogin_rows",
         lambda snap, *, names_only, now, signing_in=None: _REAL_RELOGIN_ROWS(
@@ -3936,11 +3942,15 @@ def running(app, monkeypatch):
 
     def draw(num):
         app.snapshot = _relogin_snap()
-        drawn = _REAL_RELOGIN_ROWS(app.snapshot, names_only=app.settings.show_names_only, now=_NOW)
-        (app._relogin_running,) = [row for row in drawn if row.num == num]
+        assert runs.start(_drawn_row(app, num), ["/no/helper", num], None) is True
         app.rebuild_menu()
         return _relogin_items_as_shown(app)
 
+    def end():
+        workers.pop()()
+        assert runs.take() is not None
+
+    draw.end = end
     return draw
 
 
@@ -3949,7 +3959,7 @@ def _off(item):
 
 
 def test_no_account_is_being_signed_in_when_the_app_opens(app):
-    assert app._relogin_running is None
+    assert app._relogin_background.running is None
 
 
 @pytest.mark.parametrize("num, first, second", [
@@ -3970,7 +3980,7 @@ def test_relogin_submenu_is_as_it_was_once_the_sign_in_has_ended(app, running):
     app.rebuild_menu()
     idle = [(i.title(), i.isSeparatorItem(), i.isEnabled(), i.attributedTitle()) for i in _relogin_items_as_shown(app)]
     assert running("1")[-1].title() == _STOP  # premise: it was drawn while one ran
-    app._relogin_running = None
+    running.end()
     app.rebuild_menu()
     assert [
         (i.title(), i.isSeparatorItem(), i.isEnabled(), i.attributedTitle()) for i in _relogin_items_as_shown(app)
@@ -4206,7 +4216,7 @@ def test_a_relogin_click_runs_the_helper_in_the_background(app, relogins, notes,
     _press_relogin(app, "2")
     background.wait_for_start()
     assert background.started == [[background.helper, "2"]]
-    assert app._relogin_running == clicked  # as it was drawn: it keeps that place while it runs
+    assert app._relogin_background.running == clicked  # as it was drawn: it keeps that place while it runs
     app.on_sync_tick(None)
     assert _relogin_titles(app) == [
         "1  Mon  (a@example.com)\t6d 14h", "", "2  b@example.com\tsigning in\u2026", "3  Wed  (c@example.com)",
@@ -4264,7 +4274,7 @@ def test_a_relogin_whose_time_cannot_be_read_first_runs_the_helper_in_a_window(
     assert [m for m in caplog.messages if "2" in m] == [
         "When the sign-in of account 2 ends could not be read: CredentialReadError"  # and none of its words
     ]
-    assert app._relogin_running is None and background.started == []
+    assert app._relogin_background.running is None and background.started == []
     # It leaves no mark: once the time can be read, the next click runs in the background.
     app.switcher.sign_ins = {"2": None}  # read, and not known, is no failure
     _press_relogin(app, "2")
@@ -4433,7 +4443,7 @@ def test_the_rows_can_be_clicked_again_at_the_first_rebuild_after_the_end_was_to
     assert _relogin_titles(app)[-1] == _STOP
     background.end(ends_at=_in_27_days())
     app.on_sync_tick(None)
-    assert app._relogin_running is None
+    assert app._relogin_background.running is None
     app.on_sync_tick(None)
     assert _relogin_titles(app) == idle
     rows = [i for i in _relogin_items_as_shown(app) if not i.isSeparatorItem()]
@@ -4526,6 +4536,37 @@ def test_stop_signing_in_ends_the_run_and_is_greyed_until_it_has_ended(app, note
     assert _STOP not in _relogin_titles(app)
     stop = _start_and_draw(app, background, "3")  # the next one can be stopped again
     assert stop.action() is not None and stop.isEnabled()
+
+
+@pytest.mark.parametrize("step", ["start", "_start_thread"])
+def test_a_stop_as_soon_as_the_menu_shows_the_running_sign_in_ends_it(app, notes, background, monkeypatch, step):
+    # The click's own thread is held at one point of the start, and the main
+    # thread draws the menu there. It either shows no sign-in yet, or one that
+    # can be stopped.
+    runs = app._relogin_background
+    real, shown = getattr(runs, step), []
+
+    def held(*args):
+        app.rebuild_menu()
+        item = _relogin_items_as_shown(app)[-1]
+        shown.append(item.title() == _STOP)
+        if shown[-1]:
+            _press_menu_item(item)
+        return real(*args)
+
+    monkeypatch.setattr(app._relogin, "_start_thread", lambda target: target())  # AppKit is used on this thread alone
+    monkeypatch.setattr(runs, step, held)
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    if shown == [False]:  # then the first menu that does show it
+        app.rebuild_menu()
+        _press_menu_item(_stop_row(app))
+    assert _until(lambda: background.signals == ["terminate"])
+    background.settle()
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "The sign-in of b@example.com did not finish", f"It was stopped. {_CLICK_AGAIN}"),
+    ]
 
 
 def test_a_second_click_on_stop_before_it_is_greyed_does_nothing(app, background):
@@ -4622,8 +4663,8 @@ def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
 
 def _tell_the_end(app):
     """The ticks until the end of a background run was told."""
-    assert app._relogin_running is not None
-    assert _until(lambda: app.on_sync_tick(None) or app._relogin_running is None)
+    assert app._relogin_background.running is not None
+    assert _until(lambda: app.on_sync_tick(None) or app._relogin_background.running is None)
 
 
 def _draw_from_store(app, switcher, tmp_path):

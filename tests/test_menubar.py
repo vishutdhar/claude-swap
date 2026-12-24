@@ -3104,6 +3104,38 @@ def test_a_second_start_while_one_runs_starts_no_process():
     assert started == [[_HELPER, "2"], [_HELPER, "3"]] and runs.take().row is other
 
 
+def test_the_run_object_says_which_account_is_being_signed_in_until_its_end_was_taken():
+    child = _Child(status=0)
+    runs, threads = _run_with(child)
+    assert runs.running is None
+    runs.start(_ROW, [_HELPER, "2"], None)
+    assert runs.running is _ROW
+    runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None)  # refused, and it changes nothing
+    assert runs.running is _ROW
+    threads.run_all()
+    assert runs.running is _ROW  # it has ended, and nobody was told
+    runs.take()
+    assert runs.running is None
+
+
+def test_a_stop_as_soon_as_an_account_is_being_signed_in_ends_the_run():
+    # The thread of the start is held before the worker is there, and another
+    # one sees the running sign-in and stops it.
+    child, threads = _Child(), []
+
+    def start_thread(target):
+        assert runs.running is _ROW
+        runs.stop()
+        threads.append(target)
+
+    runs, _threads = _run_with(child, start_thread=start_thread)
+    runs.start(_ROW, [_HELPER, "2"], None)
+    assert runs.stopping is True
+    threads.pop()()
+    assert runs.take().end == _did_not_finish("STOPPED")
+    assert child.seen == [("terminate", 4242)]
+
+
 _LATER, _SAME = _NOW + 27 * _DAY, _NOW + 6 * _DAY
 
 
