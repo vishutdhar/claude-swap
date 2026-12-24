@@ -2665,8 +2665,17 @@ def test_adapt_snapshot_records_each_accounts_organization():
     ("one\ttwo", '"one two"'),
     ("one\x1btwo", '"one two"'),
     ("one\x00two", '"one two"'),
-    ("one\u2028two", '"one two"'),
+    ("one\x7ftwo", '"one two"'),  # DEL
+    ("one\x85two", '"one two"'),  # a C1 control: the next line
+    ("one\x9ftwo", '"one two"'),  # the last of them
+    ("one\u2028two", '"one two"'),  # Unicode's line break
+    ("one\u2029two", '"one two"'),  # and its paragraph break
     ("one\r\n\ttwo", '"one two"'),  # a run of them is one space
+    ("one\t\x7f\ntwo", '"one two"'),
+    ("one\t\x85\ntwo", '"one two"'),
+    ("one\t\x9f\ntwo", '"one two"'),
+    ("one\t\u2028\ntwo", '"one two"'),
+    ("one\t\u2029\ntwo", '"one two"'),
     ("caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000", '"caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000"'),
     ("one\udc80two", '"one?two"'),  # half of a surrogate pair cannot be sent as UTF-8
 ])
