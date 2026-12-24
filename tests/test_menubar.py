@@ -3380,9 +3380,14 @@ def test_a_run_that_fails_in_an_unforeseen_way_still_ends(caplog, after, end):
 
 # The stand-in helpers. Each leaves notes beside itself, and ends by itself long
 # after a test is over, should everything else fail.
+#
+# The first line of a file cannot name an interpreter whose path holds a space.
+# So the shell reads it, and hands the same file to Python in its place: to the
+# shell the second line is a command, and to Python it is a text.
 _HELPER_PROGRAM = """\
-#!{python}
-import json, os, signal, subprocess, sys, time
+#!/bin/sh
+''''exec {python} "$0" "$@" # '''
+import json, os, signal, stat, subprocess, sys, time
 
 def note(name, value):
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
@@ -3394,15 +3399,34 @@ def wait():
     note("ready", True)
     time.sleep(60)
 
+def child(name):
+    # A process that holds the lock ``name`` for as long as it lives (``_holder_has_ended``).
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    started = subprocess.Popen([sys.executable, "-c", {holds_a_lock!r}, path])
+    while not os.path.exists(path + ".held"):
+        time.sleep(0.01)
+    return started
+
 {body}
 """
+_HOLDS_A_LOCK = """\
+import fcntl, sys, time
+lock = open(sys.argv[1], "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+open(sys.argv[1] + ".held", "w").close()
+time.sleep(60)
+"""
 
+# Every system says of its null device that it is a character device, which a
+# file and a pipe are not. POSIX also says which device it is.
 _REPORTS = """\
 null = os.stat(os.devnull)
 note("report", {
     "argv": sys.argv[1:],
     "stdin": sys.stdin.read(),
-    "null": [os.path.samestat(os.fstat(fd), null) for fd in (0, 1, 2)] if hasattr(os, "setsid") else None,
+    "null": [
+        os.path.samestat(os.fstat(fd), null) and stat.S_ISCHR(os.fstat(fd).st_mode) for fd in (0, 1, 2)
+    ],
     "leads": [os.getsid(0), os.getpgrp()] == [os.getpid()] * 2 if hasattr(os, "setsid") else None,
     "env": {k: os.environ.get(k) for k in ("CSWAP_TEST_MARK", "CLAUDE_CONFIG_DIR", "HOME")},
     "cwd": os.path.realpath(os.getcwd()),
@@ -3418,13 +3442,13 @@ sys.exit(3)
 # It has a child in its group, as one that opened a tunnel or a browser has. The
 # child has no handler of its own: a terminate signal sent to the group ends it.
 _ENDS_ON_TERMINATE = """\
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+its_child = child("child")
 
 def leave(_signal, _frame):
     time.sleep(0.2)
-    note("told", {"child": child.pid, "child_lives": child.poll() is None})
-    child.kill()
-    child.wait()
+    note("told", {"child_lives": its_child.poll() is None})
+    its_child.kill()
+    its_child.wait()
     sys.exit(0)
 
 signal.signal(signal.SIGTERM, leave)
@@ -3432,8 +3456,7 @@ wait()
 """
 _IGNORES_TERMINATE = """\
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-note("child", child.pid)
+child("child")
 wait()
 """
 
@@ -3448,17 +3471,41 @@ def _until(holds, seconds=30):
     return False
 
 
-@pytest.fixture
-def helper_runs(tmp_path):
-    """Real runs of a stand-in helper: ``helper_runs(body, **how)`` returns ``(run object, helper)``.
+def _holder_has_ended(lock: Path) -> bool:
+    """Whether the process that held ``lock`` has ended, reaped or not.
 
-    ``procs`` holds what was started and ``notes(name)`` waits for what the
-    helper wrote. No process and no thread outlives the test; one that would
-    have fails it.
+    A signal to its number cannot say. The number of an ended process that
+    nobody has reaped still answers, as that of an orphan does where the
+    system's first process reaps none, and one that was given back can be
+    another process's by now. A lock goes with the last file that holds it.
     """
-    folder = tmp_path / "my tools"
+    import fcntl
+
+    with open(lock, "r+") as again:
+        try:
+            fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+@contextlib.contextmanager
+def _real_runs(folder: Path):
+    """Real runs of a stand-in helper: ``make(body, **how)`` returns ``(run object, helper)``.
+
+    ``procs`` holds what was started, ``notes(name)`` waits for what the
+    helper wrote, and ``ended(name)`` for the end of the process that holds a
+    lock. No process and no thread is left at the end; a run that was still
+    going on fails the test.
+
+    What is left is ended by the run object, on the thread that waits for the
+    helper: that one alone reaps it, so it alone knows that the number is
+    still the helper's. Nobody else looks at the process before the thread is
+    over. What is there even then is ended through its ``Popen``, which looks
+    before it signals.
+    """
     folder.mkdir()
-    procs, threads = [], []
+    procs, threads, made = [], [], []
 
     def start_process(argv):
         # Through the interpreter, so that this runs where a file has no first line to run by.
@@ -3471,12 +3518,16 @@ def helper_runs(tmp_path):
 
     def make(body, **how):
         helper = folder / "renew-login"
-        helper.write_text(_HELPER_PROGRAM.replace("{python}", sys.executable).replace("{body}", body), encoding="utf-8")
+        # With forward slashes: to Python a backslash in that text is an escape.
+        text = _HELPER_PROGRAM.replace("{python}", shlex.quote(Path(sys.executable).as_posix()))
+        text = text.replace("{holds_a_lock!r}", repr(_HOLDS_A_LOCK)).replace("{body}", body)
+        helper.write_text(text, encoding="utf-8")
         helper.chmod(0o755)
         how = {
             "look": _nothing_new, "start_process": start_process, "start_thread": start_thread, "poll": 0.01, **how,
         }
-        return menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how), str(helper)
+        made.append(menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how))
+        return made[-1], str(helper)
 
     def notes(name):
         assert _until((folder / name).exists), f"the helper never wrote {name!r}"
@@ -3487,18 +3538,68 @@ def helper_runs(tmp_path):
         assert _until(lambda: done.append(runs.take()) or done[-1] is not None), "the run has no end"
         return done[-1].end
 
-    yield SimpleNamespace(make=make, procs=procs, notes=notes, end_of=end_of)
-    left = [proc for proc in procs if proc.poll() is None]
-    for proc in left:
-        if _SESSIONS:
-            os.killpg(proc.pid, signal.SIGKILL)  # not reaped yet, so the number is still its own
-        else:
-            proc.kill()
-    for proc in procs:
-        proc.wait(timeout=30)
-    for thread in threads:
-        thread.join(timeout=30)
-    assert left == [] and not any(thread.is_alive() for thread in threads)
+    def ended(name):
+        return _until(lambda: _holder_has_ended(folder / name))
+
+    left = []
+    try:
+        yield SimpleNamespace(make=make, procs=procs, notes=notes, end_of=end_of, ended=ended)
+    finally:
+        left = [runs for runs in made if runs.running is not None]
+        for runs in left:
+            runs._stop_wait = 0.5  # read when the wait begins
+            runs.stop()
+        for thread in threads:
+            thread.join(timeout=30)
+        for proc in procs:
+            if not any(thread.is_alive() for thread in threads):  # else one may still reap it
+                proc.kill()
+                proc.wait(timeout=30)
+        assert not any(thread.is_alive() for thread in threads)
+    assert left == []
+
+
+@pytest.fixture
+def helper_runs(tmp_path):
+    """``_real_runs`` for one test."""
+    with _real_runs(tmp_path / "my tools") as runs:
+        yield runs
+
+
+def _signals_by_number(monkeypatch):
+    """The threads that send a signal to a process or a group by its number, as they do."""
+    senders = []
+    for name in ("kill", "killpg"):
+        real = getattr(os, name, None)
+        if real is not None:
+            monkeypatch.setattr(
+                os, name, lambda pid, sig, real=real: senders.append(threading.get_ident()) or real(pid, sig)
+            )
+    return senders
+
+
+def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_signal(tmp_path, monkeypatch):
+    # The process is reaped by the run's own thread, which can do so at any
+    # moment. A signal by number from another thread could then reach a
+    # process or a group that has nothing to do with the test.
+    senders = _signals_by_number(monkeypatch)
+    with pytest.raises(RuntimeError, match="the test failed"):
+        with _real_runs(tmp_path / "my tools") as helper_runs:
+            runs, helper = helper_runs.make("wait()\n")
+            runs.start(_ROW, [helper, "2"], None)
+            helper_runs.notes("ready")
+            raise RuntimeError("the test failed")
+    (proc,) = helper_runs.procs
+    assert proc.returncode is not None
+    assert senders and threading.get_ident() not in senders
+
+
+def test_a_test_that_leaves_a_run_going_fails(tmp_path):
+    with pytest.raises(AssertionError):
+        with _real_runs(tmp_path / "my tools") as helper_runs:
+            runs, helper = helper_runs.make("wait()\n")
+            runs.start(_ROW, [helper, "2"], None)
+    assert all(proc.returncode is not None for proc in helper_runs.procs)
 
 
 @pytest.fixture
@@ -3526,11 +3627,12 @@ def test_the_helper_has_nothing_to_read_nowhere_to_write_and_a_session_of_its_ow
     runs, helper = helper_runs.make(_REPORTS)
     runs.start(_ROW, [helper, "2"], None)
     assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
-    assert helper_runs.notes("report") == {
+    report = helper_runs.notes("report")
+    assert report.pop("leads") is (True if _SESSIONS else None)
+    assert report == {
         "argv": ["2"],
         "stdin": "",
-        "null": [True, True, True] if _SESSIONS else None,
-        "leads": True if _SESSIONS else None,
+        "null": [True, True, True],
         "env": {
             "CSWAP_TEST_MARK": "the app's own", "CLAUDE_CONFIG_DIR": "profiles/work", "HOME": os.environ["HOME"],
         },
@@ -3571,6 +3673,21 @@ needs_sessions = pytest.mark.skipif(not _SESSIONS, reason="needs sessions, proce
 
 
 @needs_sessions
+def test_a_process_that_ended_and_was_not_reaped_counts_as_ended(tmp_path):
+    # What a killed helper's child is where nobody reaps an orphan.
+    lock = tmp_path / "lock"
+    proc = subprocess.Popen([sys.executable, "-c", _HOLDS_A_LOCK, str(lock)])
+    try:
+        assert _until((tmp_path / "lock.held").exists)
+        assert not _holder_has_ended(lock)
+    finally:
+        proc.kill()  # this process is its parent, and has not asked for its end
+    assert _until(lambda: _holder_has_ended(lock))
+    assert menubar._pid_alive(proc.pid)  # premise: its number still answers
+    proc.wait(timeout=30)
+
+
+@needs_sessions
 def test_the_terminate_signal_reaches_the_helper_alone(helper_runs):
     runs, helper = helper_runs.make(_ENDS_ON_TERMINATE)
     runs.start(_ROW, [helper, "2"], None)
@@ -3581,7 +3698,7 @@ def test_the_terminate_signal_reaches_the_helper_alone(helper_runs):
     assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
     (proc,) = helper_runs.procs
     assert proc.returncode == 0  # it ended in its own way, with no kill
-    assert _until(lambda: not menubar._pid_alive(told["child"]))
+    assert helper_runs.ended("child")
 
 
 @needs_sessions
@@ -3597,8 +3714,7 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
         _IGNORES_TERMINATE, signal_process=signal_process, stop_wait=0.4, clock=lambda: time.monotonic() + ahead[0]
     )
     runs.start(_ROW, [helper, "2"], None)
-    helper_runs.notes("ready")  # it ignores the signal from here on
-    child = helper_runs.notes("child")
+    helper_runs.notes("ready")  # it ignores the signal, and its child runs
     if early == "a stop":
         runs.stop()
     else:
@@ -3608,7 +3724,7 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
     assert (first, second) == (False, True) and killed - asked >= 0.4
     (proc,) = helper_runs.procs
     assert proc.returncode == -signal.SIGKILL
-    assert _until(lambda: not menubar._pid_alive(child))
+    assert helper_runs.ended("child")
 
 
 # A menu bar that starts the helper of its first argument, and does no more.
@@ -3622,11 +3738,14 @@ runs.start(row, [sys.argv[1], "2"], None)
 time.sleep(60)
 """
 _GOES_ON = """\
+import fcntl
+lock = open(__file__ + ".lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
 menu_bar = os.getppid()
 note("ready", True)
 for _ in range(3000):
     if os.getppid() != menu_bar:
-        note("alone", os.getpid())
+        note("alone", True)
         break
     time.sleep(0.02)
 """
@@ -3641,25 +3760,52 @@ def test_the_helper_goes_on_when_the_menu_bar_and_all_of_its_process_group_end(h
     helper_runs.notes("ready")
     os.killpg(app.pid, signal.SIGKILL)
     app.wait(timeout=30)
-    alone = helper_runs.notes("alone")
-    assert _until(lambda: not menubar._pid_alive(alone))  # and it ends by itself
+    helper_runs.notes("alone")
+    assert helper_runs.ended("renew-login.lock")  # and it ends by itself
 
 
-@needs_sessions
+def test_the_thread_a_run_makes_by_itself_does_not_keep_the_app_alive():
+    # Python waits for every thread that is no daemon before it ends, and a
+    # helper can take half an hour. One that is not told what to be takes after
+    # the thread that made it: here the test's own, which is no daemon.
+    made = []
+
+    def start_process(_argv):
+        made.append(threading.current_thread())
+        return _Child(status=0)
+
+    runs = menubar.BackgroundRelogin(
+        logging.getLogger("claude-swap"), look=_nothing_new, start_process=start_process
+    )
+    starter = threading.Thread(target=lambda: runs.start(_ROW, [_HELPER, "2"], None), daemon=False)
+    starter.start()
+    starter.join(timeout=30)
+    assert _until(lambda: runs.take() is not None)
+    (worker,) = made
+    worker.join(timeout=30)
+    assert worker is not starter and not worker.is_alive()
+    assert worker.daemon is True
+
+
 @pytest.mark.parametrize("refusal", [ProcessLookupError, PermissionError])  # it is gone; its leader alone is left
 def test_a_signal_to_a_helper_that_has_ended_raises_nothing(monkeypatch, refusal):
-    # Stand-ins for the calls: the number of a process that is gone can be another's by now.
+    # Stand-ins for the calls: the number of a process that is gone can be
+    # another's by now. Windows has no group to signal and no kill signal, and
+    # gets a stand-in for those as well.
     sent = []
 
-    def refuse(pid, sig):
-        sent.append((pid, sig))
-        raise refusal
+    def refuse(call):
+        def refused(number, sig):
+            sent.append((call, number, sig))
+            raise refusal
+        return refused
 
-    monkeypatch.setattr(os, "kill", refuse)
-    monkeypatch.setattr(os, "killpg", refuse)
+    monkeypatch.setattr(os, "kill", refuse("process"))
+    monkeypatch.setattr(os, "killpg", refuse("group"), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
     menubar.signal_relogin_helper(4242, kill=False)
     menubar.signal_relogin_helper(4242, kill=True)
-    assert sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    assert sent == [("process", 4242, signal.SIGTERM), ("group", 4242, signal.SIGKILL)]
 
 
 def test_adapt_snapshot_records_each_accounts_organization():
