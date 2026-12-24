@@ -25,6 +25,7 @@ import objc  # noqa: E402
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
 from claude_swap.switcher import ClaudeAccountSwitcher  # noqa: E402
+from tests.test_menubar import _named_after, _nameless, _secret, _told_of  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -3829,26 +3830,28 @@ class _StubbornItem(AppKit.NSMenuItem):
 
     refuses_title: frozenset = frozenset()  # the numbers of the accounts
     refuses_spoken: frozenset = frozenset()  # the texts
+    refuses_with: Exception | None = None  # the error it raises; None: one of its own
 
     def setAttributedTitle_(self, title):
         if title is not None or not _StubbornItem.refuses_title:
             objc.super(_StubbornItem, self).setAttributedTitle_(title)
             if title is None or title.string().split("  ")[0] not in _StubbornItem.refuses_title:
                 return
-        raise ValueError("this title cannot be set")
+        raise _StubbornItem.refuses_with or ValueError("this title cannot be set")
 
     def setAccessibilityTitle_(self, text):
         if text in _StubbornItem.refuses_spoken:
-            raise ValueError("this text cannot be set")
+            raise _StubbornItem.refuses_with or ValueError("this text cannot be set")
         objc.super(_StubbornItem, self).setAccessibilityTitle_(text)
 
 
 @pytest.fixture
 def stubborn(monkeypatch):
-    """Menu items that refuse what the test names: ``stubborn(title=..., spoken=...)``."""
-    def refuse(*, title=(), spoken=()):
+    """Menu items that refuse what the test names: ``stubborn(title=..., spoken=...)``, with ``error``."""
+    def refuse(*, title=(), spoken=(), error=None):
         monkeypatch.setattr(_StubbornItem, "refuses_title", frozenset(title))
         monkeypatch.setattr(_StubbornItem, "refuses_spoken", frozenset(spoken))
+        monkeypatch.setattr(_StubbornItem, "refuses_with", error)
         monkeypatch.setattr(rumps.rumps, "NSMenuItem", _StubbornItem)
     return refuse
 
@@ -3887,9 +3890,11 @@ def test_a_relogin_row_that_takes_no_spoken_text_loses_nothing_else(
     _give_unusable_titles(monkeypatch, no_titles)
     with caplog.at_level(logging.DEBUG, logger="claude-swap"):
         app.rebuild_menu()
-    assert ("Re-login row 1 is made again" in caplog.messages) is bool(refused_twice)  # premise: the path
+    assert ("Re-login row 1 is made again (ValueError)" in caplog.messages) is bool(refused_twice)  # premise: the path
     # Premise: row 1 did refuse its spoken text, and no other row did.
-    assert [m for m in caplog.messages if "no spoken text" in m] == ["Re-login row 1 has no spoken text of its own"]
+    assert [m for m in caplog.messages if "no spoken text" in m] == [
+        "Re-login row 1 has no spoken text of its own (ValueError)"
+    ]
     rows = [i for i in _relogin_items(app) if not i.isSeparatorItem()]
     assert [i.title() for i in rows] == [shown, "2  b@example.com\t20d 14h", "3  Wed  (c@example.com)"]
     assert _spoken_relogin_rows(app)[1:] == _SPOKEN_RELOGIN_ROWS[1:]
@@ -3986,7 +3991,7 @@ def test_a_row_that_is_off_has_no_click_on_any_path(app, running, monkeypatch, s
     with caplog.at_level(logging.DEBUG, logger="claude-swap"):
         items = running("1")
     assert [m for m in caplog.messages if "is made again" in m] == (
-        [f"Re-login row {n} is made again" for n in "123"] if path == "made again" else []
+        [f"Re-login row {n} is made again (ValueError)" for n in "123"] if path == "made again" else []
     )  # premise: the path
     rows = [i for i in items if not i.isSeparatorItem()][:-1]
     assert [i.title() for i in rows] == [*shown, "3  Wed  (c@example.com)"]
@@ -4948,3 +4953,59 @@ def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, m
     app.rebuild_menu()
     app.on_sync_tick(None)
     assert relogins == [] and notes == []
+
+
+# What the log has of an error the item meets outside a background run, whose own
+# lines are pinned in test_menubar.py: at the two reads of a click, and as its
+# submenu is drawn. Each place, and the lines it leaves with the error's name in them.
+_MET_BY_THE_ITEM = [
+    pytest.param("live_login_signed_out", ["The live login of account 2 could not be read: {}"], id="live-login"),
+    pytest.param("read_login_expires_at", ["When the sign-in of account 2 ends could not be read: {}"], id="time-first"),
+    pytest.param("relogin_titles", ["Re-login rows have no right column ({}); plain titles"], id="columns"),
+    pytest.param("title", [
+        "Re-login row 2 has no right column ({}); plain title", "Re-login row 2 is made again ({})",
+    ], id="title"),
+    pytest.param("spoken", ["Re-login row 2 has no spoken text of its own ({})"], id="spoken-text"),
+]
+
+
+@pytest.fixture
+def item_meets(app, relogins, notes, background, stubborn, monkeypatch):
+    """The item meets ``error`` at ``place``, as ``item_meets(place, error)``, and goes on as it must."""
+    def meets(place, error):
+        def fail(_what):
+            raise error
+
+        if place in ("live_login_signed_out", "read_login_expires_at"):
+            monkeypatch.setattr(app.switcher, place, fail)
+            _press_relogin(app, "2")
+            program = [*_OWN, "login"] if place == "live_login_signed_out" else [background.helper]
+            assert relogins == [("2", [*program, "2"], app.switcher.backup_dir)]  # its Terminal window
+            assert background.started == [] and app._relogin.take_error() is None and notes == []
+            return
+        if place == "relogin_titles":
+            monkeypatch.setattr(pv, place, fail)
+        else:
+            stubborn(**{place: {"title": "2", "spoken": _SPOKEN_RELOGIN_ROWS[1:2]}[place]}, error=error)
+        app.rebuild_menu()
+        assert [i.title()[:1] for i in _relogin_items(app)] == ["1", "", "2", "3"]
+        assert _root_titles(app)[-1] == "Quit"
+
+    return meets
+
+
+@pytest.mark.parametrize("place, lines", _MET_BY_THE_ITEM)
+@pytest.mark.parametrize("error, name", [
+    pytest.param(lambda said: FileNotFoundError(2, said, said), "FileNotFoundError", id="of-a-trusted-module"),
+    pytest.param(_named_after, "Exception", id="named-after-a-secret"),
+    pytest.param(lambda said: _nameless("__name__", said), "Exception", id="whose-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__qualname__", said), "Exception", id="whose-full-name-cannot-be-read"),
+])
+def test_a_line_of_the_relogin_item_names_an_error_by_the_logs_own_rule(item_meets, caplog, place, lines, error, name):
+    for logger in (None, "claude-swap"):
+        caplog.set_level(1, logger=logger)
+    secret = _secret()
+    item_meets(place, error(secret))
+    assert _told_of(caplog, secret) == []
+    starts = ("The live login", "When the sign-in", "Re-login row")
+    assert [m for m in caplog.messages if m.startswith(starts)] == [line.format(name) for line in lines]

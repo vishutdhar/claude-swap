@@ -20,6 +20,7 @@ import logging
 import operator
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import signal
@@ -3070,7 +3071,7 @@ def test_the_store_says_how_a_background_run_ended(caplog, held, before, after, 
     assert asked == (["2"] if held else [])  # a slot that is not the account's says nothing of it
     said = [(r.levelname, r.getMessage()) for r in caplog.records]
     if reason == "NOT_STARTED":
-        assert said == [("WARNING", "The re-login helper of account 2 could not be started: Exec format error")]
+        assert said == [("WARNING", "The re-login helper of account 2 could not be started: OSError (errno 8)")]
     else:
         assert said == [("INFO", f"The re-login helper of account 2 ended with status {status}")]
 
@@ -3354,7 +3355,8 @@ def test_a_real_start_that_fails_is_a_helper_that_could_not_be_started(helper_ru
     runs.start(_ROW, [f"{tmp_path}{os.sep}{path}", "2"], None)
     assert helper_runs.end_of(runs) == _did_not_finish("NOT_STARTED")
     (line,) = caplog.messages
-    assert line.startswith("The re-login helper of account 2 could not be started: ")
+    # The class of the error, and its number when it has one: which they are is the system's.
+    assert re.fullmatch(r"The re-login helper of account 2 could not be started: \w+Error( \(errno \d+\))?", line)
 
 
 needs_sessions = pytest.mark.skipif(not _SESSIONS, reason="needs sessions, process groups and a terminate signal")
@@ -4287,6 +4289,90 @@ def test_notify_holds_no_call_that_writes_a_line_and_its_helpers_for_one_are_gon
         for name in ("_debug_notice", "_error_name")
         if name in path.read_text(encoding="utf-8")
     ] == []
+
+
+# --- the helper in the background: what the log has of an error ------------------------
+#
+# An error can say anything: in its own words, as its ``strerror``, as its number,
+# and as the name of a class built at run time. Nothing it says reaches the log.
+
+@pytest.fixture
+def relogin_log(caplog):
+    """``caplog`` with every record of the run in it: of any logger, at any level."""
+    for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
+        caplog.set_level(1, logger=logger)
+    return caplog
+
+
+def _nameless(part, said):
+    """An error whose class raises, with ``said``, when the module asks it for ``part`` of its name.
+
+    Only when the module does: pytest reads the name as well to report a test
+    that failed, and an error there ends the whole run.
+    """
+    class Meta(type):
+        def __getattribute__(cls, name):
+            if name == part and sys._getframe(1).f_globals is vars(menubar):
+                raise RuntimeError(said)
+            return super().__getattribute__(name)
+
+    class Nameless(Exception, metaclass=Meta):
+        pass
+
+    return Nameless()
+
+
+def _told_of(caplog, secret):
+    """What the log has of ``secret``, of its start or its end alone too: in a line, in a
+    traceback, or in an argument that the line does not show."""
+    said = [caplog.text] + [f"{r.getMessage()} {r.args!r}" for r in caplog.records]
+    return [line for line in said if secret[:8] in line or secret[-12:] in line]
+
+
+# Where a run can meet an error, the reason its end then has, and the start of the log's line.
+_MET_BY_A_RUN = [
+    pytest.param("start_thread", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="thread"),
+    pytest.param("start_process", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="start"),
+    pytest.param("signal_process", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="signal"),
+    pytest.param("held", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="roster"),
+    pytest.param("ends_at", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="login"),
+]
+
+
+def _end_of_a_run_that_meets(error, place):
+    """The end of a whole run of account 2, with ``error`` raised at ``place``."""
+    def meet(*_args, **_kwargs):
+        raise error
+
+    runs, threads = _run_with(_Child(None if place == "signal_process" else 0), **{place: meet})
+    return _over(runs, threads, stopped=place == "signal_process")
+
+
+@pytest.mark.parametrize("place, reason, line", _MET_BY_A_RUN)
+@pytest.mark.parametrize("error, name, number", [
+    # One of a trusted module is named, and where a start failed its number stands beside the name.
+    pytest.param(lambda said: FileNotFoundError(2, said, said), "FileNotFoundError", "errno 2", id="not-there"),
+    pytest.param(lambda said: PermissionError(13, said, said), "PermissionError", "errno 13", id="not-allowed"),
+    pytest.param(lambda said: OSError(8, said), "OSError", "errno 8", id="no-program"),
+    pytest.param(lambda said: ClaudeSwitchError(said), "ClaudeSwitchError", None, id="one-of-the-tools-own"),
+    # Only a plain whole number is a number, and only one that can be written out.
+    pytest.param(lambda said: OSError(said, said), "OSError", None, id="a-text-as-its-number"),
+    pytest.param(lambda said: PermissionError(True, said), "PermissionError", None, id="true-as-its-number"),
+    pytest.param(lambda said: OSError(10 ** 5000, said), "OSError", None, id="a-number-too-long-to-write"),
+    # Any other class has no name here, whatever it claims, and one that cannot be asked for it stops nothing.
+    pytest.param(lambda said: _named_after(said), "Exception", None, id="named-after-a-secret"),
+    pytest.param(lambda said: _nameless("__name__", said), "Exception", None, id="whose-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__qualname__", said), "Exception", None, id="whose-full-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__module__", said), "Exception", None, id="whose-module-cannot-be-read"),
+])
+def test_a_line_of_a_background_run_names_an_error_by_the_logs_own_rule(
+    relogin_log, place, reason, line, error, name, number
+):
+    secret = _secret()
+    assert _end_of_a_run_that_meets(error(secret), place) == _did_not_finish(reason)  # it has its end all the same
+    assert _told_of(relogin_log, secret) == []
+    named = f"{name} ({number})" if number and reason == "NOT_STARTED" else name
+    assert [m for m in relogin_log.messages if m.startswith(line)] == [line + named]
 
 
 # --- snapshot worker logging --------------------------------------------------------
