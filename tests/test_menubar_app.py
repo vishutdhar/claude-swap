@@ -4492,8 +4492,8 @@ _CLICK_AGAIN = "Click the account again to do it in a Terminal window."
     ("status 0", ""), ("status 3", ""), ("a stop", "It was stopped. "),
     ("the limit", "It took longer than 30 minutes. "), ("no start", "The helper could not be started. "),
 ])
-def test_a_sign_in_that_did_not_finish_is_told_with_its_reason(
-    app, notes, background, refreshes, monkeypatch, how, reason
+def test_a_sign_in_that_did_not_finish_is_told_with_its_reason_and_the_next_click_opens_the_window(
+    app, relogins, notes, background, refreshes, monkeypatch, how, reason
 ):
     runs, generation = app._relogin_background, app._snapshot_gen
     if how == "the limit":
@@ -4514,6 +4514,10 @@ def test_a_sign_in_that_did_not_finish_is_told_with_its_reason(
     ]
     assert refreshes == [] and app.switcher.login_cache_drops == 0  # nothing new to read
     assert app._snapshot_gen == generation
+    assert relogins == []
+    _press_relogin(app, "1")
+    assert relogins == [("1", [background.helper, "1"], app.switcher.backup_dir)]
+    assert runs.running is None
 
 
 def test_an_account_that_moved_while_it_ran_is_told_by_its_number_and_not_marked(
