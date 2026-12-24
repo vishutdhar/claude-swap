@@ -1,0 +1,172 @@
+# Specification: an account's re-login runs in the background
+
+Written 2026-12-24. Branch `feat/menubar-relogin-background`, on top of `fix/menubar-notices-show` (the notices that show; `tasks/spec-notices-that-show.md`).
+
+The owner's words, after his first click on "Re-login account" had opened a Terminal window in which his helper renewed an account with no typing: "but the terminal should not really open (the terminal stuff should happen in the background) i think, don't you agree?", and then "build it".
+
+## 1. Goal
+
+A click on an account's row signs it in again with no Terminal window: the helper runs in the background, the browser window of the sign-in opens, and a notice says how it ended. The Terminal window stays for the cases that need typing, and as the way back when a background sign-in does not finish.
+
+Nothing else changes: the rows and their order, the tool's own command and its Terminal window, the dashboard, and what the tool does when nobody clicks.
+
+## 2. What is there today (read in the source at a76c054; notes with file and line are outside the repository)
+
+1. A click on a row checks the roster, chooses the program (`relogin_command`: the helper named by `relogin_helper` when it is usable and the read at the click answers "no"; else the tool's own `cswap login N`) and opens a Terminal window through the launcher (specification `tasks/spec-relogin-from-menu.md`, 3.3 and 3.4).
+2. The launcher has one flag for a start that is in flight. It is made for a start that takes a moment, not for a run that takes minutes.
+3. The tool's own command prints a link and takes a pasted code: it needs a terminal.
+4. A helper may need none. The owner's does not: it opens the browser itself, the sign-in ends through the browser's own answer, and its input is used only for a code the page may show in place of that answer. It refuses a second run of itself, for any account, but only after it has waited for locks of its own, which can take minutes. Its longest good run is about 23 minutes. It ends cleanly on the terminate signal within about 10 seconds; a kill leaves work of its own half done.
+5. A helper's exit status does not say enough: a helper can end with 0 and have saved nothing, and can be interrupted after its sign-in already stands. Its output can name an account's address and holds the link of the sign-in.
+6. The time a sign-in has left comes from the account's stored login. The app keeps stored logins of accounts that are not in use in a cache of its own for up to a minute, so a login another program wrote shows late unless that cache is dropped.
+7. The app's background work comes back to the main thread through the sync tick. The menu is not rebuilt while it is open. Quitting waits for renames and pauses and for nothing else; what is left in the app's process group ends with it.
+
+## 3. Behaviour
+
+### 3.1 Where a click runs
+
+After the roster check of the earlier specification (its 3.3 item 4), for the clicked account, in this order:
+
+1. A background sign-in is running, for any account: the click is dropped, with no notice. The rows are greyed while one runs (3.5), so this is for a click that was already on its way.
+2. The program is the tool's own command (chosen exactly as before this change: no helper is set, the helper is not usable, or the read at the click does not answer "no"): a Terminal window, as before this change.
+3. The program is the helper, and the account's last background sign-in did not finish (3.7): the helper in a Terminal window, as before this change. The mark of 3.7 is taken off when the window's start succeeded.
+4. Otherwise: the helper in the background (3.2).
+
+### 3.2 A background sign-in
+
+1. The helper is started as `<helper> N`, on a worker thread, with:
+   - no terminal, and nothing on its standard input (the null device);
+   - its output and its errors thrown away (the null device). They can name an account and hold the sign-in's link, so the app keeps, logs and shows none of it;
+   - a session of its own, so that it is no part of the app's process group and does not end with the app;
+   - the app's own environment and working directory. A working directory that is gone refuses the start, as it does for the Terminal window.
+2. One runs at a time, for the whole app. The helper is one program for every account, and a second one would be refused by it minutes later.
+3. Right before the start the worker reads when the account's sign-in ends (the time the rows count from), from the store and past the app's own cache. That is the "before" of 3.4.
+4. The run has a limit of 30 minutes. A sign-in in a browser takes a minute; a helper may first wait for locks of its own.
+5. The worker waits for the helper itself to end. It reads nothing from it.
+
+### 3.3 Ending one early
+
+The person can end a running sign-in with the row "Stop signing in" (3.5). The limit of 3.2 ends it the same way:
+
+1. the terminate signal goes to the helper, so that it can end its own work in its own order;
+2. the worker waits up to 20 seconds for it to end;
+3. if it has not ended, the kill signal goes to the helper's process group.
+
+A second "Stop signing in" while the first is at work does nothing.
+
+### 3.4 How it ended
+
+When the helper has ended (by itself, by 3.3, or because it could not be started), the worker decides, in this order:
+
+1. The account is no longer in the roster under the number, address and organisation of the click: **the account moved**.
+2. The store, read past the app's own cache, says when the account's sign-in ends ("after"), and "before" was not known or "after" is later than "before": **signed in again**. This holds whatever the helper's exit status was, and also after 3.3: a sign-in the person had just approved stands.
+3. Otherwise: **did not finish**, with one reason: it was stopped by the person; it ran out of time; the helper could not be started; or none of these.
+
+The helper's exit status is written to the log at the info level, with the account's number and with nothing of the helper's output. It decides nothing.
+
+### 3.5 The submenu while one runs
+
+Idle, as before this change:
+
+    1  Mon               needed
+    ───────────────────────────
+    2  Wed              19d 16h
+    4  Fri              21d 11h
+    3  Thu              27d 22h
+
+While Mon's sign-in runs:
+
+    1  Mon          signing in…        every account row is greyed
+    ───────────────────────────
+    2  Wed              19d 16h
+    4  Fri              21d 11h
+    3  Thu              27d 22h
+    ───────────────────────────
+    Stop signing in                    the one row that can be clicked
+
+1. The account that is being signed in keeps its place. Rows do not move while one runs.
+2. Its right column reads `signing in…` in place of its time, with the system's own ellipsis character, as "Open dashboard…" has it. It stands on the right edge all the times share. The stop that makes that edge is counted for the widest right text, as it is today.
+3. Every account row is greyed while one runs, and none can be clicked: one state for all the rows, in the system's own colour for a menu item that is off, the account and the right column alike.
+4. One row is added at the bottom, after a divider of its own: `Stop signing in`. It starts at the rows' left edge, has no right column and is a plain menu item. After it was clicked it is greyed until the sign-in has ended.
+5. Spoken text: the running row says "<account>, signing in"; the other rows keep theirs.
+6. The submenu is drawn with the menu, so the state shows the next time the menu is opened after the click, and goes the first time it is rebuilt after the sign-in ended. Nothing is redrawn while the menu is open, as today.
+
+### 3.6 What the person is told
+
+One notice when the sign-in has ended, through `notify` (the notices that show), on the sync tick. The account is named as the rows name it, `account_identity` with "Show names only" as it is set, on one line.
+
+1. **Signed in again**: subtitle `<account> is signed in again`; message `The sign-in lasts <time>. You can close its browser window.` The time is `oauth.format_countdown` of "after", the rows' own form.
+2. **Did not finish**: subtitle `The sign-in of <account> did not finish`; message, by the reason of 3.4: `It was stopped.`, `It took longer than 30 minutes.`, `The helper could not be started.` or nothing, each followed by `Click the account again to do it in a Terminal window.`
+3. **The account moved**: subtitle `The sign-in of account <N> did not finish`; message `The account was removed or moved while it ran.`
+
+No notice when the sign-in starts: the browser window that opens is the sign.
+
+### 3.7 After it ended
+
+1. **Signed in again**: the app drops its cache of stored logins and asks for a refresh at once, so the panel and the rows show the new time. A mark the account had (item 2) is taken off.
+2. **Did not finish**: the account is marked. Its next click, when the program is the helper, opens the Terminal window (3.1 step 3), where the helper can take a pasted code and shows its own words. The mark lives in the app's memory and is gone when the app starts again.
+3. **The account moved**: nothing is marked.
+4. The rows can be clicked again at the first rebuild after the tick that told the result.
+
+### 3.8 Quitting, and starting again
+
+1. Quitting does not wait for a running sign-in and does not end it. The helper has a session of its own and goes on; the store has its result, and no notice tells it.
+2. An app that starts while a helper of an earlier app still runs does not know of it. A click then starts the helper again, and a helper that refuses a second run of itself makes that sign-in end as "did not finish".
+
+### 3.9 The helper, as the documents say it
+
+`relogin_helper` names a program that renews one account when called as `<program> N`. The menu runs it with no terminal: nothing to read on its input, and its output thrown away. It must do its work through the browser. When a sign-in does not finish that way, the next click on that account opens the helper in a Terminal window. The menu does not go by the helper's exit status: it reads from the store whether the account's sign-in now lasts longer.
+
+## 4. Rules for the change
+
+1. The Terminal path is unchanged: the launcher, its script for either job, the sweep. The dashboard's script and the re-login's script are byte for byte what they are.
+2. Nothing of a helper's output is kept, logged or shown.
+3. No notice and no log line of this change holds an address beyond what `account_identity` gives under "Show names only"; a log line names an account by its number.
+4. The menu writes no login and signs nobody in. Every write is the helper's.
+5. Nothing the tool does without a click changes: no new timer, no new read, no notice without a click. The worker of a run and the tick that tells its result are the click's own.
+6. Each decision of this change is an ordered list with exact answers (3.1, 3.4), and its tests pin each answer exactly (`tasks/lessons.md`, 2026-12-23).
+7. A fix outside this change's own code is a change of its own (`tasks/lessons.md`, 2026-12-23).
+8. Text the fork writes carries no em dash and no emoji. Synthetic fixtures only.
+9. Tests first, each shown RED before its code. Pure parts (where a click runs, how a run ended, the rows, the texts of the notices) are tested where they hold on Linux, Windows and macOS. What needs a child process is tested where the system can give a process a session of its own and a terminate signal, with the condition on the assertion that needs it. What needs AppKit goes in the macOS-only app tests.
+10. Symmetry is the measure of the submenu: one left edge, one right edge of the right column, equal row heights. The picture of each state is looked at, light and dark, before it is shown.
+
+## 5. Tests the change owes
+
+1. Where a click runs (3.1): each of the four steps, in order; a click while one runs is dropped with no notice; the tool's own command opens the Terminal window with a mark or without one; the mark sends the helper to the Terminal window once and is taken off when the start succeeded, and stays when the start failed.
+2. The start (3.2): the helper's arguments; nothing on its input; its output and errors on the null device; a session of its own; the app's environment; a working directory that is gone refuses the start with no process started.
+3. One at a time: a second start while one runs starts no process.
+4. "Before" and "after" are read past the app's cache: with a cached login that is older than the stored one, the stored one is what is compared.
+5. Ending early (3.3): the terminate signal goes to the helper alone; a helper that ends on it within the wait gets no kill; one that does not gets the kill on its group after the wait; a second stop does nothing.
+6. The limit ends a run the same way, and gives its own reason.
+7. How it ended (3.4), each row exactly: the account moved; "after" later than "before"; "before" unknown and "after" known; "after" equal to "before"; "after" unknown; and each of those with exit status 0, with another status, after a stop and after the limit. A helper that could not be started.
+8. The exit status is logged with the account's number; nothing of the output is.
+9. The rows (3.5): the running row keeps its place and reads `signing in…`; every account row is off; the row "Stop signing in" is there only while one runs, after a divider of its own, and is off after its click; the spoken texts; one right edge with the longer right text.
+10. The notices (3.6): the exact subtitle and message of each outcome and each reason; the account named with "Show names only" on and off; one notice for one run; none at the start.
+11. After it ended (3.7): the cache is dropped and a refresh is asked for after "signed in again", and not after the others; the mark is set, used once and taken off as 3.1 and 3.7 say.
+12. Quit while one runs: the app does not wait, and the helper is not signalled.
+13. The Terminal path: the script of either job is byte for byte what it was; the launcher's tests pass unchanged.
+14. A picture for a look before any install: the guarded capture script draws the submenu while one runs, light and dark, from the same row builder the menu uses.
+
+## 6. Review
+
+Tier C: it starts a sign-in and runs a program named by a setting. Round 1 and the last round read the whole change. Stop rule: four quiet rounds in a row. The pull request is a draft from the first push.
+
+## 7. Install on the owner's Mac (needs the owner's word, after he has seen the pictures)
+
+1. As the last install: stop the menu bar job, install the build from the fork's `main` checkout between two ticks of the rotation job, start the job. `relogin_helper` is already set.
+2. Proof: a click on an account opens the browser window of the sign-in and no Terminal window; the submenu shows the running state; after the owner's sign-in a banner says "signed in again" and the row shows the new time; "Stop signing in" ends a run and the next click on that account opens the Terminal window; the rotation job's ticks stay at exit 0 or 2; one installed copy.
+
+## 8. Out of scope
+
+1. A box in the app to paste a code.
+2. A button on a notice, or a click on one.
+3. Closing the browser window of the sign-in.
+4. Holding back a switch of accounts while a sign-in runs (as with the Terminal window today).
+5. Telling the result of a sign-in that ended after the app was quit.
+6. A background run of the tool's own command.
+
+## 9. Limits known at the start
+
+1. When the page of the sign-in shows a code, the background sign-in cannot take it. The helper then waits out its own time unless the person chooses "Stop signing in"; the next click opens the Terminal window, which can take the code.
+2. The state of a run shows when the menu is next opened; a menu that is open when a run starts or ends keeps what it showed.
+3. A helper that is killed (3.3 step 3) can leave its own work half done; a helper that ends on the terminate signal does not.
+4. A switch of the account in use while a sign-in runs is the helper's to deal with, as it is in the Terminal window.
