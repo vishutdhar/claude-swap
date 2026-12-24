@@ -2035,7 +2035,7 @@ def notice_script(title: str, subtitle: str, message: str) -> str:
 
 
 def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
-    """Post one notice; raises no error (what ends the process passes through).
+    """Post one notice; raises no error (what is no ``Exception`` passes through).
 
     Through the system's script runner, or through the library when that did
     not post. The caller waits for the runner (a call took 0.15 seconds), so
