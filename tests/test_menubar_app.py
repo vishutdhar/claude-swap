@@ -4942,6 +4942,7 @@ def test_nothing_about_a_relogin_happens_without_a_click(app, relogins, notes, m
     # Drawing the submenu and the ticks read no roster, judge no helper and say nothing.
     monkeypatch.setattr(app.switcher, "_get_sequence_data", lambda: pytest.fail("the roster was read"))
     monkeypatch.setattr(app.switcher, "live_login_signed_out", lambda _num: pytest.fail("the live login was read"))
+    monkeypatch.setattr(app.switcher, "read_login_expires_at", lambda _num: pytest.fail("a login was read"))
     monkeypatch.setattr(menubar, "relogin_helper_problem", lambda _path: pytest.fail("the helper was judged"))
     app.settings.relogin_helper = str(tmp_path / "missing")
     app.rebuild_menu()

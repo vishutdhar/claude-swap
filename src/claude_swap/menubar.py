@@ -139,7 +139,7 @@ class MenuBarSettings:
     external_rotation_label: str = ""  # the daemon's launchd label; empty is none
     external_rotation_summary: str = ""  # what it does, for the Settings menu (display only)
     # A program that renews one account when called as ``<program> N``: an
-    # absolute path (``relogin_command``). Empty runs ``cswap login N``.
+    # absolute path (``relogin_choice``). Empty runs ``cswap login N``.
     relogin_helper: str = ""
 
     @classmethod
@@ -1436,7 +1436,7 @@ def relogin_rows(
     agree. The two kinds ``cswap login`` refuses are left out: an API key, and
     an account added from a token that has only a placeholder address. So is a
     slot of a roster edited by hand whose number is not in the form the tool
-    writes (``_is_slot_number``, ``relogin_command``).
+    writes (``_is_slot_number``, ``relogin_choice``).
     A stored name is shown on one line, whatever it holds.
 
     ``signing_in`` is the row that was clicked while its account is being
@@ -1486,7 +1486,7 @@ def relogin_rows(
 #
 # A menu can only show rows of text; the Textual dashboard (``cswap watch``)
 # already draws the usage bars, so the menu bar opens it in a Terminal window
-# rather than re-implementing it. A re-login needs a terminal too: it is a
+# rather than re-implementing it. ``cswap login`` needs a terminal too: it is a
 # prompt. The menu bar writes a small launcher script under the backup
 # directory and asks Terminal to open that file: no command line passes
 # through the login shell's quoting, and ``open`` needs no Automation
@@ -1679,9 +1679,9 @@ def relogin_route(
        link and takes a pasted code.
     3. The account is ``marked``, its last background sign-in did not finish:
        the helper in a Terminal window, where it can take a code as well.
-    4. ``read_before`` answers no: when the account's sign-in ends could not
-       be read, and with nothing to compare its end with the helper does not
-       run out of sight. In a Terminal window it says itself how it went.
+    4. ``read_before`` answers no, the time the account's sign-in ends could
+       not be read: the helper in a Terminal window, where it says itself how
+       it went. Out of sight nobody could tell, with nothing to compare.
     5. The helper in the background.
 
     ``read_before`` makes the read and says whether it succeeded. It asks the
