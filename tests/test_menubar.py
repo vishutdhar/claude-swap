@@ -4375,6 +4375,41 @@ def test_a_line_of_a_background_run_names_an_error_by_the_logs_own_rule(
     assert [m for m in relogin_log.messages if m.startswith(line)] == [line + named]
 
 
+class _WordedInteger(int):
+    """An integer of a class of its own, which decides what is printed for it."""
+
+    def __str__(self):
+        return "unsent@example.com"
+
+    __repr__ = __str__
+
+
+@pytest.mark.parametrize("status, said", [
+    (0, "status 0"), (3, "status 3"), (-15, "status -15"),
+    # A process gives a plain whole number or nothing. Anything else is no status, and what it is stays out of the log.
+    pytest.param("unsent@example.com", "no status", id="a-text"),
+    pytest.param("0", "no status", id="zero-as-a-text"),
+    pytest.param(0.0, "no status", id="zero-as-a-float"),
+    pytest.param(False, "no status", id="false"),
+    pytest.param(True, "no status", id="true"),
+    pytest.param(_Status.POSTED, "no status", id="zero-of-an-enumeration"),
+    pytest.param(_WordedInteger(0), "no status", id="zero-of-another-kind-of-integer"),
+])
+def test_only_a_plain_whole_number_is_the_status_of_a_helper(relogin_log, status, said):
+    runs, threads = _run_with(_Child(status))
+    assert _over(runs, threads) == _did_not_finish("ENDED")
+    assert _told_of(relogin_log, "unsent@example.com") == []
+    line = "The re-login helper of account 2 ended with "
+    assert [m for m in relogin_log.messages if m.startswith(line)] == [line + said]
+
+
+def test_a_helper_that_outlives_the_kill_signal_has_no_status(caplog):
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    runs, threads = _run_with(_Child(ends_on=()))
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
+
+
 # --- snapshot worker logging --------------------------------------------------------
 #
 # The worker keeps the last good snapshot when a read fails, so a failing or

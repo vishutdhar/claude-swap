@@ -2391,7 +2391,10 @@ class BackgroundRelogin:
             self._end_early(proc)
             break
         # The status alone. It decides nothing, and the helper's output is not kept.
-        self._logger.info("The re-login helper of account %s ended with status %s", row.num, proc.returncode)
+        # Only a plain whole number is one; None is that of a helper no signal has ended.
+        status = proc.returncode
+        said = f"status {status}" if type(status) is int else "no status"
+        self._logger.info("The re-login helper of account %s ended with %s", row.num, said)
         return run
 
     def _end_early(self, proc: subprocess.Popen) -> None:
