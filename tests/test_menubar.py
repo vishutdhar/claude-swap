@@ -2699,14 +2699,26 @@ def failing_library(monkeypatch):
     return asked
 
 
+def _from_notify(record):
+    """Whether ``notify`` wrote this record: told by where it was written, not by its words.
+
+    These tests call nothing else that writes a line in the module, and
+    ``notify`` stays on its caller's thread. A line of another module is not
+    its own (``spawn`` has one, written once in a process, in whichever test
+    first makes it fall back to a fork), nor one of an app that another test
+    left running on a thread.
+    """
+    return record.module == "menubar" and record.thread == threading.get_ident()
+
+
 @pytest.fixture
 def failing_log(caplog):
-    """The lines about a notice the tool's log was given; it raises at each."""
+    """The lines ``notify`` gave the tool's log; it raises at each."""
     asked = []
 
     class Failing(logging.Handler):
         def emit(self, record):
-            if "notice" in record.getMessage():  # the logger is shared: no other line is touched
+            if _from_notify(record):  # the logger is shared: no other line is touched
                 asked.append(record.getMessage())
                 raise OSError(errno.ENOSPC, "No space left on device")
 
@@ -2726,19 +2738,26 @@ def notice_log(caplog):
 
 
 def _notice_lines(caplog):
-    """What was logged about a notice: debug lines alone, with no text of it and no traceback.
+    """Every line ``notify`` wrote: debug lines alone, with no text of the notice and no traceback.
 
     No text of it is in any other record either, not even in an argument that
     its line does not show.
-
-    Told by their words: ``spawn`` has a line of its own, which it writes once
-    in a process, in whichever test first makes it fall back to a fork.
     """
     said = [caplog.text] + [f"{r.getMessage()} {r.args!r}" for r in caplog.records]
     assert [(mark, line) for line in said for mark in _MARKS if mark in line] == []
-    lines = [r for r in caplog.records if "notice" in r.getMessage()]
+    lines = [r for r in caplog.records if _from_notify(r)]
     assert all(r.levelno == logging.DEBUG and not r.exc_info for r in lines)
     return [r.getMessage() for r in lines]
+
+
+def _no_runner(reason):
+    """The whole line after a runner that did not post: nothing rides on it beside the reason."""
+    return f"notice not confirmed by the script runner ({reason}); trying the library"
+
+
+def _no_library(reason):
+    """The same after a library that failed as well."""
+    return f"notice not posted by the library either ({reason})"
 
 
 def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, notice_log):
@@ -2864,8 +2883,7 @@ _NOT_POSTED = [
 def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, notice_log, run, reason):
     menubar.notify(*_NOTICE, run=_noted(run, library))
     assert library == ["runner", _NOTICE]
-    (line,) = _notice_lines(notice_log)
-    assert f"({reason})" in line
+    assert _notice_lines(notice_log) == [_no_runner(reason)]
 
 
 @pytest.mark.parametrize("none", [None, ""])
@@ -2874,16 +2892,14 @@ def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(li
     started = []
     menubar.notify(*_NOTICE, run=lambda *a, **kw: started.append(a) or _Proc(0))
     assert started == [] and library == [_NOTICE]
-    (line,) = _notice_lines(notice_log)
-    assert "(none is named)" in line
+    assert _notice_lines(notice_log) == [_no_runner("none is named")]
 
 
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
 def test_a_notice_nothing_can_post_raises_nothing(failing_library, notice_log, run, reason):
     menubar.notify(*_NOTICE, run=_noted(run, failing_library))
     assert failing_library == ["runner", _NOTICE]
-    first, second = _notice_lines(notice_log)
-    assert f"({reason})" in first and "(ValueError)" in second
+    assert _notice_lines(notice_log) == [_no_runner(reason), _no_library("ValueError")]
 
 
 @pytest.mark.parametrize("error, name", [
@@ -2902,20 +2918,19 @@ def test_an_error_of_the_library_is_named_by_the_logs_own_rule(monkeypatch, noti
     monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
     assert asked == ["runner", _NOTICE]
-    _first, second = _notice_lines(notice_log)
-    assert f"({name})" in second
+    assert _notice_lines(notice_log) == [_no_runner("status 1"), _no_library(name)]
 
 
 def test_a_log_that_cannot_be_written_keeps_no_notice_from_the_library(library, failing_log):
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
     assert library == ["runner", _NOTICE]
-    assert len(failing_log) == 1  # the line was tried, and raised
+    assert failing_log == [_no_runner("status 1")]  # the line was tried, and raised
 
 
 def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(failing_library, failing_log):
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), failing_library))
     assert failing_library == ["runner", _NOTICE]
-    assert len(failing_log) == 2
+    assert failing_log == [_no_runner("status 1"), _no_library("ValueError")]
 
 
 def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, notice_log):
@@ -2923,7 +2938,7 @@ def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, noti
     asked = []
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
     assert asked == ["runner"]
-    assert len(_notice_lines(notice_log)) == 2
+    assert _notice_lines(notice_log) == [_no_runner("status 1"), _no_library("ModuleNotFoundError")]
 
 
 def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
