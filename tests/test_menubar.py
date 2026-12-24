@@ -3976,33 +3976,34 @@ def test_the_end_of_a_test_gives_a_run_the_long_bound_to_end_its_helper(tmp_path
 def test_a_test_whose_thread_does_not_end_fails_and_leaves_the_helper_to_that_thread(tmp_path, raised):
     # The thread is held right before it signals its helper by the number. Were
     # the helper waited for beside it, the number could be another process's
-    # when the signal goes. The helper is a stand-in that notes what is called
-    # on it, and by which thread; it never ends.
-    calls, release = [], threading.Event()
+    # when the signal goes. The helper is a stand-in that notes whatever is asked
+    # of it, a call or a plain look, and by which thread; it never ends.
+    asked, waits, release = [], [], threading.Event()
 
-    def noted(name):
-        return lambda *_args, **how: calls.append((threading.get_ident(), name, how))
+    class Helper:
+        def __getattr__(self, name):
+            asked.append((threading.get_ident(), name))
+            has = {"pid": 4242, "returncode": None, "wait": lambda timeout: waits.append(timeout)}
+            return has.get(name, lambda *_args: None)
 
-    names = ("poll", "wait", "kill", "terminate", "send_signal")
-    helper = SimpleNamespace(pid=4242, returncode=None, **{name: noted(name) for name in names})
     try:
         with pytest.raises(AssertionError, match="a thread of the test is still alive") as told:
             with _real_runs(tmp_path / "my tools", patience=0.1) as helper_runs:
                 runs, _path = helper_runs.make(
-                    "", start_process=lambda _argv: helper, signal_process=lambda _pid, *, kill: release.wait()
+                    "", start_process=lambda _argv: Helper(), signal_process=lambda _pid, *, kill: release.wait()
                 )
                 runs.start(_ROW, [_HELPER, "2"], None)
-                assert _until(lambda: calls), "the thread has no helper"
+                assert _until(lambda: asked), "the thread has no helper"
                 if raised:
                     raise RuntimeError("the test failed")
         # The body came to its end: what it raised stands behind what was told.
         assert repr(told.value.__context__) == ("RuntimeError('the test failed')" if raised else "None")
-        assert {thread for thread, _name, _how in calls} == {helper_runs.threads[0].ident}
+        assert {thread for thread, _name in asked} == {helper_runs.threads[0].ident}
     finally:
         release.set()
         helper_runs.threads[0].join(timeout=30)
     assert not helper_runs.threads[0].is_alive()
-    assert calls[-1][1:] == ("wait", {"timeout": 0.1})  # a run waits here as long as everything else does
+    assert waits == [0.1]  # a run waits here as long as everything else does
 
 
 @pytest.fixture
