@@ -3606,8 +3606,9 @@ def _real_runs(folder: Path, *, patience=30):
     The helper's file names ``python`` as its interpreter. ``start(argv)``
     starts a process of the test's own and ``menu_bar(helper)`` a stand-in menu
     bar. ``procs`` holds what was started and ``threads`` the workers of the
-    runs; ``notes(name)`` waits for what a stand-in wrote, and ``ended(name)``
-    for the end of the one that holds a lock.
+    runs; ``notes(name)`` waits for what a stand-in wrote, ``status()`` for the
+    exit status of the one helper, whether its run has given it up or not, and
+    ``ended(name)`` for the end of the one that holds a lock.
 
     However the test ends, no process and no thread of it is left, and every
     process it started was waited for. Where that cannot be had, and where a
@@ -3666,6 +3667,13 @@ def _real_runs(folder: Path, *, patience=30):
         assert _until(lambda: done.append(runs.take()) or done[-1] is not None), "the run has no end"
         return done[-1].end
 
+    def status():
+        # One thread at a time waits for a process: the run's own until it is over, and then this one.
+        (worker,), (proc,) = threads, procs
+        worker.join(timeout=30)
+        assert not worker.is_alive(), "the run has not come to its end"
+        return proc.wait(timeout=30)
+
     def ended(name):
         assert (folder / name).exists(), f"no stand-in ever held {name!r}"
         return _until(lambda: _holder_has_ended(folder / name))
@@ -3674,7 +3682,7 @@ def _real_runs(folder: Path, *, patience=30):
     try:
         yield SimpleNamespace(
             make=make, start=start, menu_bar=menu_bar, folder=folder, procs=procs, threads=threads,
-            notes=notes, end_of=end_of, ended=ended,
+            notes=notes, end_of=end_of, status=status, ended=ended,
         )
     finally:
         (folder / "the-test-is-over").touch()
@@ -3995,8 +4003,37 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
     assert helper_runs.end_of(runs) == _did_not_finish("STOPPED" if early == "a stop" else "TIMED_OUT")
     ((first, asked), (second, killed)) = sent
     assert (first, second) == (False, True) and killed - asked >= 0.4
-    (proc,) = helper_runs.procs
-    assert proc.returncode == -signal.SIGKILL
+    # The run waits as short for what comes of the kill, and may have given the helper up by now.
+    assert helper_runs.status() == -signal.SIGKILL
+    assert helper_runs.ended("child.lock")
+
+
+@needs_sessions
+def test_a_helper_whose_end_comes_after_the_run_gave_it_up_has_its_status_and_its_child_ends(helper_runs, caplog):
+    # What a machine that is busy makes of the test above: the kill signal has
+    # done nothing yet when the run's second wait is over. Here it is sent only
+    # then, by the run's own thread, which has read the status by the time it
+    # asks the store.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    held_back = []
+
+    def signal_process(pid, *, kill):
+        if kill:
+            held_back.append(pid)
+        else:
+            menubar.signal_relogin_helper(pid, kill=False)
+
+    def look(row):
+        menubar.signal_relogin_helper(held_back.pop(), kill=True)
+        return _nothing_new(row)
+
+    runs, helper = helper_runs.make(_IGNORES_TERMINATE, signal_process=signal_process, look=look, stop_wait=0.1)
+    runs.start(_ROW, [helper, "2"], None)
+    helper_runs.notes("ready")
+    runs.stop()
+    assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
+    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]  # premise: it was given up
+    assert helper_runs.status() == -signal.SIGKILL
     assert helper_runs.ended("child.lock")
 
 
