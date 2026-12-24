@@ -2659,7 +2659,7 @@ def test_adapt_snapshot_records_each_accounts_organization():
     ("one\x00two", '"one two"'),
     ("one\u2028two", '"one two"'),
     ("one\r\n\ttwo", '"one two"'),  # a run of them is one space
-    ("caf\u00e9 \u2014 5h \u2192 \u65e5\u672c \U00020000", '"caf\u00e9 \u2014 5h \u2192 \u65e5\u672c \U00020000"'),
+    ("caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000", '"caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000"'),
     ("one\udc80two", '"one?two"'),  # half of a surrogate pair cannot be sent as UTF-8
 ])
 def test_a_text_is_one_string_of_the_script_on_one_line(text, string):
@@ -2869,11 +2869,11 @@ def test_a_real_program_reads_the_script_as_utf8_and_what_it_prints_stays_out_of
         encoding="utf-8",
     )
     menubar.notify(
-        "claude-swap", "caf\u00e9 \u2192 \u65e5\u672c", "a \u2014 b \udc80",  # the last has no form in UTF-8
+        "claude-swap", "caf\u00e9 \u2192 \u65e5\u672c", "a \u2026 b \udc80",  # the last has no form in UTF-8
         run=lambda argv, **kwargs: spawn.run([sys.executable, str(program)], **kwargs),
     )
     assert (tmp_path / "got").read_bytes().decode("utf-8") == (
-        'display notification "a \u2014 b ?" with title "claude-swap" subtitle "caf\u00e9 \u2192 \u65e5\u672c"'
+        'display notification "a \u2026 b ?" with title "claude-swap" subtitle "caf\u00e9 \u2192 \u65e5\u672c"'
     )
     assert library == []
     captured = capfd.readouterr()
