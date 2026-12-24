@@ -1457,8 +1457,9 @@ def relogin_rows(
     index it had at the click (the last place when fewer rows are left) and
     is ``due`` as it was then, whatever its own login and the other rows do. A
     helper stores the new login before it ends, the old one can run out, and
-    another account's row can change its place: the row that was clicked would
-    jump away under the eye. The other rows stand in their order around it.
+    another account's row can change its place; by any of these the row would
+    leave the place where it was clicked. The others stand in their order
+    around it.
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
