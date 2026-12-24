@@ -2673,9 +2673,8 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
     )
 
 
-# Three texts that are found again wherever they should not be: each names an account.
+# Each text names an account, as a notice can.
 _NOTICE = ("title one@example.com", "subtitle two@example.com", "message three@example.com")
-_MARKS = ("title one", "subtitle two", "message three", "@example.com")  # a piece of one is enough to be found
 
 
 @pytest.fixture
@@ -2699,68 +2698,22 @@ def failing_library(monkeypatch):
     return asked
 
 
-def _from_notify(record):
-    """Whether ``notify`` wrote this record: told by where it was written, not by its words.
-
-    These tests call nothing else that writes a line in the module, and
-    ``notify`` stays on its caller's thread. A line of another module is not
-    its own (``spawn`` has one, written once in a process, in whichever test
-    first makes it fall back to a fork), nor one of an app that another test
-    left running on a thread.
-    """
-    return record.module == "menubar" and record.thread == threading.get_ident()
-
-
 @pytest.fixture
-def failing_log(caplog):
-    """The lines ``notify`` gave the tool's log; it raises at each."""
-    asked = []
-
-    class Failing(logging.Handler):
-        def emit(self, record):
-            if _from_notify(record):  # the logger is shared: no other line is touched
-                asked.append(record.getMessage())
-                raise OSError(errno.ENOSPC, "No space left on device")
-
-    logger, handler = logging.getLogger("claude-swap"), Failing()
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
-    logger.addHandler(handler)
-    yield asked
-    logger.removeHandler(handler)
-
-
-@pytest.fixture
-def notice_log(caplog):
-    """``caplog`` with every record of the run in it: of any logger, at any level."""
+def every_record(caplog):
+    """Has the function a test gives it called with every log record of the process, of any level."""
+    root, handler = logging.getLogger(), logging.Handler()
     for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
         caplog.set_level(1, logger=logger)
-    return caplog
+
+    def give_to(emit):
+        handler.emit = emit
+        root.addHandler(handler)
+
+    yield give_to
+    root.removeHandler(handler)
 
 
-def _notice_lines(caplog):
-    """Every line ``notify`` wrote: debug lines alone, with no text of the notice and no traceback.
-
-    No text of it is in any other record either, not even in an argument that
-    its line does not show.
-    """
-    said = [caplog.text] + [f"{r.getMessage()} {r.args!r}" for r in caplog.records]
-    assert [(mark, line) for line in said for mark in _MARKS if mark in line] == []
-    lines = [r for r in caplog.records if _from_notify(r)]
-    assert all(r.levelno == logging.DEBUG and not r.exc_info for r in lines)
-    return [r.getMessage() for r in lines]
-
-
-def _no_runner(reason):
-    """The whole line after a runner that did not post: nothing rides on it beside the reason."""
-    return f"notice not confirmed by the script runner ({reason}); trying the library"
-
-
-def _no_library(reason):
-    """The same after a library that failed as well."""
-    return f"notice not posted by the library either ({reason})"
-
-
-def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch, notice_log):
+def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch):
     calls = []
     monkeypatch.setattr(spawn, "run", lambda *a, **kw: calls.append((a, kw)) or _Proc(0))
     menubar.notify(*_NOTICE)
@@ -2770,7 +2723,6 @@ def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(lib
     assert kwargs["timeout"] == 10
     assert not spawn._PASS_THROUGH & kwargs.keys()  # nothing that would make it fork
     assert library == []  # posted once
-    assert _notice_lines(notice_log) == []
 
 
 def _raises(error):
@@ -2807,178 +2759,115 @@ def _named_after(script):
     return type(script, (Exception,), {"__module__": "builtins"})()
 
 
-def _nameless(part, script):
-    """An error whose class raises when the module asks it for ``part`` of its name.
-
-    Only when the module does: pytest reads the name as well to report a test
-    that failed, and an error there ends the whole run.
-    """
-    class Meta(type):
-        def __getattribute__(cls, name):
-            if name == part and sys._getframe(1).f_globals is vars(menubar):
-                raise RuntimeError(script)
-            return super().__getattribute__(name)
-
-    class Nameless(Exception, metaclass=Meta):
-        pass
-
-    return Nameless()
-
-
 class _Status(enum.IntEnum):
     POSTED = 0
 
 
 class _Whole(int):
-    """An integer of a class of its own, which decides what is printed for it."""
-
-    def __str__(self):
-        return "unsent@example.com"
-
-    __repr__ = __str__
+    """An integer of a class of its own."""
 
 
-# How the runner can fail to post, and the word for it in the log. Each error
-# carries the script, as a real one can.
+# How the runner can fail to post. Each error carries the script, as a real one can.
 _NOT_POSTED = [
-    pytest.param(_raises(lambda argv, said: FileNotFoundError(2, said, argv[0])), "FileNotFoundError", id="not-there"),
-    pytest.param(_raises(lambda argv, said: PermissionError(13, said, argv[0])), "PermissionError", id="not-started"),
+    pytest.param(_raises(lambda argv, said: FileNotFoundError(2, said, argv[0])), id="not-there"),
+    pytest.param(_raises(lambda argv, said: PermissionError(13, said, argv[0])), id="not-started"),
     pytest.param(
-        _raises(lambda argv, said: subprocess.TimeoutExpired(argv + [said], 10, said, said)),
-        "TimeoutExpired", id="out-of-time",
+        _raises(lambda argv, said: subprocess.TimeoutExpired(argv + [said], 10, said, said)), id="out-of-time",
     ),
-    pytest.param(_raises(lambda argv, said: RuntimeError(said)), "RuntimeError", id="any-other-error"),
-    pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), "status 1", id="refused"),
-    pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), "status -9", id="killed"),
-    pytest.param(lambda argv, **kw: None, "no status", id="no-result"),
-    pytest.param(lambda argv, **kw: object(), "no status", id="a-result-with-no-status"),
+    pytest.param(_raises(lambda argv, said: RuntimeError(said)), id="any-other-error"),
+    pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), id="refused"),
+    pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), id="killed"),
+    pytest.param(lambda argv, **kw: None, id="no-result"),
+    pytest.param(lambda argv, **kw: object(), id="a-result-with-no-status"),
     pytest.param(
-        lambda argv, **kw: _Unreadable(RuntimeError(kw["input"].decode("utf-8"))),
-        "RuntimeError", id="a-status-that-cannot-be-read",
+        lambda argv, **kw: _Unreadable(RuntimeError(kw["input"].decode("utf-8"))), id="a-status-that-cannot-be-read",
     ),
-    pytest.param(_raises(lambda argv, said: _named_after(said)), "Exception", id="an-error-named-after-the-script"),
+    pytest.param(_raises(lambda argv, said: _named_after(said)), id="an-error-named-after-the-script"),
     pytest.param(
         lambda argv, **kw: _Unreadable(_named_after(kw["input"].decode("utf-8"))),
-        "Exception", id="a-status-whose-error-is-named-after-the-script",
+        id="a-status-whose-error-is-named-after-the-script",
     ),
-    pytest.param(
-        _raises(lambda argv, said: _nameless("__qualname__", said)), "Exception", id="an-error-whose-name-cannot-be-read",
-    ),
-    pytest.param(
-        lambda argv, **kw: _Unreadable(_nameless("__module__", kw["input"].decode("utf-8"))),
-        "Exception", id="a-status-whose-error-has-a-module-that-cannot-be-read",
-    ),
-    # Only a plain integer is a status. The text is one ``_notice_lines`` finds in any line of the log.
-    pytest.param(lambda argv, **kw: _Proc("unsent@example.com"), "no status", id="a-text-as-status"),
-    pytest.param(lambda argv, **kw: _Proc("0"), "no status", id="zero-as-a-text"),
-    pytest.param(lambda argv, **kw: _Proc(0.0), "no status", id="zero-as-a-float"),
-    pytest.param(lambda argv, **kw: _Proc(False), "no status", id="false-as-status"),
-    pytest.param(lambda argv, **kw: _Proc(True), "no status", id="true-as-status"),
-    pytest.param(lambda argv, **kw: _Proc(_Status.POSTED), "no status", id="zero-of-an-enumeration"),
-    pytest.param(lambda argv, **kw: _Proc(_Whole(0)), "no status", id="zero-of-another-kind-of-integer"),
+    # Only a plain integer is a status.
+    pytest.param(lambda argv, **kw: _Proc("posted"), id="a-text-as-status"),
+    pytest.param(lambda argv, **kw: _Proc("0"), id="zero-as-a-text"),
+    pytest.param(lambda argv, **kw: _Proc(0.0), id="zero-as-a-float"),
+    pytest.param(lambda argv, **kw: _Proc(False), id="false-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(True), id="true-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(_Status.POSTED), id="zero-of-an-enumeration"),
+    pytest.param(lambda argv, **kw: _Proc(_Whole(0)), id="zero-of-another-kind-of-integer"),
 ]
 
 
-@pytest.mark.parametrize("run, reason", _NOT_POSTED)
-def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, notice_log, run, reason):
+@pytest.mark.parametrize("run", _NOT_POSTED)
+def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, run):
     menubar.notify(*_NOTICE, run=_noted(run, library))
     assert library == ["runner", _NOTICE]
-    assert _notice_lines(notice_log) == [_no_runner(reason)]
-
-
-def test_a_line_that_is_not_notifys_is_not_counted_with_its_own(library, monkeypatch, notice_log):
-    # Both are made to come beside the notice's line: the one ``spawn`` writes
-    # once in a process, whichever test ran before, and one of the app's from
-    # another thread. ``spawn`` gets its flag back as it was.
-    monkeypatch.setattr(spawn, "_fallback_logged", False)
-
-    def run(_argv, **_kwargs):
-        spawn._note_fallback(9)
-        worker = threading.Thread(target=menubar._debug_notice, args=("a line of the app",))
-        worker.start()
-        worker.join()
-        return _Proc(1)
-
-    menubar.notify(*_NOTICE, run=run)
-    assert "spawn" in [r.module for r in notice_log.records]  # both are there
-    assert "a line of the app" in notice_log.messages
-    assert _notice_lines(notice_log) == [_no_runner("status 1")]
 
 
 @pytest.mark.parametrize("none", [None, ""])
-def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, notice_log, none):
+def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, none):
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
     started = []
     menubar.notify(*_NOTICE, run=lambda *a, **kw: started.append(a) or _Proc(0))
     assert started == [] and library == [_NOTICE]
-    assert _notice_lines(notice_log) == [_no_runner("none is named")]
 
 
-@pytest.mark.parametrize("run, reason", _NOT_POSTED)
-def test_a_notice_nothing_can_post_raises_nothing(failing_library, notice_log, run, reason):
+@pytest.mark.parametrize("run", _NOT_POSTED)
+def test_a_notice_nothing_can_post_raises_nothing(failing_library, run):
     menubar.notify(*_NOTICE, run=_noted(run, failing_library))
     assert failing_library == ["runner", _NOTICE]
-    assert _notice_lines(notice_log) == [_no_runner(reason), _no_library("ValueError")]
 
 
-@pytest.mark.parametrize("error, name", [
-    pytest.param(TimeoutError, "TimeoutError", id="of-a-trusted-module"),
-    pytest.param(_named_after, "Exception", id="named-after-the-script"),
-    pytest.param(lambda said: _nameless("__qualname__", said), "Exception", id="whose-name-cannot-be-read"),
-    pytest.param(lambda said: _nameless("__module__", said), "Exception", id="whose-module-cannot-be-read"),
-])
-def test_an_error_of_the_library_is_named_by_the_logs_own_rule(monkeypatch, notice_log, error, name):
-    asked = []
-
-    def notification(*texts):
-        asked.append(texts)
-        raise error(menubar.notice_script(*texts))
-
-    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
-    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
-    assert asked == ["runner", _NOTICE]
-    assert _notice_lines(notice_log) == [_no_runner("status 1"), _no_library(name)]
-
-
-def test_a_log_that_cannot_be_written_keeps_no_notice_from_the_library(library, failing_log):
-    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
-    assert library == ["runner", _NOTICE]
-    assert failing_log == [_no_runner("status 1")]  # the line was tried, and raised
-
-
-def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(failing_library, failing_log):
-    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), failing_library))
-    assert failing_library == ["runner", _NOTICE]
-    assert failing_log == [_no_runner("status 1"), _no_library("ValueError")]
-
-
-def test_a_log_that_cannot_be_written_prints_no_text_of_a_notice(failing_library, caplog, capsys):
-    # A handler that cannot write prints its error to our output, which is a
-    # log file of launchd's, and with it any error being handled at that
-    # moment. The library's can quote the notice, and here it does.
-    class Full:
-        def write(self, _text):
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-    logger, handler = logging.getLogger("claude-swap"), logging.StreamHandler(Full())
-    handler.addFilter(_from_notify)
-    caplog.set_level(logging.DEBUG, logger="claude-swap")
-    logger.addHandler(handler)
-    try:
-        menubar.notify(*_NOTICE, run=_raises(lambda argv, said: RuntimeError(said)))
-    finally:
-        logger.removeHandler(handler)
-    printed = capsys.readouterr().err
-    assert printed.count("--- Logging error ---") == 2  # both lines were tried
-    assert [mark for mark in _MARKS if mark in printed] == []
-
-
-def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, notice_log):
+def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch):
     monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
     asked = []
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
     assert asked == ["runner"]
-    assert _notice_lines(notice_log) == [_no_runner("status 1"), _no_library("ModuleNotFoundError")]
+
+
+def _library_that_raises(error):
+    """The library, when posting raises ``error`` with the notice's script as its words."""
+    def notification(*texts):
+        raise error(menubar.notice_script(*texts))
+    return SimpleNamespace(notification=notification)
+
+
+@pytest.mark.parametrize("rumps", [
+    pytest.param(SimpleNamespace(notification=lambda *texts: None), id="the-library-posts"),
+    pytest.param(_library_that_raises(ValueError), id="the-library-raises"),
+    pytest.param(_library_that_raises(_named_after), id="the-librarys-error-is-named-after-the-script"),
+    pytest.param(None, id="the-library-is-not-installed"),
+])
+@pytest.mark.parametrize("run", [
+    pytest.param(lambda argv, **kw: _Proc(0), id="posted"),
+    pytest.param(None, id="no-runner-named"),
+    *_NOT_POSTED,
+])
+def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, every_record, capfd, run, rumps):
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    if run is None:
+        monkeypatch.setattr(menubar, "NOTICE_RUNNER", None)
+    records = []
+    every_record(records.append)
+    menubar.notify(*_NOTICE, run=run)
+    printed = capfd.readouterr()
+    logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
+    # An app that another test left running on a thread may write beside it.
+    mine = [r.getMessage() for r in records if r.thread == threading.get_ident()]
+    assert mine == ["a line of this test"]
+    assert (printed.out, printed.err) == ("", "")
+
+
+def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, every_record):
+    here = threading.get_ident()
+
+    def refuse(record):
+        if record.thread == here:  # the logger is shared: a line of another thread is let be
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    every_record(refuse)
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
+    assert library == ["runner", _NOTICE]
 
 
 def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
@@ -3022,7 +2911,7 @@ def test_a_real_program_reads_the_script_as_utf8_and_what_it_prints_stays_out_of
 
 
 @pytest.mark.parametrize("kind", ["not-there", "a-folder", "refuses"])
-def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, notice_log, kind):
+def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, kind):
     # The stand-ins above raise what these really do. Python as the runner
     # reads the script as its own language and ends with an error.
     runner = {"not-there": tmp_path / "no-such-runner", "a-folder": tmp_path, "refuses": sys.executable}[kind]
@@ -3030,7 +2919,6 @@ def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(libr
     monkeypatch.setattr(spawn, "run", _noted(spawn.run, library))
     menubar.notify(*_NOTICE)
     assert library == ["runner", _NOTICE]
-    assert len(_notice_lines(notice_log)) == 1
 
 
 def _uses_of_the_librarys_notice(source: str) -> list[str]:

@@ -2034,25 +2034,8 @@ def notice_script(title: str, subtitle: str, message: str) -> str:
     )
 
 
-def _error_name(exc: Exception) -> str:
-    """How a notice's debug line names an error: by the log's own rule
-    (``_class_name``), which may raise on a hostile class. Never raises."""
-    try:
-        return _class_name(type(exc))
-    except Exception:
-        return UNNAMED_FAILURE
-
-
-def _debug_notice(line: str, *args) -> None:
-    """One debug line about a notice. A log that cannot be written stops no notice."""
-    try:
-        logging.getLogger("claude-swap").debug(line, *args)
-    except Exception:
-        pass  # there is nowhere left to say it
-
-
 def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
-    """Post one notice; never raises.
+    """Post one notice; raises no error (what ends the process passes through).
 
     Through the system's script runner, or through the library when that did
     not post. The caller waits for the runner (a call took 0.15 seconds), so
@@ -2061,15 +2044,12 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     since a notice told twice is better than one not told.
 
     A notice can name an account. Other programs on the Mac can read the
-    runner's arguments, so the script goes to its standard input; and the log
-    says how a post failed, never with an error's own words or the runner's,
-    which can quote the script. An error is named by the log's own rule
-    (``_error_name``), since a class can be named after the script as well.
+    runner's arguments, so the script goes to its standard input. And nothing
+    is said to the log, also not when neither posted: an error, its class's
+    name and what a failing log handler prints can each carry a notice's text.
     ``run`` defaults to ``spawn.run``, looked up at call time.
     """
-    if not NOTICE_RUNNER:
-        failure = "none is named"
-    else:
+    if NOTICE_RUNNER:
         try:
             proc = (run or spawn.run)(
                 [NOTICE_RUNNER],
@@ -2078,25 +2058,16 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
                 timeout=NOTICE_TIMEOUT,
             )
             status = getattr(proc, "returncode", None)  # guarded too: ``run`` may give back anything
-            if type(status) is not int:  # a boolean is none either; what it is stays out of the log
-                failure = "no status"
-            elif status == 0:
+            if type(status) is int and status == 0:  # only a plain integer is a status, not a boolean
                 return
-            else:
-                failure = f"status {status}"
-        except Exception as exc:
-            failure = _error_name(exc)
-    _debug_notice("notice not confirmed by the script runner (%s); trying the library", failure)
+        except Exception:
+            pass  # not posted: the library's turn
     try:
         import rumps  # lazy, as everywhere here: this module loads without it
 
         rumps.notification(title, subtitle, message)
-        return
-    except Exception as exc:
-        failure = _error_name(exc)
-    # Not inside the except clause: a log handler that cannot write prints the
-    # error being handled together with its own, and that one can quote the notice.
-    _debug_notice("notice not posted by the library either (%s)", failure)
+    except Exception:
+        pass  # lost without a trace
 
 
 def _take_worker_snapshot(
