@@ -2689,6 +2689,22 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
     )
 
 
+# A title, a subtitle and a message that the string's rules each change, and the script that posts them.
+_AS_GIVEN = (
+    'The "red" tool\nin C:\\one\tnow', 'Not "green"\nin D:\\two\tyet', 'It is "blue"\nin E:\\three\tagain',
+)
+_AS_SCRIPT = (
+    r'display notification "It is \"blue\" in E:\\three again"'
+    r' with title "The \"red\" tool in C:\\one now"'
+    r' subtitle "Not \"green\" in D:\\two yet"'
+)
+
+
+def test_each_text_of_a_notices_script_goes_through_the_strings_rules():
+    # The title too, though every notice of the app has a plain one today.
+    assert menubar.notice_script(*_AS_GIVEN) == _AS_SCRIPT
+
+
 # Each text names an account, as a notice can. The words are made up: no other
 # text of the suite has one of them and none is part of another, so a line
 # that holds one is about this notice.
