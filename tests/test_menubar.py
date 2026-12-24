@@ -2879,10 +2879,14 @@ def test_a_background_sign_in_has_three_ends_and_four_reasons():
 
 # --- what the notice at the end says --------------------------------------------------
 
-def _relogin_notice(result, *, names_only=True, alias="Mon", email="mon@example.com", **end):
+def _relogin_notice(result, *, names_only=True, alias="Mon", email="mon@example.com", org="", by_now=None, **end):
+    """The notice for a click on account 1, when the menu holds the accounts
+    ``by_now`` at the tick (None: the one of the click, still in its slot)."""
+    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email=email, org=org))
+    accts = [_login_row("1", 6 * _DAY, alias=alias, email=email, org=org)] if by_now is None else by_now
     return menubar.relogin_notice(
-        menubar.ReloginEnd(menubar.ReloginResult[result], **end),
-        num="1", email=email, alias=alias, names_only=names_only, now=_NOW,
+        menubar.ReloginEnd(menubar.ReloginResult[result], **end), clicked,
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=names_only, now=_NOW,
     )
 
 
@@ -2915,6 +2919,62 @@ def test_the_notices_of_a_background_sign_in(names_only, alias, account):
         "The sign-in of account 1 did not finish",
         "The account was removed or moved while it ran.",
     )
+
+
+_OTHER = _login_row("1", 20 * _DAY, alias="Tue", email="tue@example.com", org="org-a")
+
+
+@pytest.mark.parametrize("names_only, name", [(True, "Mon"), (False, "Mon (mon@example.com)")])
+@pytest.mark.parametrize("by_now", [
+    [_OTHER, _login_row("4", 6 * _DAY, alias="Mon", email="mon@example.com", org="org-a")],
+    # Its address is in its old slot too, in another organization: that is another account.
+    [
+        _login_row("1", 6 * _DAY, alias="Wed", email="mon@example.com", org="org-b"),
+        _login_row("4", 6 * _DAY, alias="Mon", email="mon@example.com", org="org-a"),
+    ],
+], ids=["another address in its slot", "its address in another organization"])
+def test_a_notice_names_an_account_that_changed_its_slot_as_its_row_does(by_now, names_only, name):
+    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{name} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.ENDED, **how)
+    assert subtitle == f"The sign-in of {name} did not finish"
+
+
+@pytest.mark.parametrize("names_only", [True, False])
+@pytest.mark.parametrize("by_now", [
+    [], [_OTHER], [_login_row("1", 6 * _DAY, alias="Wed", email="mon@example.com", org="org-b")],
+], ids=["no account", "another address in its slot", "its address in another organization"])
+def test_a_notice_names_an_account_the_menu_does_not_hold_by_its_number_alone(by_now, names_only):
+    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    assert _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + 27 * _DAY + 23 * _HOUR, **how) == (
+        "Account 1 is signed in again", "The sign-in lasts 27d 23h. You can close its browser window.",
+    )
+    for reason, said in [
+        ("STOPPED", "It was stopped. "), ("TIMED_OUT", "It took longer than 30 minutes. "),
+        ("NOT_STARTED", "The helper could not be started. "), ("ENDED", ""),
+    ]:
+        assert _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun[reason], **how) == (
+            "The sign-in of account 1 did not finish", f"{said}{_AGAIN}",
+        )
+    assert _relogin_notice("ACCOUNT_MOVED", **how) == (
+        "The sign-in of account 1 did not finish", "The account was removed or moved while it ran.",
+    )
+
+
+@pytest.mark.parametrize("nums, name", [
+    (("1", "3"), "in slot 1"),  # still in the slot that was clicked, whoever else has its address
+    (("3",), "in slot 3"),
+    (("3", "4"), "Account 1"),  # either could be the one
+])
+def test_a_notice_for_an_account_known_by_its_address_alone_names_one_that_fits_for_certain(nums, name):
+    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email="mon@example.com"))
+    accts = [_login_row(n, 6 * _DAY, alias=f"in slot {n}", email="mon@example.com", org=f"org-{n}") for n in nums]
+    subtitle, _message = menubar.relogin_notice(
+        menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_NOW + _DAY), replace(clicked, org=None),
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=_NOW,
+    )
+    assert subtitle == f"{name} is signed in again"
 
 
 @pytest.mark.parametrize("left, shown", [

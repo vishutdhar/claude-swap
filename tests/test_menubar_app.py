@@ -4450,6 +4450,44 @@ def test_the_notice_names_the_account_as_its_row_is_named_by_then(app, notes, ba
     assert [subtitle for _app, subtitle, _message in notes] == ["Tue is signed in again"]
 
 
+@pytest.mark.parametrize("names_only, name", [(True, "Mon"), (False, "Mon (a@example.com)")])
+@pytest.mark.parametrize("ends_at, told", [
+    (None, "The sign-in of {} did not finish"), ("later", "{} is signed in again"),
+])
+def test_an_account_that_changed_its_slot_before_the_tick_is_told_by_its_name(
+    app, notes, background, refreshes, names_only, name, ends_at, told
+):
+    # The run was judged while account Mon was in slot 1. A refresh shows it in slot 2 by the tick.
+    app.settings.show_names_only = names_only
+    _press_relogin(app, "1")
+    background.wait_for_start()
+    background.end(ends_at=ends_at and _in_27_days())
+    app.snapshot = _snap(
+        _login_entry("1", "b@example.com", 20.6 * _DAY),
+        _login_entry("2", "a@example.com", 6.6 * _DAY, alias="Mon", active=True),
+    )
+    app.on_sync_tick(None)
+    assert [subtitle for _app, subtitle, _message in notes] == [told.format(name)]
+
+
+@pytest.mark.parametrize("names_only", [True, False])
+@pytest.mark.parametrize("ends_at, told", [
+    (None, ("The sign-in of account 1 did not finish", "Click the account again to do it in a Terminal window.")),
+    ("later", ("Account 1 is signed in again", "The sign-in lasts 27d 23h. You can close its browser window.")),
+])
+def test_an_account_the_menu_does_not_hold_at_the_tick_is_told_by_its_number(
+    app, notes, background, refreshes, names_only, ends_at, told
+):
+    # Nobody can say by then whether it had a name to be shown by, so its address does not stand in for one.
+    app.settings.show_names_only = names_only
+    _press_relogin(app, "1")
+    background.wait_for_start()
+    background.end(ends_at=ends_at and _in_27_days())
+    app.snapshot = _snap(_login_entry("1", "new@example.com", 20.6 * _DAY, alias="Tue"))
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", *told)]
+
+
 # Ending one early, and quitting while one runs.
 
 def _start_and_draw(app, background, num):

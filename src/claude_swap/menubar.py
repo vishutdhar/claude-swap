@@ -1419,10 +1419,23 @@ def _is_slot_number(text: str) -> bool:
     return _is_ascii_digits(text) and not text.startswith("0")
 
 
-def _is_account_of(row: ReloginRow, num: str, email: str, org: str | None) -> bool:
-    """Whether the slot ``num`` still holds the account of ``row``: the rule of
-    the store's ``_holds_identity``, on what a snapshot has."""
-    return (row.num, row.email) == (num, email) and (row.org is None or (org or "") == row.org)
+def _is_account_of(row: ReloginRow, email: str, org: str | None) -> bool:
+    """Whether ``(email, org)``, in whatever slot, is the account of ``row``:
+    the rule of the store's ``_holds_identity``, on what a snapshot has."""
+    return row.email == email and (row.org is None or (org or "") == row.org)
+
+
+def _entry_of(row: ReloginRow, snap: dict) -> tuple | None:
+    """The entry ``snap`` has of the account of ``row``.
+
+    That of the row's own slot while the account is in it, else of the one
+    slot that holds it now. None when no slot does, or more than one: a row
+    whose organization is not known can fit two.
+    """
+    orgs = snap.get("orgs") or {}
+    entries = [entry for entry in snap["accounts"] if _is_account_of(row, entry[1], orgs.get(entry[0]))]
+    found = [entry for entry in entries if str(entry[0]) == row.num] or entries
+    return found[0] if len(found) == 1 else None
 
 
 def relogin_rows(
@@ -1454,7 +1467,10 @@ def relogin_rows(
         if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
             continue
         expires_at, is_dead = extra[0] if extra else None, num in dead
-        running = signing_in is not None and _is_account_of(signing_in, number, email, orgs.get(num))
+        running = (
+            signing_in is not None and signing_in.num == number
+            and _is_account_of(signing_in, email, orgs.get(num))
+        )
         if running:
             expires_at, is_dead = signing_in.expires_at, signing_in.dead
         left = None if expires_at is None else expires_at - now
@@ -1775,29 +1791,34 @@ _RELOGIN_REASONS: dict[ReloginRun, str] = {
 
 
 def relogin_notice(
-    end: ReloginEnd, *, num: str, email: str, alias: str | None, names_only: bool, now: float
+    end: ReloginEnd, row: ReloginRow, snap: dict, *, names_only: bool, now: float
 ) -> tuple[str, str]:
-    """The subtitle and the message of the notice that tells how a background sign-in ended.
+    """The subtitle and the message of the notice that tells how the background
+    sign-in of ``row``, as it was clicked, ended.
 
-    The account is named as its row names it, with single spaces: the name
-    stands in a sentence here, and the two before an address are a column's.
-    One that moved is named by the number the person clicked: who it was is
-    not in that slot any more.
+    The account is named as its row in ``snap`` names it, in whichever slot it
+    is by now, with single spaces: the name stands in a sentence here, and the
+    two before an address are a column's. One that ``snap`` does not hold is
+    named by the number the person clicked, and its address is not told: the
+    person may show it by a name, and nobody can say so any more. So is one
+    that moved while the run went on: who it was is not in that slot now.
     """
-    account = re.sub(" +", " ", _account_on_one_line(email, alias, names_only=names_only))
     if end.result is ReloginResult.ACCOUNT_MOVED:
         return (
-            f"The sign-in of account {num} did not finish",
+            f"The sign-in of account {row.num} did not finish",
             "The account was removed or moved while it ran.",
         )
+    entry, name = _entry_of(row, snap), None
+    if entry is not None:
+        name = re.sub(" +", " ", _account_on_one_line(row.email, entry[5], names_only=names_only))
     if end.result is ReloginResult.SIGNED_IN_AGAIN:
         lasts = oauth.format_countdown(end.ends_at - now)
         return (
-            f"{account} is signed in again",
+            f"{name or f'Account {row.num}'} is signed in again",
             f"The sign-in lasts {lasts}. You can close its browser window.",
         )
     return (
-        f"The sign-in of {account} did not finish",
+        f"The sign-in of {name or f'account {row.num}'} did not finish",
         f"{_RELOGIN_REASONS[end.reason]}Click the account again to do it in a Terminal window.",
     )
 
@@ -4164,15 +4185,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 with self._snapshot_lock:
                     self._snapshot_gen += 1
                 self._request_refresh()
-            snap = self.snapshot
-            orgs = snap.get("orgs") or {}
-            alias = next((  # as the rows name it now: a rename may have come since the click
-                entry[5] for entry in snap["accounts"]
-                if _is_account_of(row, str(entry[0]), entry[1], orgs.get(entry[0]))
-            ), None)
             notify("claude-swap", *relogin_notice(
-                end, num=row.num, email=row.email, alias=alias,
-                names_only=self.settings.show_names_only, now=time.time(),
+                end, row, self.snapshot, names_only=self.settings.show_names_only, now=time.time()
             ))
 
         def _relogin_held(self, row):
