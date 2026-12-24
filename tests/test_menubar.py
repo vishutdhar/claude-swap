@@ -3312,8 +3312,48 @@ def test_an_error_of_a_signal_call_does_not_end_the_wait_for_the_helper(caplog, 
     assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
     assert child.seen == seen
     signals = len([name for name, _value in seen if name != "wait"])
-    failed = f"The re-login helper of account 2 could not be signalled: {type(error).__name__}"
-    assert caplog.messages == [failed] * signals + [f"The re-login helper of account 2 ended with {status}"]
+    failed = ("WARNING", f"The re-login helper of account 2 could not be signalled: {type(error).__name__}")
+    ended = ("INFO", f"The re-login helper of account 2 ended with {status}")
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [failed] * signals + [ended]
+
+
+@pytest.mark.parametrize("refused, seen, status", [
+    ("terminate", [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ("kill", [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),
+])
+@pytest.mark.parametrize("error, news", [
+    # The system's two answers for a helper that has already ended.
+    (ProcessLookupError(errno.ESRCH, "No such process"), None),
+    (PermissionError(errno.EPERM, "Operation not permitted"), None),
+    # Any other says why a helper may still be there.
+    (OSError(errno.EINVAL, "Invalid argument"), "OSError"),
+    (InterruptedError(errno.EINTR, "Interrupted system call"), "InterruptedError"),
+    (RuntimeError("no"), "RuntimeError"),
+])
+def test_a_signal_the_system_refuses_is_told_once_unless_it_says_that_the_helper_has_ended(
+    relogin_log, monkeypatch, error, news, refused, seen, status
+):
+    # The module's own signal function, with stand-ins for the system's calls:
+    # Windows has no group to signal and no kill signal, and gets those too.
+    child = _Child(ends_on=("kill",) if refused == "terminate" else ())
+
+    def call(name):
+        def called(pid, _sig):
+            child.signalled(pid, kill=name == "kill")
+            if name == refused:
+                raise error
+        return called
+
+    monkeypatch.setattr(os, "kill", call("terminate"))
+    monkeypatch.setattr(os, "killpg", call("kill"), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
+    runs, threads = _run_with(child, signal_process=None, stop_wait=5)
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == seen  # it was waited for as after any other signal
+    told = [("WARNING", f"The re-login helper of account 2 could not be signalled: {news}")] if news else []
+    assert [(r.levelname, r.getMessage()) for r in relogin_log.records] == [
+        *told, ("INFO", f"The re-login helper of account 2 ended with {status}"),
+    ]
 
 
 @pytest.mark.parametrize("held, after, end", [
