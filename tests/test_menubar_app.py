@@ -4665,6 +4665,18 @@ def _live_login(switcher, email, login):
     switcher._write_credentials(login)
 
 
+def _fill_slots(switcher, *accounts):
+    """Slots 1 and up of the store hold ``accounts``, ``(address, organization)`` each, with a full login."""
+    data = switcher._get_sequence_data()
+    data["sequence"] = list(range(1, len(accounts) + 1))
+    for num, (email, org) in zip(map(str, data["sequence"]), accounts):
+        data["accounts"][num] = {
+            "email": email, "uuid": f"u-{email}", "organizationUuid": org, "organizationName": "", "added": "t",
+        }
+        switcher._write_account_credentials(num, email, _full_login(num))
+    switcher._write_json(switcher.sequence_file, data)
+
+
 @pytest.fixture
 def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
     """The app over a real store of accounts 1 and 2, with a usable helper set:
@@ -4672,14 +4684,7 @@ def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
     ``opened`` holds what each click would have run, ``[(number, command), ...]``.
     A helper in the background ends at once (``_tell_the_end``)."""
     app, switcher = real_app
-    data = switcher._get_sequence_data()
-    data["sequence"] = [1, 2]
-    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
-        data["accounts"][num] = {
-            "email": email, "uuid": f"u-{email}", "organizationUuid": "", "organizationName": "", "added": "t",
-        }
-        switcher._write_account_credentials(num, email, _full_login(num))
-    switcher._write_json(switcher.sequence_file, data)
+    _fill_slots(switcher, ("a@example.com", ""), ("b@example.com", ""))
     helper = str(_usable_helper(tmp_path))
     app.settings.relogin_helper = helper
     opened = []
@@ -4806,13 +4811,22 @@ def test_a_background_run_is_judged_by_the_store_and_not_by_the_apps_cache(
     _wait_idle(app)
 
 
+# The accounts whose slots change hands. One address in two organizations is two accounts.
+_two_accounts = pytest.mark.parametrize("first, second", [
+    (("a@example.com", ""), ("b@example.com", "")),
+    (("shared@example.com", "org-a"), ("shared@example.com", "org-b")),
+], ids=["two addresses", "one address in two organizations"])
+
+
+@_two_accounts
 def test_a_relogin_click_starts_nothing_when_its_slot_changes_hands_before_its_time_is_read(
-    relogin_store, notes, monkeypatch, tmp_path
+    relogin_store, notes, monkeypatch, tmp_path, first, second
 ):
     # The roster check of the click found account 1 in slot 1, and the program
     # was chosen for it. The look for "before" is the last one of the app, and
     # finds account 2 there: ``<helper> 1`` would sign in that one.
     app, switcher, _helper, opened = relogin_store
+    _fill_slots(switcher, first, second)
     _draw_from_store(app, switcher, tmp_path)
     another_program, read = ClaudeAccountSwitcher(), switcher.read_login_expires_at
 
@@ -4828,20 +4842,22 @@ def test_a_relogin_click_starts_nothing_when_its_slot_changes_hands_before_its_t
     assert _STOP not in _relogin_titles(app)
 
 
+@_two_accounts
 @pytest.mark.parametrize("before_look, told", [
     (1, ("The sign-in of account 1 did not finish", "The account was removed or moved while it ran.")),
-    (2, ("The sign-in of a@example.com did not finish", "Click the account again to do it in a Terminal window.")),
+    (2, ("The sign-in of {} did not finish", "Click the account again to do it in a Terminal window.")),
 ], ids=["before the look", "after the look"])
 def test_who_holds_the_slot_and_when_its_sign_in_ends_come_from_one_look_at_the_end(
-    relogin_store, notes, monkeypatch, tmp_path, before_look, told
+    relogin_store, notes, monkeypatch, tmp_path, before_look, told, first, second
 ):
     # Slots 1 and 2 are exchanged once the helper has ended, and account 2's
     # sign-in ends later than account 1's. Asked for its holder in one look and
     # for its login in the next, slot 1 would say that account 1 is renewed.
     app, switcher, _helper, _opened = relogin_store
+    _fill_slots(switcher, first, second)
     later = json.loads(_full_login("2"))
     later["claudeAiOauth"]["refreshTokenExpiresAt"] = int((_NOW + 25.6 * _DAY) * 1000)
-    switcher._write_account_credentials("2", "b@example.com", json.dumps(later))
+    switcher._write_account_credentials("2", second[0], json.dumps(later))
     _draw_from_store(app, switcher, tmp_path)
     workers, looks = [], []
     monkeypatch.setattr(app._relogin_background, "_start_thread", workers.append)
@@ -4858,7 +4874,7 @@ def test_who_holds_the_slot_and_when_its_sign_in_ends_come_from_one_look_at_the_
     workers.pop()()  # the whole run, on this thread
     monkeypatch.setattr(switcher, "_get_sequence_data", roster)
     app.on_sync_tick(None)
-    assert notes == [("claude-swap", *told)]
+    assert notes == [("claude-swap", told[0].format(first[0]), told[1])]
     assert len(looks) == 1
 
 
