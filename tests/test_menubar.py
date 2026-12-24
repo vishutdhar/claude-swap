@@ -2886,6 +2886,25 @@ def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, not
     assert _notice_lines(notice_log) == [_no_runner(reason)]
 
 
+def test_a_line_that_is_not_notifys_is_not_counted_with_its_own(library, monkeypatch, notice_log):
+    # Both are made to come beside the notice's line: the one ``spawn`` writes
+    # once in a process, whichever test ran before, and one of the app's from
+    # another thread. ``spawn`` gets its flag back as it was.
+    monkeypatch.setattr(spawn, "_fallback_logged", False)
+
+    def run(_argv, **_kwargs):
+        spawn._note_fallback(9)
+        worker = threading.Thread(target=menubar._debug_notice, args=("a line of the app",))
+        worker.start()
+        worker.join()
+        return _Proc(1)
+
+    menubar.notify(*_NOTICE, run=run)
+    assert "spawn" in [r.module for r in notice_log.records]  # both are there
+    assert "a line of the app" in notice_log.messages
+    assert _notice_lines(notice_log) == [_no_runner("status 1")]
+
+
 @pytest.mark.parametrize("none", [None, ""])
 def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, notice_log, none):
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
