@@ -14,6 +14,7 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -2070,3 +2071,42 @@ def test_a_real_menu_lays_the_titles_out_at_one_width(name):
         menu.addItem_(item)
         widths.add(menu.size().width)
     assert len(widths) == 1
+
+
+def _running_rows():
+    """The rows while account 1 is being signed in: its row says so and every row is off."""
+    return [
+        replace(row, off=True, time=menubar.SIGNING_IN if row.num == "1" else row.time) for row in _RELOGIN_ROWS
+    ]
+
+
+def test_the_running_rows_text_stands_on_the_right_edge_of_the_times():
+    rows = _running_rows()
+    titles = pv.relogin_titles(rows)
+    font = _attribute(titles[0], AppKit.NSFontAttributeName, 0)
+    wide = {row.time: pv._width(row.time, font) for row in rows}
+    assert max(wide, key=wide.get) == "signing in\u2026"  # premise: wider than any time beside it
+    ((alignment, stop),) = _stops(titles[0])
+    assert alignment == AppKit.NSTextAlignmentRight
+    assert all(_stops(title) == [(alignment, stop)] for title in titles)
+    ends = [t.size().width for t, row in zip(titles, rows) if row.time]
+    assert ends == pytest.approx([stop] * 4, abs=0.01)
+    # Counted for it: the gap after the widest account is as wide as ever.
+    assert stop >= max(pv._width(row.account, font) for row in rows) + pv.RELOGIN_COLUMN_GAP + max(wide.values())
+
+
+def test_rows_that_are_off_have_one_colour_the_systems_for_an_item_that_is_off():
+    # The account, the tab and the right column alike, whether the row is due
+    # or not: nothing is left for the system to match.
+    rows = _running_rows()
+    for title, row in zip(pv.relogin_titles(rows), rows):
+        colours = {_attribute(title, AppKit.NSForegroundColorAttributeName, i) for i in range(title.length())}
+        assert colours == {AppKit.NSColor.tertiaryLabelColor()}, row
+
+
+def test_rows_that_are_off_differ_from_the_same_rows_in_colour_alone():
+    off = [replace(row, off=True) for row in _RELOGIN_ROWS]
+    for title, other in zip(pv.relogin_titles(off), pv.relogin_titles(_RELOGIN_ROWS)):
+        assert title.string() == other.string() and _stops(title) == _stops(other)
+        assert title.size() == other.size()
+        assert _attribute(title, AppKit.NSFontAttributeName, 0) == _attribute(other, AppKit.NSFontAttributeName, 0)

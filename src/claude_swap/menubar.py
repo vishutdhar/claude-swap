@@ -23,13 +23,16 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
+from enum import Enum, auto
 from pathlib import Path
 from typing import ClassVar
 
@@ -51,6 +54,7 @@ from claude_swap.switcher import (
     SENTINEL_NOTES,
     TOKEN_PLACEHOLDER_DOMAIN,
     USAGE_RELOGIN_REQUIRED,
+    LoginExpiry,
     sentinel_note,
 )
 
@@ -136,7 +140,7 @@ class MenuBarSettings:
     external_rotation_label: str = ""  # the daemon's launchd label; empty is none
     external_rotation_summary: str = ""  # what it does, for the Settings menu (display only)
     # A program that renews one account when called as ``<program> N``: an
-    # absolute path (``relogin_command``). Empty runs ``cswap login N``.
+    # absolute path (``relogin_choice``). Empty runs ``cswap login N``.
     relogin_helper: str = ""
 
     @classmethod
@@ -1381,12 +1385,23 @@ class ReloginRow:
     spoken: str
     due: bool  # the sign-in is over, or ends within ``oauth.LOGIN_DUE_WITHIN_S``
     divider_before: bool = False  # the first row that is not due, after one that is
+    index: int = 0  # its place among the rows, from the top
+    off: bool = False  # greyed, and cannot be clicked: a sign-in runs
+
+
+SIGNING_IN = "signing in…"  # the right column of the account that is being signed in
+RELOGIN_STOP = "Stop signing in"  # the submenu's last row while a sign-in runs
 
 
 # What would break a text out of its line (a row's name, a notice's string), or
 # take the row's one tab: the control characters, the tab and the line breaks
 # among them, and Unicode's own two line breaks.
 _LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+
+
+def _account_on_one_line(email: str, alias: str | None, *, names_only: bool) -> str:
+    """``account_identity`` on one line, whatever a roster edited by hand holds."""
+    return _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
 
 
 def _is_ascii_digits(text: str) -> bool:
@@ -1403,7 +1418,30 @@ def _is_slot_number(text: str) -> bool:
     return _is_ascii_digits(text) and not text.startswith("0")
 
 
-def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
+def _is_account_of(row: ReloginRow, email: str, org: str | None) -> bool:
+    """Whether ``(email, org)``, in whatever slot, is the account of ``row``:
+    the rule of the store's ``_holds_identity``, on what a snapshot has."""
+    return row.email == email and (row.org is None or (org or "") == row.org)
+
+
+def _entry_of(row: ReloginRow, snap: dict) -> tuple | None:
+    """The entry ``snap`` has of the account of ``row``.
+
+    That of the row's own slot while the account is in it, also when another
+    slot holds it as well; else that of the one other slot that holds it now.
+    None when no slot does, or when more than one other does: a row whose
+    organization is not known can fit two, and a roster edited by hand can
+    hold an account twice.
+    """
+    orgs = snap.get("orgs") or {}
+    entries = [entry for entry in snap["accounts"] if _is_account_of(row, entry[1], orgs.get(entry[0]))]
+    found = [entry for entry in entries if str(entry[0]) == row.num] or entries
+    return found[0] if len(found) == 1 else None
+
+
+def relogin_rows(
+    snap: dict, *, names_only: bool, now: float, signing_in: ReloginRow | None = None
+) -> list[ReloginRow]:
     """The accounts that can be signed in again, the most urgent first.
 
     Sign-ins that are over (a dead login, a time that has passed) lead, then
@@ -1413,13 +1451,22 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     agree. The two kinds ``cswap login`` refuses are left out: an API key, and
     an account added from a token that has only a placeholder address. So is a
     slot of a roster edited by hand whose number is not in the form the tool
-    writes (``_is_slot_number``, ``relogin_command``).
+    writes (``_is_slot_number``, ``relogin_choice``).
     A stored name is shown on one line, whatever it holds.
+
+    ``signing_in`` is the row that was clicked while its account is being
+    signed in: that account's row says so, and every row is off. It keeps the
+    index it had at the click (the last place when fewer rows are left) and
+    is ``due`` as it was then, whatever its own login and the other rows do. A
+    helper stores the new login before it ends, the old one can run out, and
+    another account's row can change its place; by any of these the row would
+    leave the place where it was clicked. The others stand in their order
+    around it.
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
     orgs = snap.get("orgs") or {}
-    keyed = []
+    keyed, running = [], None
     for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
         number = str(num)
         if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
@@ -1435,25 +1482,29 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
             note = f"re-login in {time_text}"
             due = oauth.login_time_left(expires_at, False, now) is not None
             urgency = (1, left)
-        name = _LINE_CONTROLS_RE.sub(" ", account_identity(email, alias, names_only=names_only))
-        account = f"{number}  {name}"
+        account = f"{number}  {_account_on_one_line(email, alias, names_only=names_only)}"
         row = ReloginRow(
             num=number, email=email, org=orgs.get(num), account=account, time=time_text,
-            spoken=f"{account}, {note}" if note else account, due=due,
+            spoken=f"{account}, {note}" if note else account, due=due, off=signing_in is not None,
         )
-        keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
+        if signing_in is not None and signing_in.num == number and _is_account_of(signing_in, email, orgs.get(num)):
+            running = replace(row, time=SIGNING_IN, spoken=f"{account}, signing in", due=signing_in.due)
+        else:
+            keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
     rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]
-    for i in range(1, len(rows)):
-        if rows[i - 1].due and not rows[i].due:
-            rows[i] = replace(rows[i], divider_before=True)
-    return rows
+    if running is not None:
+        rows.insert(signing_in.index, running)  # past the end is the last place
+    # One divider at the most. The rows' own order gives no second place for one;
+    # around a row that keeps its index, one below it can become due.
+    divider = next((i for i in range(1, len(rows)) if rows[i - 1].due and not rows[i].due), None)
+    return [replace(row, index=i, divider_before=i == divider) for i, row in enumerate(rows)]
 
 
 # ---- a command in a Terminal window: the dashboard, a re-login --------------------
 #
 # A menu can only show rows of text; the Textual dashboard (``cswap watch``)
 # already draws the usage bars, so the menu bar opens it in a Terminal window
-# rather than re-implementing it. A re-login needs a terminal too: it is a
+# rather than re-implementing it. ``cswap login`` needs a terminal too: it is a
 # prompt. The menu bar writes a small launcher script under the backup
 # directory and asks Terminal to open that file: no command line passes
 # through the login shell's quoting, and ``open`` needs no Automation
@@ -1583,10 +1634,25 @@ def relogin_helper_problem(path: str) -> str | None:
     return None
 
 
+class ReloginProgram(Enum):
+    """The program that renews an account."""
+
+    OWN = auto()  # the tool's own ``cswap login N``, which needs a terminal
+    HELPER = auto()  # the one the ``relogin_helper`` setting names
+
+
 def relogin_command(
     num: str, helper: str, *, live_signed_out: bool | None
 ) -> tuple[list[str], str | None]:
-    """Argv that renews account ``num``, and why a set ``helper`` is not the one that does.
+    """The command of ``relogin_choice``, and why a set ``helper`` is not the one that runs."""
+    _program, cmd, problem = relogin_choice(num, helper, live_signed_out=live_signed_out)
+    return cmd, problem
+
+
+def relogin_choice(
+    num: str, helper: str, *, live_signed_out: bool | None
+) -> tuple[ReloginProgram, list[str], str | None]:
+    """The program that renews account ``num``, its argv, and why a set ``helper`` is not it.
 
     The tool's own ``cswap login N``, unless ``helper`` (the ``relogin_helper``
     setting) names a usable program, which is called as ``<program> N``. For
@@ -1606,8 +1672,156 @@ def relogin_command(
     if helper and live_signed_out is False:
         problem = relogin_helper_problem(helper)
         if problem is None:
-            return [helper, num], None
-    return [*cswap_executable(), "login", num], problem
+            return ReloginProgram.HELPER, [helper, num], None
+    return ReloginProgram.OWN, [*cswap_executable(), "login", num], problem
+
+
+class ReloginRoute(Enum):
+    """Where a click on a Re-login row runs."""
+
+    DROPPED = auto()  # nowhere, and nothing is said
+    REFUSED = auto()  # nowhere, and the click is told that its account left the slot
+    OWN_IN_TERMINAL = auto()
+    HELPER_IN_TERMINAL = auto()
+    HELPER_IN_BACKGROUND = auto()
+
+
+class ReloginRead(Enum):
+    """What the read of the time an account's sign-in ends came to, at a click."""
+
+    DONE = auto()  # also when the login carries no such time
+    NOT_HELD = auto()  # the slot holds another account by now, or none
+    FAILED = auto()
+
+
+def relogin_route(
+    *, running: bool, program: ReloginProgram | None, marked: bool, read_before: Callable[[], ReloginRead]
+) -> ReloginRoute:
+    """Where a click runs, the first of these that holds.
+
+    1. A background sign-in is ``running``, for any account: the click is
+       dropped. The rows are off while one runs, so it was already on its way.
+       ``program`` may be None here: a dropped click needs no choice.
+    2. The program is the tool's own command: a Terminal window. It prints a
+       link and takes a pasted code.
+    3. The account is ``marked``, its last background sign-in did not finish:
+       the helper in a Terminal window, where it can take a code as well.
+    4. ``read_before`` looks when the account's sign-in ends. It found another
+       account in the slot, or none: the click is refused, as it is when the
+       roster check finds that. It failed: the helper in a Terminal window,
+       where it says itself how it went. Out of sight nobody could tell, with
+       nothing to compare.
+    5. The helper in the background.
+
+    ``read_before`` asks the keychain, so it is called at step 4 and at no
+    other.
+    """
+    if running:
+        return ReloginRoute.DROPPED
+    if program is not ReloginProgram.HELPER:
+        return ReloginRoute.OWN_IN_TERMINAL
+    if marked:
+        return ReloginRoute.HELPER_IN_TERMINAL
+    return {
+        ReloginRead.NOT_HELD: ReloginRoute.REFUSED,
+        ReloginRead.FAILED: ReloginRoute.HELPER_IN_TERMINAL,
+        ReloginRead.DONE: ReloginRoute.HELPER_IN_BACKGROUND,
+    }[read_before()]
+
+
+class ReloginRun(Enum):
+    """How the helper's run in the background went."""
+
+    ENDED = auto()  # by itself, whatever its exit status
+    STOPPED = auto()  # by the person
+    TIMED_OUT = auto()
+    NOT_STARTED = auto()  # it could not be
+
+
+class ReloginResult(Enum):
+    """What a background sign-in came to."""
+
+    SIGNED_IN_AGAIN = auto()
+    DID_NOT_FINISH = auto()
+    ACCOUNT_MOVED = auto()
+
+
+@dataclass(frozen=True)
+class ReloginEnd:
+    """How a background sign-in ended, as ``relogin_end`` decides it."""
+
+    result: ReloginResult
+    reason: ReloginRun | None = None  # of DID_NOT_FINISH; ENDED says no more than that
+    ends_at: float | None = None  # of SIGNED_IN_AGAIN: when the new sign-in ends
+
+
+def relogin_end(
+    *, held: bool, before: float | None, after: float | None, now: float, run: ReloginRun
+) -> ReloginEnd:
+    """How a background sign-in ended, the first of these that holds.
+
+    1. The account is no longer ``held`` by the slot of the click, under its
+       address and organization: it moved, and the slot's login is not its own.
+    2. Its sign-in ends later than it did (``after`` than ``before``, None: no
+       time known), or its end is known where it was not, and that end is
+       still ahead of ``now``: signed in again, however the run went. A
+       sign-in the person approved stands, also when they then stopped the
+       helper.
+    3. It did not finish, and ``run`` is the reason.
+
+    The helper's exit status is not asked for. A helper can end with 0 and
+    have saved nothing, and can be interrupted after its sign-in stands.
+    """
+    if not held:
+        return ReloginEnd(ReloginResult.ACCOUNT_MOVED)
+    if after is not None and after > now and (before is None or after > before):
+        return ReloginEnd(ReloginResult.SIGNED_IN_AGAIN, ends_at=after)
+    return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
+
+
+# How long a background sign-in may take, in seconds. The sign-in itself takes
+# a minute; a helper may first wait for locks of its own.
+RELOGIN_RUN_LIMIT = 30 * 60
+
+_RELOGIN_REASONS: dict[ReloginRun, str] = {
+    ReloginRun.STOPPED: "It was stopped. ",
+    ReloginRun.TIMED_OUT: f"It took longer than {RELOGIN_RUN_LIMIT // 60} minutes. ",
+    ReloginRun.NOT_STARTED: "The helper could not be started. ",
+    ReloginRun.ENDED: "",  # nothing the menu bar knows more of
+}
+
+
+def relogin_notice(
+    end: ReloginEnd, row: ReloginRow, snap: dict, *, names_only: bool, now: float
+) -> tuple[str, str]:
+    """The subtitle and the message of the notice that tells how the background
+    sign-in of ``row``, as it was clicked, ended.
+
+    The account is named as its row in ``snap`` names it, in whichever slot it
+    is by now, with single spaces: the name stands in a sentence here, and the
+    two before an address are a column's. One that ``snap`` does not hold is
+    named by the number the person clicked, and its address is not told: the
+    person may show it by a name, and nobody can say so any more. So is one
+    that moved while the run went on: who it was is not in that slot now.
+    """
+    if end.result is ReloginResult.ACCOUNT_MOVED:
+        return (
+            f"The sign-in of account {row.num} did not finish",
+            "The account was removed or moved while it ran.",
+        )
+    entry, name = _entry_of(row, snap), None
+    if entry is not None:
+        name = re.sub(" +", " ", _account_on_one_line(row.email, entry[5], names_only=names_only))
+    if end.result is ReloginResult.SIGNED_IN_AGAIN:
+        lasts = oauth.format_countdown(end.ends_at - now)
+        return (
+            f"{name or f'Account {row.num}'} is signed in again",
+            f"The sign-in lasts {lasts}. You can close its browser window.",
+        )
+    return (
+        f"The sign-in of {name or f'account {row.num}'} did not finish",
+        f"{_RELOGIN_REASONS[end.reason]}Click the account again to do it in a Terminal window.",
+    )
 
 
 # Environment variables that decide which profile, data directory, and copy of
@@ -2004,6 +2218,322 @@ class DashboardLauncher(TerminalLauncher):
         super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
 
 
+# ---- a re-login helper in the background -------------------------------------------
+#
+# The helper that ``relogin_helper`` names does its work through the browser, so
+# it needs no terminal: it runs out of sight, and the store says how it went.
+
+RELOGIN_STOP_WAIT = 20  # seconds a helper has to end by itself after the terminate signal
+
+
+def start_relogin_helper(argv: list[str]) -> subprocess.Popen:
+    """Start the helper with nothing to read and nowhere to write.
+
+    Its output can name an account and hold the link of the sign-in, so
+    nobody keeps it. It leads a session of its own: it is no part of the
+    menu bar's process group and goes on when the menu bar quits. The
+    environment and the working directory are the menu bar's.
+
+    ``subprocess`` directly: ``spawn.run`` waits for its program, and hands a
+    call that asks for a session to ``subprocess`` anyway.
+    """
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def signal_relogin_helper(pid: int, *, kill: bool) -> None:
+    """The terminate signal to the helper alone, or with ``kill`` the kill signal to its group.
+
+    The helper leads its group, so ``pid`` is the group's number as well. For
+    a helper that has not been reaped yet: until then the number is its own.
+    """
+    try:
+        if kill:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass  # it has ended; macOS refuses a signal to a group whose ended leader alone is left
+
+
+def _failure_name(exc: Exception) -> str:
+    """How a log line of the Re-login item names an error: by the log's own rule
+    (``_class_name``), which may raise on a hostile class. Never raises.
+
+    Its callers write the line after the ``except`` clause and not in it: a log
+    handler that cannot write prints the error being handled together with its
+    own, and with it the words that the line leaves out.
+    """
+    try:
+        return _class_name(type(exc))
+    except Exception:
+        return UNNAMED_FAILURE
+
+
+_ERROR_NUMBER_MAX = 20  # characters; no system's error number comes near it
+
+
+def _start_failure_name(exc: Exception) -> str:
+    """``_failure_name`` for a helper that could not be started, with the error's
+    number when it has a short one: "OSError (errno 8)". Never raises.
+
+    There the number says what the class does not. It is the one a failed read's
+    line has (``_status``), never the system's words for it (``strerror``): an
+    error can carry any text as those. A number can carry one as well, in its
+    digits, and whether a long one can be written out at all is a setting of
+    the interpreter; so only a short one is told.
+    """
+    name = _failure_name(exc)
+    try:
+        status = _status(exc) or ""
+    except Exception:  # longer than the interpreter writes out
+        status = ""
+    _attribute, _space, number = status.partition(" ")
+    return f"{name} ({status})" if 0 < len(number) <= _ERROR_NUMBER_MAX else name
+
+
+@dataclass(frozen=True)
+class ReloginDone:
+    """A background sign-in that is over: the row that was clicked, and its end."""
+
+    row: ReloginRow
+    end: ReloginEnd
+
+
+class BackgroundRelogin:
+    """Runs the re-login helper of one account out of sight, one run for the whole app.
+
+    Mirrors :class:`TerminalLauncher`, for a run that takes minutes: each run
+    has a worker thread, which starts the helper, waits for it, and asks the
+    store how the sign-in ended; the main-thread sync tick collects that with
+    :meth:`take`. One run is held from its :meth:`start` until its end was
+    taken, and a start in between is refused: the helper is one program for
+    every account, and would refuse a second run of itself minutes later.
+    :attr:`running` alone says which account is being signed in, and whoever
+    sees one there can :meth:`stop` it: the two begin and end together.
+
+    ``look(row)`` says whether the row's account still holds its slot and when
+    its sign-in ends, from one look at the store at that moment, and raises
+    when the store cannot be read. The rest are seams for tests, and the
+    waits, in seconds.
+    """
+
+    def __init__(
+        self,
+        logger,
+        *,
+        look: Callable[[ReloginRow], LoginExpiry],
+        start_process=None,
+        signal_process=None,
+        start_thread=None,
+        clock=time.monotonic,
+        now=time.time,
+        limit: float = RELOGIN_RUN_LIMIT,
+        stop_wait: float = RELOGIN_STOP_WAIT,
+        poll: float = 0.2,
+    ):
+        self._logger = logger
+        self._look = look
+        self._start_process = start_process or start_relogin_helper
+        self._signal_process = signal_process or signal_relogin_helper
+        self._start_thread = start_thread or (
+            lambda target: threading.Thread(target=target, daemon=True).start()
+        )
+        self._clock = clock
+        self._now = now
+        self._limit = limit
+        self._stop_wait = stop_wait
+        self._poll = poll
+        self._lock = threading.Lock()
+        self._row: ReloginRow | None = None  # of the run that is held; None: none is
+        self._stop = threading.Event()  # the same run's, a new one for each
+        self._done: ReloginDone | None = None  # its end, until the tick takes it
+
+    def start(self, row: ReloginRow, argv: list[str], before: float | None) -> bool:
+        """Begin a run of ``argv`` for the account of ``row``; False while one is held.
+
+        ``before`` is when the account's sign-in ends, read right before this
+        (None: its login carries no time).
+        """
+        with self._lock:
+            if self._row is not None:
+                return False
+            self._row, stop = row, threading.Event()
+            self._stop = stop
+        failure = None
+        try:
+            self._start_thread(lambda: self._work(row, before, lambda: self._run(row, argv, stop)))
+        except Exception as exc:
+            failure = _start_failure_name(exc)
+        if failure is not None:
+            self._work(row, before, lambda: ReloginRun.NOT_STARTED)
+            self._not_started(row, failure)  # last: were it to raise before, the run would have no end
+        return True
+
+    @property
+    def running(self) -> ReloginRow | None:
+        """The row of the run that is held, as it was clicked; None while none is."""
+        with self._lock:
+            return self._row
+
+    def stop(self, row: ReloginRow) -> None:
+        """End the run of ``row``, the very object :attr:`running` gave; nothing when it
+        is ending already, or when another run is held by now, or none."""
+        with self._lock:
+            if self._row is row:
+                self._stop.set()
+
+    @property
+    def stopping(self) -> bool:
+        """Whether the run that is held was told to stop."""
+        with self._lock:
+            return self._row is not None and self._stop.is_set()
+
+    @property
+    def ended(self) -> ReloginDone | None:
+        """The end of the run that is held, once it has one. The run stays held until
+        :meth:`take`: what the next start goes by is put right in between."""
+        with self._lock:
+            return self._done
+
+    def take(self) -> ReloginDone | None:
+        """Return the end of the run, once (main thread); the next one can start then."""
+        with self._lock:
+            done, self._done = self._done, None
+            if done is not None:
+                self._row = None
+            return done
+
+    def _not_started(self, row: ReloginRow, why: str) -> None:
+        self._logger.warning("The re-login helper of account %s could not be started: %s", row.num, why)
+
+    def _work(self, row: ReloginRow, before: float | None, go: Callable[[], ReloginRun]) -> None:
+        """One run: what ``go`` does, and then how the sign-in ended, whichever
+        way the run went. Whatever happens here, it comes to an end, or the
+        menu would say that the account is being signed in for good."""
+        run, failure = ReloginRun.ENDED, None
+        end = ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
+        try:
+            try:
+                run = go()
+            except Exception as exc:
+                failure = _failure_name(exc)
+            if failure is not None:
+                self._unforeseen(row, failure)
+            end = self._judge(row, before, run)
+        finally:
+            with self._lock:
+                self._done = ReloginDone(row, end)
+
+    def _unforeseen(self, row: ReloginRow, why: str) -> None:
+        self._logger.warning("The background sign-in of account %s stopped unexpectedly: %s", row.num, why)
+
+    def _run(self, row: ReloginRow, argv: list[str], stop: threading.Event) -> ReloginRun:
+        """Start the helper and wait for it to end, by itself or early.
+
+        Once it was started, whatever fails here ends it as a stop does: with
+        a helper that nobody waits for, the next run could start beside it.
+        """
+        deadline = self._clock() + self._limit
+        if dashboard_cwd() is None:
+            # As for the Terminal window (``_open_from_here``): the helper runs
+            # in this directory, and a relative path in its environment would
+            # lead nowhere.
+            self._not_started(row, DASHBOARD_CWD_GONE)
+            return ReloginRun.NOT_STARTED
+        failure = None
+        try:
+            proc = self._start_process(argv)
+        except Exception as exc:
+            failure = _start_failure_name(exc)
+        if failure is not None:
+            self._not_started(row, failure)
+            return ReloginRun.NOT_STARTED
+        run = ReloginRun.ENDED
+        try:
+            while proc.poll() is None:
+                if stop.wait(self._poll):
+                    early = ReloginRun.STOPPED
+                elif self._clock() >= deadline:
+                    early = ReloginRun.TIMED_OUT
+                else:
+                    continue
+                if proc.poll() is None:  # else it ended by itself since the last look
+                    run = early
+                    self._end_early(row, proc)
+                break
+        except Exception as exc:
+            failure = _failure_name(exc)
+        if failure is not None:
+            # Not one that was waited for, whose number is not its own any more, nor
+            # one that was to be ended early already: the steps are tried once.
+            if proc.returncode is None and run is ReloginRun.ENDED:
+                self._end_early(row, proc)
+            self._unforeseen(row, failure)  # last: were it to raise before, nobody would end the helper
+        # The status alone. It decides nothing, and the helper's output is not kept.
+        # Only a plain whole number is one; None is that of a helper no signal has ended.
+        status = proc.returncode
+        said = f"status {status}" if type(status) is int else "no status"
+        self._logger.info("The re-login helper of account %s ended with %s", row.num, said)
+        return run
+
+    def _end_early(self, row: ReloginRow, proc: subprocess.Popen) -> None:
+        """The terminate signal, a wait, and the kill signal for a helper that did not end.
+
+        A helper that is terminated can end its own work in its own order: the
+        sign-in it was at, its locks. A kill leaves that half done. One that
+        is still there after both waits is given up.
+
+        A signal that could not be sent does not end the wait: the helper may
+        end all the same, and a run left here would lose sight of it. The log
+        has a line for it, or nothing would say why a helper was given up. It
+        is written once the steps are over: were it to raise in between, the
+        steps that are left would not be tried.
+
+        A wait that fails says no more than one whose time ran out, that the
+        helper has not ended yet, and like it has no line. Each step is tried
+        once. When the helper's status is known by then it was waited for, and
+        its number is not its own any more: no signal follows.
+        """
+        failures = []
+        for kill in (False, True):
+            try:
+                self._signal_process(proc.pid, kill=kill)
+            except Exception as exc:
+                failures.append(_failure_name(exc))
+            try:
+                proc.wait(timeout=self._stop_wait)
+                break
+            except Exception:  # ``TimeoutExpired``, or an error of the wait itself
+                if proc.returncode is not None:
+                    break
+        for failure in failures:
+            self._logger.warning("The re-login helper of account %s could not be signalled: %s", row.num, failure)
+
+    def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:
+        """How the sign-in ended, as the store has it now (``relogin_end``).
+
+        One look gives the slot's holder and the time: in two, the slot could
+        change hands in between and another account's sign-in be told as this
+        one's. A store that cannot be read shows no new sign-in, nor that the
+        account moved: the sign-in did not finish as far as anyone can tell.
+        """
+        try:
+            found = self._look(row)
+            return relogin_end(
+                held=found.held, before=before, after=found.expires_at, now=self._now(), run=run
+            )
+        except Exception as exc:
+            failure = _failure_name(exc)  # its name alone: a message could quote what was read
+        self._logger.debug("How the sign-in of account %s ended could not be read: %s", row.num, failure)
+        return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
+
+
 # ---- notices ----------------------------------------------------------------------
 
 # The program that posts the notices: the system's script runner. Measured on
@@ -2306,6 +2836,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
             self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
             self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
+            # Runs a helper out of sight; the sync tick takes the end of a run.
+            # It alone knows which account is being signed in (``running``).
+            self._relogin_background = BackgroundRelogin(switcher._logger, look=self._relogin_look)
+            # The accounts whose last background sign-in did not finish
+            # (``_relogin_account``): the next click runs the helper in a
+            # Terminal window. In memory only.
+            self._relogin_marks: set = set()
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
             # never replace them.
@@ -2740,6 +3277,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._detect_active_change()
             self._drain_engine_events()
             self._drain_rename_outcomes()
+            self._drain_relogin_end()  # after the renames: its notice names the account
             if self._refresh_again and not self._refreshing:
                 self._refresh_again = False
                 fresh, self._fresh_again = self._fresh_again, False
@@ -3261,59 +3799,74 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             return menu
 
         def _relogin_menu(self, rumps, *, snap):
-            """One row for each account that can be signed in again (``relogin_rows``)."""
+            """One row for each account that can be signed in again (``relogin_rows``).
+
+            While one is being signed in, every row is off and a last row,
+            after a divider of its own, ends the sign-in; it is off too once
+            it was clicked. It is there with no account to show as well.
+            """
             menu = rumps.MenuItem("Re-login account")
-            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time())
+            running = self._relogin_background.running  # read once, for the rows and the last row alike
+            state = {} if running is None else {"signing_in": running}
+            rows = relogin_rows(snap, names_only=self.settings.show_names_only, now=time.time(), **state)
             if not rows:
                 menu.add(rumps.MenuItem("No account to sign in", callback=None))
-                return menu
+            failure = None
             try:
                 from claude_swap import menubar_panel_view as pv
 
                 titles = pv.relogin_titles(rows)
-            except Exception:
-                self.switcher._logger.debug("Re-login rows have no right column; plain titles", exc_info=True)
+            except Exception as e:
+                failure = _failure_name(e)  # its name alone, here and for one row: a message could quote the account
+            if failure is not None:
+                self.switcher._logger.debug("Re-login rows have no right column (%s); plain titles", failure)
                 titles = [None] * len(rows)
             for row, title in zip(rows, titles):
                 if row.divider_before:
                     menu.add(None)
                 menu.add(self._relogin_item(rumps, row, title))
+            if running is not None:
+                menu.add(None)
+                stopping = self._relogin_background.stopping  # clicked already: greyed until the end
+                stop = None if stopping else self._make_stop_relogin(running)
+                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=stop))
             return menu
 
         def _relogin_item(self, rumps, row, title):
             """The menu item of one Re-login row; ``title`` None: its plain title.
 
             The old menu is gone by now, so what AppKit refuses here costs
-            this row its columns or its spoken text and nothing else.
+            this row its columns or its spoken text and nothing else. A row
+            that is off has no click, and the system greys such an item.
             """
             def plain():
                 return rumps.MenuItem(
                     f"{row.account}  {row.time}".rstrip(),
-                    callback=self._make_relogin(row.num, row.email, row.org),
+                    callback=None if row.off else self._make_relogin(row),
                 )
+
+            def refused(step):
+                """The name of the error ``step`` ended in; None when it went well."""
+                try:
+                    step()
+                except Exception as e:
+                    return _failure_name(e)
+                return None
 
             logger = self.switcher._logger
             item = plain()
-            if title is not None:
-                try:
-                    item._menuitem.setAttributedTitle_(title)
-                except Exception:
-                    logger.debug("Re-login row %s has no right column; plain title", row.num, exc_info=True)
-                    try:
-                        # AppKit holds on to a title it refused and fails on
-                        # it again as it lays the menu out; None brings the
-                        # plain title back.
-                        item._menuitem.setAttributedTitle_(None)
-                    except Exception:
-                        logger.debug("Re-login row %s is made again", row.num, exc_info=True)
-                        # Never in a menu, so no purge would find it there.
-                        registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
-                        registry.pop(item._menuitem, None)
-                        item = plain()
-            try:
-                item._menuitem.setAccessibilityTitle_(row.spoken)
-            except Exception:
-                logger.debug("Re-login row %s has no spoken text of its own", row.num, exc_info=True)
+            if title is not None and (failure := refused(lambda: item._menuitem.setAttributedTitle_(title))):
+                logger.debug("Re-login row %s has no right column (%s); plain title", row.num, failure)
+                # AppKit holds on to a title it refused and fails on it again
+                # as it lays the menu out; None brings the plain title back.
+                if failure := refused(lambda: item._menuitem.setAttributedTitle_(None)):
+                    logger.debug("Re-login row %s is made again (%s)", row.num, failure)
+                    # Never in a menu, so no purge would find it there.
+                    registry = getattr(rumps.rumps.NSApp, "_ns_to_py_and_callback", {})
+                    registry.pop(item._menuitem, None)
+                    item = plain()
+            if failure := refused(lambda: item._menuitem.setAccessibilityTitle_(row.spoken)):
+                logger.debug("Re-login row %s has no spoken text of its own (%s)", row.num, failure)
             return item
 
         def _make_codex_rename(self):
@@ -3602,14 +4155,22 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # Opens on a worker thread; a failure surfaces via on_sync_tick.
             self._dashboard.start()
 
-        def _make_relogin(self, num, email, org):
+        def _make_relogin(self, row):
             def cb(_sender):
-                # Opens on a worker thread; a failure surfaces via on_sync_tick.
-                self._relogin.start(num, email, org)
+                # Runs on a worker thread; a failure surfaces via on_sync_tick.
+                self._relogin.start(row)
             return cb
 
-        def _open_relogin(self, num, email, org):
-            """Start the re-login of the account a row showed (the launcher's worker thread).
+        def _make_stop_relogin(self, row):
+            """The click that ends the background sign-in of ``row``, the run the menu
+            was drawn for, and no later one; its worker ends it, and the tick tells the end."""
+            def cb(_sender):
+                self._relogin_background.stop(row)
+                self._dirty = True  # greys the row on the next tick
+            return cb
+
+        def _open_relogin(self, row):
+            """Start the re-login of the account ``row`` showed (the launcher's worker thread).
 
             The row is as old as the last rebuild, so the store is asked again
             who holds the slot: nothing starts for an account that left it. A
@@ -3618,12 +4179,99 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             Which program runs is asked of the store as well, for the same
             reason: a login is blanked just when a sign-in ends. The login
             itself checks who signed in; this menu writes nothing.
+
+            ``relogin_route`` says where it runs. One click is worked on at a
+            time (the launcher's flag), and every run starts here, so none
+            starts between the look at ``running`` and the start.
             """
+            num = row.num
+            moved = f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+            if not self._relogin_held(row):
+                return False, moved
+            running = self._relogin_background.running is not None
+            program, cmd = (None, []) if running else self._relogin_program(num)
+            before = None
+
+            def read_before():
+                nonlocal before
+                try:
+                    found = self._relogin_look(row)
+                    before = found.expires_at
+                    return ReloginRead.DONE if found.held else ReloginRead.NOT_HELD
+                except Exception as e:
+                    failure = _failure_name(e)  # its name alone: a message could quote what was read
+                self.switcher._logger.debug(
+                    "When the sign-in of account %s ends could not be read: %s", num, failure
+                )
+                return ReloginRead.FAILED
+
+            account = self._relogin_account(row)
+            route = relogin_route(
+                running=running, program=program, marked=account in self._relogin_marks, read_before=read_before
+            )
+            if route is ReloginRoute.DROPPED:
+                return True, "a sign-in is running"
+            if route is ReloginRoute.REFUSED:
+                return False, moved
+            if route is ReloginRoute.HELPER_IN_BACKGROUND:
+                # A row of the run's own: ``stop`` goes by the object, and two
+                # clicks made on one drawn row bring the same one.
+                self._relogin_background.start(replace(row), cmd, before)
+                self._dirty = True  # after the start: a rebuild before it would show no sign-in
+                return True, "started in the background"
+            ok, message = open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+            if ok and route is ReloginRoute.HELPER_IN_TERMINAL:
+                self._relogin_marks.discard(account)
+            return ok, message
+
+        def _drain_relogin_end(self):
+            """Take the end of a background sign-in, once: the mark, a new
+            reading, the rows again, and one notice (the main thread).
+
+            The mark comes before the run is given free. A click that was on
+            its way asks for the run and then for the mark, on a thread of its
+            own: it is dropped, or it finds the mark as it is to be.
+            """
+            done = self._relogin_background.ended
+            if done is None:
+                return
+            row, end = done.row, done.end
+            self._dirty = True  # the next tick draws rows that can be clicked
+            if end.result is ReloginResult.DID_NOT_FINISH:
+                self._relogin_marks.add(self._relogin_account(row))
+            elif end.result is ReloginResult.SIGNED_IN_AGAIN:
+                self._relogin_marks.discard(self._relogin_account(row))
+            self._relogin_background.take()
+            if end.result is ReloginResult.SIGNED_IN_AGAIN:
+                # Another program wrote the login. The views' cache does not
+                # know of it, and a refresh already in flight may have read
+                # the old one: the bump drops its reading, as after a pause.
+                self.switcher.drop_login_cache()
+                with self._snapshot_lock:
+                    self._snapshot_gen += 1
+                self._request_refresh()
+            notify("claude-swap", *relogin_notice(
+                end, row, self.snapshot, names_only=self.settings.show_names_only, now=time.time()
+            ))
+
+        def _relogin_held(self, row):
+            """Whether the account of ``row`` still holds its slot, as the store has it now."""
             roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
-            if not self.switcher._holds_identity(roster.get(num) or {}, email, org):
-                return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+            return self.switcher._holds_identity(roster.get(row.num) or {}, row.email, row.org)
+
+        def _relogin_look(self, row):
+            """The same and when its sign-in ends, from one look (``LoginExpiry``)."""
+            return self.switcher.read_login_expires_at(row.num, row.email, row.org)
+
+        @staticmethod
+        def _relogin_account(row):
+            """What a mark is kept by: the account, whichever slot it is in."""
+            return row.email, row.org or ""
+
+        def _relogin_program(self, num):
+            """The program that renews account ``num`` and its command (``relogin_choice``)."""
             helper = self.settings.relogin_helper
-            cmd, problem = relogin_command(
+            program, cmd, problem = relogin_choice(
                 num, helper, live_signed_out=self._live_signed_out(num) if helper else None
             )
             if problem and (helper, problem) not in self._relogin_warned:
@@ -3631,7 +4279,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self.switcher._logger.warning(
                     "relogin_helper %r is not used (%s); running cswap login instead", helper, problem
                 )
-            return open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+            return program, cmd
 
         def _live_signed_out(self, num):
             """Whether account ``num`` is the one in use and signed out, as the
@@ -3639,11 +4287,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             try:
                 return self.switcher.live_login_signed_out(num)
             except Exception as e:
-                # The class alone: a message could quote what was read.
-                self.switcher._logger.debug(
-                    "The live login of account %s could not be read: %s", num, type(e).__name__
-                )
-                return None
+                failure = _failure_name(e)  # its name alone: a message could quote what was read
+            self.switcher._logger.debug("The live login of account %s could not be read: %s", num, failure)
+            return None
 
         def on_refresh_creds(self, _sender):
             if self.switcher._get_current_account() is None:
@@ -3703,6 +4349,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     self.switcher._logger.debug("Codex monitor did not stop in time; its child was killed")
             except Exception:
                 self.switcher._logger.debug("could not close the Codex monitor", exc_info=True)
+            # A background sign-in is left alone, neither waited for nor
+            # ended: its helper goes on in a session of its own, and the
+            # store has the result. No notice tells it.
             self._stop_engine()
             rumps.quit_application()
 

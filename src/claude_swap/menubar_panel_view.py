@@ -775,6 +775,11 @@ def relogin_titles(rows) -> list:
     and the times line up. A title takes the menu's own text colour, which the
     system changes for a highlighted row, by naming no colour; only the time
     of a row that is not due names one, the secondary.
+
+    A row that is off names one colour for both columns, the tertiary label
+    colour. It is the one the system gives the title of an item that is off
+    (read on macOS 27.3 from the view AppKit makes for a menu item, light and
+    dark), so such a row is the same grey as a plain item that is off.
     """
     if not rows:
         return []
@@ -791,13 +796,15 @@ def relogin_titles(rows) -> list:
     ])
     plain = {NSFontAttributeName: font, NSParagraphStyleAttributeName: style}
     dimmed = {**plain, NSForegroundColorAttributeName: NSColor.secondaryLabelColor()}
+    off = {**plain, NSForegroundColorAttributeName: NSColor.tertiaryLabelColor()}
     titles = []
     for row in rows:
-        title = NSMutableAttributedString.alloc().initWithString_attributes_(row.account, plain)
+        left, right = (off, off) if row.off else (plain, plain if row.due else dimmed)
+        title = NSMutableAttributedString.alloc().initWithString_attributes_(row.account, left)
         if row.time:
-            title.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
-                f"\t{row.time}", plain if row.due else dimmed
-            ))
+            title.appendAttributedString_(
+                NSAttributedString.alloc().initWithString_attributes_(f"\t{row.time}", right)
+            )
         titles.append(title)
     return titles
 

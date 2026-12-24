@@ -597,7 +597,13 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
+@dataclasses.dataclass(frozen=True)
+class LoginExpiry:
+    """What one look at the store says of an account in a slot
+    (:meth:`ClaudeAccountSwitcher.read_login_expires_at`)."""
 
+    held: bool  # the slot holds the account that was asked for; else nothing more was read
+    expires_at: float | None = None  # when its sign-in ends; None: its login carries no such time
 
 
 class ClaudeAccountSwitcher:
@@ -2905,6 +2911,77 @@ class ClaudeAccountSwitcher:
         if active.degraded or sentinel == USAGE_KEYCHAIN_UNAVAILABLE:
             return None
         return sentinel == USAGE_NO_CREDENTIALS
+
+    def read_login_expires_at(self, account_num: str, email: str, org: str | None) -> LoginExpiry:
+        """When the sign-in of the account ``(email, org)`` in slot
+        ``account_num`` ends, as the store has it now.
+
+        One read of the roster says whether the slot holds that account
+        (:meth:`_holds_identity`) and which login is its own. Asked in two,
+        the slot could change hands in between, and another account's time
+        would be taken for this one's. A slot that holds another account, or
+        none, is an answer (``held``) and no failure; no login is read then.
+
+        The time is the one a snapshot gives the slot
+        (``AccountSnapshot.login_expires_at``): from the live login for the
+        account in use (:meth:`_active_slot`), from the stored login for any
+        other. A snapshot's stored logins can be up to a minute old
+        (``credentials.BACKUP_READ_CACHE_TTL_S``); here each is read again,
+        for a caller that compares two answers with another program's sign-in
+        between them.
+
+        Raises when the read fails, which no time would hide: ConfigError for
+        the roster or the live config, CredentialReadError for the login
+        itself. A login can be stored in two places, a file and the Keychain,
+        and a failure of one counts as a failed read also when the other
+        answered: the one that failed can hold the newer login. For the live
+        login that is the Keychain, as in :meth:`live_login_signed_out`; for a
+        stored one it is the file, which wins over a Keychain copy.
+
+        A live login that could not be read for certain is a failed read for
+        every slot, not only for the one the live config names. Whose it is
+        decides which login is an account's own, and nobody knows that then:
+        a caller that compares two answers could have got them from two logins.
+        With ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` set the config alone decides
+        that (:meth:`_active_slot`), and the read fails for the account it names.
+
+        Writes nothing to the store, the Keychain or the config, fetches
+        nothing and takes no account lock, so it can run beside a snapshot
+        pass on another thread.
+        """
+        num = str(account_num)
+        data = self._get_sequence_data() or {}
+        if not self._holds_identity(data.get("accounts", {}).get(num) or {}, email, org):
+            return LoginExpiry(held=False)
+        named = self._identity_triple_of(
+            self._read_json(self._get_claude_config_path(), strict=True)
+        )
+        slot, active = None, None
+        if named is not None:
+            slot, active = self._active_slot(data, named[:2], cached=False)
+            # With the variable set that reads no live login and goes by the
+            # config alone. Without it, None is a read that raised.
+            by_login = not os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            if by_login and (active is None or active.degraded or active.value is None):
+                raise CredentialReadError("The login in use could not be read")
+        if slot == num:
+            if active is None:
+                active = self._read_active_credentials()
+            login, unreadable = active.value, active.degraded or active.value is None
+        else:
+            # Not the ``_ex`` read: its verdict is of the value it returns, and
+            # a file that failed is no part of it once the Keychain answered.
+            failed: list = []
+            login = self._store._read_account_credentials(num, email, failed)
+            unreadable = bool(failed)
+        if unreadable:
+            raise CredentialReadError(f"The login of Account-{num} could not be read")
+        return LoginExpiry(held=True, expires_at=oauth.login_expires_at_epoch(login))
+
+    def drop_login_cache(self) -> None:
+        """Forget the stored logins kept for views, so that the next snapshot
+        reads each again. For a caller that knows another program wrote one."""
+        self._store._drop_backup_read_cache()
 
     def has_live_login(self) -> bool:
         """Whether ``~/.claude.json`` carries any live account identity."""

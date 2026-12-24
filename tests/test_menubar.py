@@ -12,6 +12,7 @@ import ast
 import asyncio
 import concurrent.futures
 import configparser
+import contextlib
 import datetime as _dt
 import enum
 import errno
@@ -20,13 +21,17 @@ import logging
 import operator
 import os
 import plistlib
+import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import threading
+import time
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,8 +41,9 @@ import pytest
 from claude_swap import launch_agent, menubar, oauth, process_detection, spawn
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.locking import FileLock
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED, LoginExpiry
 from tests.conftest import RealStoreWriteBlocked
 
 
@@ -1177,6 +1183,160 @@ def test_relogin_rows_that_are_equal_follow_the_slot_number():
 def test_relogin_divider_only_between_two_groups_that_have_a_row(lefts, divider_at):
     rows = _relogin_rows(*(_login_row(str(i), left) for i, left in enumerate(lefts, 1)))
     assert [r.num for r in rows if r.divider_before] == ([] if divider_at is None else [divider_at])
+
+
+# --- the rows while one account is being signed in ------------------------------------
+
+def _roster():
+    return [
+        _login_row("1", 6 * _DAY, alias="Mon"),
+        _login_row("2", 20 * _DAY, alias="Wed"),
+        _login_row("3", 27 * _DAY, alias="Thu"),
+        _login_row("4", sentinel="re-login needed", alias="Fri"),
+        _login_row("5", alias="Sat"),
+    ]
+
+
+def _rows_while(signing_in, *accts, now=_NOW):
+    """The rows of ``accts`` while the account of the row ``signing_in`` is signed in."""
+    return menubar.relogin_rows(
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=now, signing_in=signing_in
+    )
+
+
+def _row_of(num, rows):
+    (row,) = [r for r in rows if r.num == num]
+    return row
+
+
+@pytest.mark.parametrize("num", ["1", "2", "3", "4", "5"])
+def test_the_running_row_keeps_its_place_and_says_so(num):
+    # Whichever row was clicked: the due one, the dead one, one in the middle,
+    # the last with no time at all.
+    idle = _relogin_rows(*_roster())
+    rows = _rows_while(_row_of(num, idle), *_roster())
+    assert [r.num for r in rows] == ["4", "1", "2", "3", "5"] == [r.num for r in idle]
+    assert [r.divider_before for r in rows] == [r.divider_before for r in idle]
+    for row, was in zip(rows, idle):
+        if row.num == num:
+            assert row.time == "signing in\u2026"  # one character, as in "Open dashboard\u2026"
+            assert row.spoken == f"{was.account}, signing in"
+        else:
+            assert (row.time, row.spoken) == (was.time, was.spoken)
+        assert (row.account, row.email, row.org, row.due) == (was.account, was.email, was.org, was.due)
+
+
+def test_every_row_is_off_while_one_runs_and_none_is_when_none_does():
+    idle = _relogin_rows(*_roster())
+    assert [r.off for r in idle] == [False] * 5
+    assert [r.off for r in _rows_while(idle[0], *_roster())] == [True] * 5
+
+
+def test_no_running_account_leaves_every_row_as_it_is():
+    assert _rows_while(None, *_roster()) == _relogin_rows(*_roster())
+
+
+@pytest.mark.parametrize("num", ["1", "4", "5"])
+def test_the_running_row_stays_when_its_new_login_shows_before_the_helper_has_ended(num):
+    # A helper stores the login first and ends some moments later. A refresh
+    # in between reads the new time, which would send the row to another place.
+    idle = _relogin_rows(*_roster())
+    renewed = [_login_row(num, 25 * _DAY, alias=a.alias) if a.number == num else a for a in _roster()]
+    assert [r.num for r in _relogin_rows(*renewed)] != [r.num for r in idle]  # premise
+    rows = _rows_while(_row_of(num, idle), *renewed)
+    assert [r.num for r in rows] == [r.num for r in idle]
+    assert [r.divider_before for r in rows] == [r.divider_before for r in idle]
+    assert _row_of(num, rows).time == "signing in\u2026"
+
+
+def test_the_running_row_stays_when_its_old_login_runs_out_while_it_runs():
+    # Account 2's sign-in is over at the click, and account 1's, second below
+    # it, is over eleven seconds later: two that are over go by their number.
+    accts = [_login_row("1", 10), _login_row("2", -1)]
+    idle = _relogin_rows(*accts)
+    assert [r.num for r in idle] == ["2", "1"]
+    assert [r.num for r in menubar.relogin_rows(
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=_NOW + 11
+    )] == ["1", "2"]  # premise
+    rows = _rows_while(_row_of("1", idle), *accts, now=_NOW + 11)
+    assert [(r.num, r.time) for r in rows] == [("2", "needed"), ("1", "signing in\u2026")]
+
+
+@pytest.mark.parametrize("num, changed, order", [
+    # Another program renews account 4, the first: the rows below it move up, the running one stays.
+    ("1", {"4": _login_row("4", 24 * _DAY, alias="Fri")}, ["2", "1", "4", "3", "5"]),
+    ("3", {"4": _login_row("4", 24 * _DAY, alias="Fri")}, ["1", "2", "4", "3", "5"]),
+    # The login of account 3, below it, is dead now.
+    ("2", {"3": _login_row("3", sentinel="re-login needed", alias="Thu")}, ["3", "4", "2", "1", "5"]),
+    # An account more, and accounts less: with no such place left, the last one.
+    ("2", {"6": _login_row("6", -5, alias="Sun")}, ["4", "6", "2", "1", "3", "5"]),
+    ("3", {"4": None, "5": None}, ["1", "2", "3"]),
+    ("5", {"1": None, "2": None, "3": None}, ["4", "5"]),
+    ("4", {"1": None, "2": None, "3": None, "5": None}, ["4"]),
+])
+def test_the_running_row_keeps_its_index_when_the_other_rows_change(num, changed, order):
+    idle = _relogin_rows(*_roster())
+    assert [r.num for r in idle] == ["4", "1", "2", "3", "5"]  # premise
+    after = {**{a.number: a for a in _roster()}, **changed}
+    rows = _rows_while(_row_of(num, idle), *(a for a in after.values() if a is not None))
+    assert [r.num for r in rows] == order
+    assert [r.index for r in rows] == list(range(len(rows)))
+
+
+def test_the_running_row_is_due_as_it_was_at_the_click_and_the_divider_goes_by_every_rows_own():
+    accts = [_login_row("1", 7 * _DAY + 60), _login_row("2", 7 * _DAY + 120), _login_row("3", 20 * _DAY)]
+    clicked = _relogin_rows(*accts)[0]
+    assert (clicked.num, clicked.due) == ("1", False)  # premise
+    rows = _rows_while(clicked, *accts, now=_NOW + 600)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("1", False, False), ("2", True, False), ("3", False, True),
+    ]
+    # Its new login shows, and it is due as it was all the same.
+    renewed = [_login_row("4", 25 * _DAY, alias="Fri") if a.number == "4" else a for a in _roster()]
+    rows = _rows_while(_row_of("4", _relogin_rows(*_roster())), *renewed)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("4", True, False), ("1", True, False), ("2", False, True), ("3", False, False), ("5", False, False),
+    ]
+
+
+def test_the_account_rows_have_one_divider_when_rows_on_both_sides_of_the_running_one_become_due():
+    # Three sign-ins of one evening: they come within seven days one after the other.
+    accts = [_login_row(n, 7 * _DAY + 60 * int(n)) for n in "123"] + [_login_row("4", 20 * _DAY)]
+    idle = _relogin_rows(*accts)
+    assert [(r.num, r.due, r.divider_before) for r in idle] == [(n, False, False) for n in "1234"]  # premise
+    rows = _rows_while(_row_of("2", idle), *accts, now=_NOW + 600)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("1", True, False), ("2", False, True), ("3", True, False), ("4", False, False),
+    ]
+    # With no sign-in running the same rows are in their own order, and have theirs where it always was.
+    assert [(r.num, r.due, r.divider_before) for r in _rows_while(None, *accts, now=_NOW + 600)] == [
+        ("1", True, False), ("2", True, False), ("3", True, False), ("4", False, True),
+    ]
+
+
+@pytest.mark.parametrize("holder", [
+    _login_row("1", 6 * _DAY, email="other@example.com", org="org-a"),
+    _login_row("1", 6 * _DAY, email="mon@example.com", org="org-b"),  # its address in another organization
+    _login_row("2", 6 * _DAY, email="mon@example.com", org="org-a"),  # it moved to another slot
+])
+def test_a_slot_that_changed_hands_does_not_say_it_is_being_signed_in(holder):
+    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email="mon@example.com", org="org-a"))
+    (row,) = _rows_while(clicked, holder)
+    assert (row.time, row.off) == ("6d 0h", True)  # but no second run can start
+
+
+def test_the_running_account_is_known_by_its_address_when_its_organization_was_not():
+    # As the click's own check of the roster has it (``_holds_identity``).
+    snap = menubar._adapt_snapshot(_FakeSnap([_login_row("1", 6 * _DAY)]))
+    del snap["orgs"]
+    (clicked,) = menubar.relogin_rows(snap, names_only=True, now=_NOW)
+    assert clicked.org is None  # premise
+    (row,) = _rows_while(clicked, _login_row("1", 6 * _DAY, org="org-a"))
+    assert row.time == "signing in\u2026"
+
+
+def test_the_row_that_ends_a_sign_in_has_its_title():
+    assert menubar.RELOGIN_STOP == "Stop signing in"
 
 
 def test_adapt_snapshot_names_the_api_key_slots():
@@ -2642,6 +2802,1667 @@ def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
     assert menubar.relogin_command("2", helper, live_signed_out=False) == ([helper, "2"], None)
 
 
+# --- where a click on a Re-login row runs ---------------------------------------------
+
+def test_relogin_choice_names_the_program_with_its_command(launched_as, tmp_path: Path):
+    usable, missing = str(_helper(tmp_path / "my tools")), str(tmp_path / "missing")
+    for helper, signed_out, program, cmd, problem in [
+        ("", None, "OWN", _own_command(launched_as), None),
+        (usable, False, "HELPER", [usable, "2"], None),
+        (usable, True, "OWN", _own_command(launched_as), None),
+        (usable, None, "OWN", _own_command(launched_as), None),
+        (missing, False, "OWN", _own_command(launched_as), "no such file"),
+    ]:
+        choice = menubar.relogin_choice("2", helper, live_signed_out=signed_out)
+        assert (choice[0].name, *choice[1:]) == (program, cmd, problem)
+        # The command and the problem are the ones every click has had.
+        assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (cmd, problem)
+
+
+def test_relogin_choice_goes_by_the_setting_and_not_by_the_commands_look(launched_as):
+    # The setting may name the tool itself: it is run as a helper all the same.
+    exe = _helper(Path(launched_as).parent)
+    exe = exe.rename(exe.with_name("cswap"))
+    program, cmd, problem = menubar.relogin_choice("2", str(exe), live_signed_out=False)
+    assert (program.name, cmd, problem) == ("HELPER", [str(exe), "2"], None)
+    assert cmd[0] == launched_as  # premise: one file for both
+
+
+def test_relogin_choice_judges_the_helper_once(launched_as, tmp_path: Path, monkeypatch):
+    # Asked twice, it could answer twice: the program and the command would disagree.
+    looked_at = []
+    monkeypatch.setattr(menubar, "relogin_helper_problem", looked_at.append)  # None: usable
+    menubar.relogin_choice("2", "/opt/renew-login", live_signed_out=False)
+    assert looked_at == ["/opt/renew-login"]
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_no_relogin_program_is_chosen_for_a_number_the_tool_does_not_write(launched_as, tmp_path: Path, num):
+    for helper in ("", str(_helper(tmp_path / "my tools"))):
+        with pytest.raises(ValueError, match="is not an account number. Nothing was started."):
+            menubar.relogin_choice(num, helper, live_signed_out=False)
+
+
+def _not_asked():
+    pytest.fail("the time the sign-in ends was read")
+
+
+@pytest.mark.parametrize("running, program, marked, read, route", [
+    # A sign-in is running: dropped, whatever else holds.
+    (True, "OWN", False, None, "DROPPED"),
+    (True, "OWN", True, None, "DROPPED"),
+    (True, "HELPER", False, None, "DROPPED"),
+    (True, "HELPER", True, None, "DROPPED"),
+    # The tool's own command needs a terminal, with a mark or without one.
+    (False, "OWN", False, None, "OWN_IN_TERMINAL"),
+    (False, "OWN", True, None, "OWN_IN_TERMINAL"),
+    # The helper, after a background sign-in that did not finish.
+    (False, "HELPER", True, None, "HELPER_IN_TERMINAL"),
+    # The slot changed hands since the click's own check of the roster: nothing runs for whoever is there.
+    (False, "HELPER", False, "NOT_HELD", "REFUSED"),
+    # The helper, when nobody could tell afterwards whether it did anything.
+    (False, "HELPER", False, "FAILED", "HELPER_IN_TERMINAL"),
+    (False, "HELPER", False, "DONE", "HELPER_IN_BACKGROUND"),
+])
+def test_where_a_relogin_click_runs(running, program, marked, read, route):
+    # The read asks the keychain, so it is made at the one step it decides.
+    answer = menubar.relogin_route(
+        running=running, program=menubar.ReloginProgram[program], marked=marked,
+        read_before=(lambda: menubar.ReloginRead[read]) if read else _not_asked,
+    )
+    assert answer is menubar.ReloginRoute[route]
+
+
+def test_a_relogin_click_has_five_answers_and_its_read_three():
+    assert [route.name for route in menubar.ReloginRoute] == [
+        "DROPPED", "REFUSED", "OWN_IN_TERMINAL", "HELPER_IN_TERMINAL", "HELPER_IN_BACKGROUND",
+    ]
+    assert [read.name for read in menubar.ReloginRead] == ["DONE", "NOT_HELD", "FAILED"]
+
+
+def test_a_relogin_click_is_dropped_before_a_program_is_chosen():
+    # The choice reads the store; a click that is dropped has no need of it.
+    route = menubar.relogin_route(running=True, program=None, marked=False, read_before=_not_asked)
+    assert route is menubar.ReloginRoute.DROPPED
+
+
+# --- how a background sign-in ended ---------------------------------------------------
+
+_RUNS = ["ENDED", "STOPPED", "TIMED_OUT", "NOT_STARTED"]  # by itself, by the person, by the limit, never
+
+
+@pytest.mark.parametrize("run", _RUNS)
+@pytest.mark.parametrize("held, before, after, result", [
+    # The account left its slot: nothing the store says of the slot counts.
+    (False, 100.0, 200.0, "ACCOUNT_MOVED"),
+    (False, None, 200.0, "ACCOUNT_MOVED"),
+    (False, 100.0, 100.0, "ACCOUNT_MOVED"),
+    (False, 100.0, None, "ACCOUNT_MOVED"),
+    (False, None, None, "ACCOUNT_MOVED"),
+    # The sign-in ends later than it did, or its end is known where it was not.
+    (True, 100.0, 200.0, "SIGNED_IN_AGAIN"),
+    (True, 100.0, 100.5, "SIGNED_IN_AGAIN"),
+    (True, None, 200.0, "SIGNED_IN_AGAIN"),
+    (True, 40.0, 100.0, "SIGNED_IN_AGAIN"),  # it was over at the click
+    # Nothing new was stored.
+    (True, 100.0, 100.0, "DID_NOT_FINISH"),
+    (True, 100.0, 99.5, "DID_NOT_FINISH"),
+    (True, 100.0, None, "DID_NOT_FINISH"),
+    (True, None, None, "DID_NOT_FINISH"),
+    # A sign-in that is over by now renews nothing, later than it was or not.
+    (True, 40.0, 45.0, "DID_NOT_FINISH"),
+    (True, 40.0, 50.0, "DID_NOT_FINISH"),  # over at this very moment
+    (True, None, 45.0, "DID_NOT_FINISH"),
+    (True, None, 50.0, "DID_NOT_FINISH"),
+])
+def test_how_a_background_sign_in_ended(held, before, after, result, run):
+    # The store decides, for each way the run itself can go. That way gives
+    # the reason of a sign-in that did not finish, and nothing else.
+    end = menubar.relogin_end(held=held, before=before, after=after, now=50.0, run=menubar.ReloginRun[run])
+    assert end == menubar.ReloginEnd(
+        menubar.ReloginResult[result],
+        reason=menubar.ReloginRun[run] if result == "DID_NOT_FINISH" else None,
+        ends_at=after if result == "SIGNED_IN_AGAIN" else None,
+    )
+
+
+def test_a_background_sign_in_has_three_ends_and_four_reasons():
+    assert [result.name for result in menubar.ReloginResult] == ["SIGNED_IN_AGAIN", "DID_NOT_FINISH", "ACCOUNT_MOVED"]
+    assert [run.name for run in menubar.ReloginRun] == _RUNS
+
+
+# --- what the notice at the end says --------------------------------------------------
+
+def _relogin_notice(
+    result, *, names_only=True, num="1", alias="Mon", email="mon@example.com", org="", by_now=None, **end
+):
+    """The notice for a click on account ``num``, when the menu holds the accounts
+    ``by_now`` at the tick (None: the one of the click, still in its slot)."""
+    (clicked,) = _relogin_rows(_login_row(num, 6 * _DAY, email=email, org=org))
+    accts = [_login_row(num, 6 * _DAY, alias=alias, email=email, org=org)] if by_now is None else by_now
+    return menubar.relogin_notice(
+        menubar.ReloginEnd(menubar.ReloginResult[result], **end), clicked,
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=names_only, now=_NOW,
+    )
+
+
+_AGAIN = "Click the account again to do it in a Terminal window."
+
+
+@pytest.mark.parametrize("names_only, alias, account", [
+    (True, "Mon", "Mon"),
+    (False, "Mon", "Mon (mon@example.com)"),  # one space: the name stands in a sentence
+    (True, None, "mon@example.com"),   # no alias: its address is its name, as in the rows
+    (False, None, "mon@example.com"),
+])
+def test_the_notices_of_a_background_sign_in(names_only, alias, account):
+    how = {"names_only": names_only, "alias": alias}
+    assert _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + 27 * _DAY + 23 * _HOUR, **how) == (
+        f"{account} is signed in again",
+        "The sign-in lasts 27d 23h. You can close its browser window.",
+    )
+    for run, message in [
+        ("STOPPED", f"It was stopped. {_AGAIN}"),
+        ("TIMED_OUT", f"It took longer than 30 minutes. {_AGAIN}"),
+        ("NOT_STARTED", f"The helper could not be started. {_AGAIN}"),
+        ("ENDED", _AGAIN),
+    ]:
+        assert _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun[run], **how) == (
+            f"The sign-in of {account} did not finish", message,
+        )
+    # By its number: the account it was is no longer there to be named.
+    assert _relogin_notice("ACCOUNT_MOVED", **how) == (
+        "The sign-in of account 1 did not finish",
+        "The account was removed or moved while it ran.",
+    )
+
+
+_OTHER = _login_row("1", 20 * _DAY, alias="Tue", email="tue@example.com", org="org-a")
+
+
+@pytest.mark.parametrize("names_only, name", [(True, "Mon"), (False, "Mon (mon@example.com)")])
+@pytest.mark.parametrize("by_now", [
+    [_OTHER, _login_row("4", 6 * _DAY, alias="Mon", email="mon@example.com", org="org-a")],
+    # Its address is in its old slot too, in another organization: that is another account.
+    [
+        _login_row("1", 6 * _DAY, alias="Wed", email="mon@example.com", org="org-b"),
+        _login_row("4", 6 * _DAY, alias="Mon", email="mon@example.com", org="org-a"),
+    ],
+], ids=["another address in its slot", "its address in another organization"])
+def test_a_notice_names_an_account_that_changed_its_slot_as_its_row_does(by_now, names_only, name):
+    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{name} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.ENDED, **how)
+    assert subtitle == f"The sign-in of {name} did not finish"
+
+
+@pytest.mark.parametrize("names_only", [True, False])
+@pytest.mark.parametrize("by_now", [
+    [], [_OTHER], [_login_row("1", 6 * _DAY, alias="Wed", email="mon@example.com", org="org-b")],
+], ids=["no account", "another address in its slot", "its address in another organization"])
+def test_a_notice_names_an_account_the_menu_does_not_hold_by_its_number_alone(by_now, names_only):
+    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    assert _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + 27 * _DAY + 23 * _HOUR, **how) == (
+        "Account 1 is signed in again", "The sign-in lasts 27d 23h. You can close its browser window.",
+    )
+    for reason, said in [
+        ("STOPPED", "It was stopped. "), ("TIMED_OUT", "It took longer than 30 minutes. "),
+        ("NOT_STARTED", "The helper could not be started. "), ("ENDED", ""),
+    ]:
+        assert _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun[reason], **how) == (
+            "The sign-in of account 1 did not finish", f"{said}{_AGAIN}",
+        )
+    assert _relogin_notice("ACCOUNT_MOVED", **how) == (
+        "The sign-in of account 1 did not finish", "The account was removed or moved while it ran.",
+    )
+
+
+@pytest.mark.parametrize("names_only", [True, False])
+@pytest.mark.parametrize("first, second", [(None, "Wed"), ("Mon", "Wed"), ("Mon", None)])
+@pytest.mark.parametrize("nums, clicked", [(("1", "3"), "1"), (("1", "3"), "3"), (("3", "4"), "1")], ids=[
+    "in its slot, listed first, and another", "in its slot, listed second, and another", "in two others",
+])
+def test_a_notice_names_an_account_in_two_slots_as_the_clicked_row_does_while_it_is_there(
+    nums, clicked, first, second, names_only
+):
+    # A roster edited by hand can hold one account twice. What the person
+    # clicked is a row; with that row gone, either of the others could be meant.
+    # A row with no name of its own shows its address, whatever the other one's name is.
+    aliases = {nums[0]: first, nums[1]: second}
+    by_now = [_login_row(n, 6 * _DAY, alias=aliases[n], email="mon@example.com", org="org-a") for n in nums]
+    how = {"num": clicked, "org": "org-a", "by_now": by_now, "names_only": names_only}
+    rows = {row.num: row.account.split()[1:] for row in _relogin_rows(*by_now, names_only=names_only)}
+    name = " ".join(rows[clicked]) if clicked in rows else None
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{name or 'Account 1'} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.ENDED, **how)
+    assert subtitle == f"The sign-in of {name or 'account 1'} did not finish"
+
+
+@pytest.mark.parametrize("nums, clicked, name", [
+    (("1", "3"), "1", "in slot 1"),  # still in the slot that was clicked, whoever else has its address,
+    (("1", "3"), "3", "in slot 3"),  # and whichever of the two is listed first
+    (("3",), "1", "in slot 3"),
+    (("3", "4"), "1", "Account 1"),  # either could be the one
+])
+def test_a_notice_for_an_account_known_by_its_address_alone_names_one_that_fits_for_certain(nums, clicked, name):
+    (clicked,) = _relogin_rows(_login_row(clicked, 6 * _DAY, email="mon@example.com"))
+    accts = [_login_row(n, 6 * _DAY, alias=f"in slot {n}", email="mon@example.com", org=f"org-{n}") for n in nums]
+    subtitle, _message = menubar.relogin_notice(
+        menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_NOW + _DAY), replace(clicked, org=None),
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=_NOW,
+    )
+    assert subtitle == f"{name} is signed in again"
+
+
+@pytest.mark.parametrize("left, shown", [
+    (27 * _DAY + 23 * _HOUR + 59 * 60, "27d 23h"), (5 * _HOUR + 12 * 60, "5h 12m"), (45 * 60, "45m"),
+])
+def test_a_notice_says_the_time_as_the_rows_do(left, shown):
+    _subtitle, message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + left)
+    assert message == f"The sign-in lasts {shown}. You can close its browser window."
+    assert _relogin_rows(_login_row("1", left))[0].time == shown
+
+
+@pytest.mark.parametrize("alias, email, account", [
+    ("Mon\tday\r\n\x1b\u2028work", "fri\n@example.com", "Mon day work (fri @example.com)"),
+    ("Mon   day \t work", "fri@example.com", "Mon day work (fri@example.com)"),  # spaces of the name's own
+])
+def test_a_notice_names_the_account_on_one_line_with_single_spaces(alias, email, account):
+    how = {"alias": alias, "email": email, "names_only": False}
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{account} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.STOPPED, **how)
+    assert subtitle == f"The sign-in of {account} did not finish"
+    # The row's own words, but for the spaces: a menu's columns keep theirs.
+    (row,) = _relogin_rows(_login_row("4", 20 * _DAY, alias=alias, email=email), names_only=False)
+    assert "  (" in row.account and row.account.split()[1:] == account.split()
+
+
+def test_the_notices_carry_no_long_dash():
+    texts = [_relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY), _relogin_notice("ACCOUNT_MOVED")] + [
+        _relogin_notice("DID_NOT_FINISH", reason=run) for run in menubar.ReloginRun
+    ]
+    assert all(ord(ch) < 128 for text in texts for part in text for ch in part)
+
+
+# --- the helper in the background: one run at a time ----------------------------------
+#
+# Two kinds of test. With a stand-in for the process (``_Child``) they pin what
+# the run does and in which order, on every system. With a real process, a small
+# program the test writes, they pin what the system makes of it.
+
+_ROW = menubar.ReloginRow(
+    num="2", email="b@example.com", org="", account="2  Wed", time="needed", spoken="2  Wed, re-login needed", due=True
+)
+_HELPER = "/opt/my tools/renew-login"
+_SESSIONS = hasattr(os, "setsid")  # a process can be given a session, and with it a group, of its own
+needs_sessions = pytest.mark.skipif(not _SESSIONS, reason="needs sessions, process groups and a terminate signal")
+
+
+class _Child:
+    """The helper's process: it ends by itself with ``status``, or when it is sent a signal of ``ends_on``."""
+
+    pid = 4242
+
+    def __init__(self, status=None, ends_on=("terminate", "kill")):
+        self.returncode, self._ends_on = status, ends_on
+        self.seen = []  # ("terminate" | "kill", pid) and ("wait", seconds), in their order
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.seen.append(("wait", timeout))
+            raise subprocess.TimeoutExpired("the helper", timeout)
+        return self.returncode
+
+    def signalled(self, pid, *, kill):
+        name = "kill" if kill else "terminate"
+        self.seen.append((name, pid))
+        if name in self._ends_on:
+            self.returncode = {"terminate": -15, "kill": -9}[name]
+
+
+def _nothing_new(_row):
+    """What the store says of an account that is still in its slot, whose login carries no time."""
+    return LoginExpiry(held=True)
+
+
+def _run_with(child, **how):
+    """A run object whose helper is ``child``, and the worker threads it asked for."""
+    threads = _ManualThreads()
+    how = {
+        "look": _nothing_new, "start_process": lambda _argv: child, "signal_process": child.signalled,
+        "start_thread": threads, "now": lambda: _NOW, "poll": 0, **how,
+    }
+    return menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how), threads
+
+
+def _over(runs, threads, *, before=None, stopped=False):
+    """The end of one whole run of account 2."""
+    assert runs.start(_ROW, [_HELPER, "2"], before) is True
+    if stopped:
+        runs.stop(_ROW)
+    threads.run_all()
+    done = runs.take()
+    assert done.row is _ROW
+    return done.end
+
+
+def _did_not_finish(run):
+    return menubar.ReloginEnd(menubar.ReloginResult.DID_NOT_FINISH, reason=menubar.ReloginRun[run])
+
+
+def test_a_background_run_is_the_helpers_command_on_a_thread_of_its_own():
+    started = []
+    child = _Child(status=0)
+    runs, threads = _run_with(child, start_process=lambda argv: started.append(argv) or child)
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    assert started == [] and runs.take() is None  # the click has returned, and nothing ran on its thread
+    threads.run_all()
+    assert started == [[_HELPER, "2"]]
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))
+    assert runs.take() is None  # told once
+
+
+def test_a_second_start_while_one_runs_starts_no_process():
+    started = []
+    child = _Child(status=0)
+    runs, threads = _run_with(child, start_process=lambda argv: started.append(argv) or child)
+    other = replace(_ROW, num="3", email="c@example.com")
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    assert runs.start(other, [_HELPER, "3"], None) is False  # before its process is there,
+    threads.run_all()
+    assert runs.start(other, [_HELPER, "3"], None) is False  # and until its end was told
+    assert threads.targets == [] and started == [[_HELPER, "2"]]
+    assert runs.take().row is _ROW
+    assert runs.start(other, [_HELPER, "3"], None) is True
+    threads.run_all()
+    assert started == [[_HELPER, "2"], [_HELPER, "3"]] and runs.take().row is other
+
+
+def test_the_run_object_says_which_account_is_being_signed_in_until_its_end_was_taken():
+    child = _Child(status=0)
+    runs, threads = _run_with(child)
+    assert runs.running is None
+    runs.start(_ROW, [_HELPER, "2"], None)
+    assert runs.running is _ROW
+    runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None)  # refused, and it changes nothing
+    assert runs.running is _ROW
+    assert runs.ended is None
+    threads.run_all()
+    end = runs.ended
+    assert end is not None and runs.running is _ROW  # it has ended, and nobody was told: a look does not take it
+    assert runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None) is False
+    assert runs.take() is end
+    assert runs.running is None and runs.ended is None
+
+
+def test_a_stop_as_soon_as_an_account_is_being_signed_in_ends_the_run():
+    # The thread of the start is held before the worker is there, and another
+    # one sees the running sign-in and stops it.
+    child, threads = _Child(), []
+
+    def start_thread(target):
+        assert runs.running is _ROW
+        runs.stop(_ROW)
+        threads.append(target)
+
+    runs, _threads = _run_with(child, start_thread=start_thread)
+    runs.start(_ROW, [_HELPER, "2"], None)
+    assert runs.stopping is True
+    threads.pop()()
+    assert runs.take().end == _did_not_finish("STOPPED")
+    assert child.seen == [("terminate", 4242)]
+
+
+_LATER, _SAME = _NOW + 27 * _DAY, _NOW + 6 * _DAY
+
+
+@pytest.mark.parametrize("how, reason, status", [
+    ("status 0", "ENDED", 0), ("status 3", "ENDED", 3), ("a stop", "STOPPED", -15), ("the limit", "TIMED_OUT", -15),
+    ("no start", "NOT_STARTED", "OSError (errno 8)"), ("no thread", "NOT_STARTED", "RuntimeError"),
+])
+@pytest.mark.parametrize("held, before, after, result", [
+    (True, _SAME, _LATER, "SIGNED_IN_AGAIN"),
+    (True, None, _LATER, "SIGNED_IN_AGAIN"),
+    (True, _SAME, _SAME, "DID_NOT_FINISH"),
+    (True, _NOW - 90, _NOW - 60, "DID_NOT_FINISH"),  # later than it was, and over all the same
+    (True, _SAME, None, "DID_NOT_FINISH"),
+    (False, _SAME, _LATER, "ACCOUNT_MOVED"),
+])
+def test_the_store_says_how_a_background_run_ended(caplog, held, before, after, result, how, reason, status):
+    # Whatever the helper's exit status was, and however the run itself went.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child, asked = _Child(status if reason == "ENDED" else None), []
+
+    def look(row):
+        # Whatever the login of the account that is there says, when that is another one.
+        assert child.returncode is not None or reason == "NOT_STARTED"  # it had ended by then
+        return asked.append(row) or LoginExpiry(held=held, expires_at=after)
+
+    def refuse(_argv):
+        raise OSError(8, "Exec format error", _HELPER)
+
+    def no_threads(_target):
+        raise RuntimeError("can't start new thread")
+
+    extra = {
+        "the limit": {"limit": 0}, "no start": {"start_process": refuse}, "no thread": {"start_thread": no_threads},
+    }.get(how, {})
+    runs, threads = _run_with(child, look=look, **extra)
+    assert _over(runs, threads, before=before, stopped=reason == "STOPPED") == menubar.ReloginEnd(
+        menubar.ReloginResult[result],
+        reason=menubar.ReloginRun[reason] if result == "DID_NOT_FINISH" else None,
+        ends_at=after if result == "SIGNED_IN_AGAIN" else None,
+    )
+    assert asked == [_ROW]  # one look: the slot's holder and the time are of one moment
+    said = [(r.levelname, r.getMessage()) for r in caplog.records]
+    if reason == "NOT_STARTED":
+        assert said == [("WARNING", f"The re-login helper of account 2 could not be started: {status}")]
+    else:
+        assert said == [("INFO", f"The re-login helper of account 2 ended with status {status}")]
+
+
+def test_the_limit_of_a_run_is_thirty_minutes_and_the_wait_after_the_terminate_signal_twenty_seconds():
+    clock = iter([100.0, 100.0, 100.0 + 1799, 100.0 + 1800])
+    child = _Child(ends_on=("kill",))
+    runs, threads = _run_with(child, clock=lambda: next(clock))
+    assert _over(runs, threads) == _did_not_finish("TIMED_OUT")
+    assert next(clock, None) is None  # premise: it was asked until the thirty minutes were over
+    assert child.seen == [("terminate", 4242), ("wait", 20), ("kill", 4242)]
+
+
+@pytest.mark.parametrize("ends_on, seen", [
+    (("terminate", "kill"), [("terminate", 4242)]),  # one that ends in time gets no kill
+    (("kill",), [("terminate", 4242), ("wait", 5), ("kill", 4242)]),
+    ((), [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)]),  # nothing more can be done
+])
+def test_a_stop_is_the_terminate_signal_then_a_wait_then_the_kill_signal(ends_on, seen):
+    child = _Child(ends_on=ends_on)
+    runs, threads = _run_with(child, stop_wait=5)
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == seen
+
+
+@pytest.mark.parametrize("early", ["a stop", "the limit"])
+def test_a_helper_that_has_ended_by_itself_when_it_is_to_be_ended_early_is_not_signalled(caplog, early):
+    # It ends between the look that found it running and the wake for the stop or the limit.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child()
+
+    def poll():
+        found, child.returncode = child.returncode, 3
+        return found
+
+    child.poll = poll
+    runs, threads = _run_with(child, **({} if early == "a stop" else {"limit": 0}))
+    assert _over(runs, threads, stopped=early == "a stop") == _did_not_finish("ENDED")
+    assert child.seen == []
+    assert caplog.messages == ["The re-login helper of account 2 ended with status 3"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("no"), OSError(errno.EINVAL, "Invalid argument"), AttributeError("no")])
+@pytest.mark.parametrize("ends_on, seen, status", [
+    (("terminate", "kill"), [("terminate", 4242)], "status -15"),  # the call raised, and the signal arrived all the same
+    (("kill",), [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ((), [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),
+])
+def test_an_error_of_a_signal_call_does_not_end_the_wait_for_the_helper(caplog, error, ends_on, seen, status):
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child(ends_on=ends_on)
+
+    def signal_process(pid, *, kill):
+        child.signalled(pid, kill=kill)
+        raise error
+
+    runs, threads = _run_with(child, signal_process=signal_process, stop_wait=5)
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == seen
+    signals = len([name for name, _value in seen if name != "wait"])
+    failed = ("WARNING", f"The re-login helper of account 2 could not be signalled: {type(error).__name__}")
+    ended = ("INFO", f"The re-login helper of account 2 ended with {status}")
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [failed] * signals + [ended]
+
+
+@pytest.mark.parametrize("refused, seen, status", [
+    ("terminate", [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ("kill", [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),
+])
+@pytest.mark.parametrize("error, news", [
+    # The system's two answers for a helper that has already ended.
+    (ProcessLookupError(errno.ESRCH, "No such process"), None),
+    (PermissionError(errno.EPERM, "Operation not permitted"), None),
+    # Any other says why a helper may still be there.
+    (OSError(errno.EINVAL, "Invalid argument"), "OSError"),
+    (InterruptedError(errno.EINTR, "Interrupted system call"), "InterruptedError"),
+    (RuntimeError("no"), "RuntimeError"),
+])
+def test_a_signal_the_system_refuses_is_told_once_unless_it_says_that_the_helper_has_ended(
+    relogin_log, monkeypatch, error, news, refused, seen, status
+):
+    # The module's own signal function, with stand-ins for the system's calls:
+    # Windows has no group to signal and no kill signal, and gets those too.
+    child = _Child(ends_on=("kill",) if refused == "terminate" else ())
+
+    def call(name):
+        def called(pid, _sig):
+            child.signalled(pid, kill=name == "kill")
+            if name == refused:
+                raise error
+        return called
+
+    monkeypatch.setattr(os, "kill", call("terminate"))
+    monkeypatch.setattr(os, "killpg", call("kill"), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
+    runs, threads = _run_with(child, signal_process=None, stop_wait=5)
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == seen  # it was waited for as after any other signal
+    told = [("WARNING", f"The re-login helper of account 2 could not be signalled: {news}")] if news else []
+    assert [(r.levelname, r.getMessage()) for r in relogin_log.records] == [
+        *told, ("INFO", f"The re-login helper of account 2 ended with {status}"),
+    ]
+
+
+@pytest.mark.parametrize("held, after, end", [
+    (True, _LATER, menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_LATER)),
+    (True, _SAME, menubar.ReloginEnd(menubar.ReloginResult.DID_NOT_FINISH, reason=menubar.ReloginRun.TIMED_OUT)),
+    (False, None, menubar.ReloginEnd(menubar.ReloginResult.ACCOUNT_MOVED)),
+])
+def test_a_helper_that_is_still_there_after_both_waits_is_given_up_and_judged_as_any_other(caplog, held, after, end):
+    # Rows that say "signing in" for the life of the app would be worse.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child(ends_on=())
+    runs, threads = _run_with(
+        child, limit=0, stop_wait=5, look=lambda _row: LoginExpiry(held=held, expires_at=after)
+    )
+    assert _over(runs, threads, before=_SAME) == end
+    assert child.returncode is None  # premise: it still runs
+    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True  # and the next click can start one
+
+
+def test_a_second_stop_does_nothing():
+    child = _Child(ends_on=("kill",))
+    runs, threads = _run_with(child, stop_wait=5)
+    child.wait, wait = lambda timeout: runs.stop(_ROW) or wait(timeout), child.wait  # during the wait of the first
+    assert runs.start(_ROW, [_HELPER, "2"], None) and runs.stopping is False
+    runs.stop(_ROW)
+    runs.stop(_ROW)
+    assert runs.stopping is True
+    threads.run_all()
+    assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242)]
+    assert runs.stopping is True  # until its end was told
+    assert runs.take().end == _did_not_finish("STOPPED")
+    assert runs.stopping is False
+    runs.stop(_ROW)  # and with none running there is nothing to stop
+    assert runs.stopping is False
+    child.returncode = None
+    assert runs.start(_ROW, [_HELPER, "2"], None) and runs.stopping is False
+
+
+def test_a_stop_is_for_the_run_it_names_and_for_no_other():
+    # A run is told by its row, the object and not what it says: the next run
+    # of the same account can have one that reads the same.
+    runs, _threads = _run_with(_Child())
+    assert runs.start(_ROW, [_HELPER, "2"], None)
+    for of_another in (replace(_ROW, num="3"), replace(_ROW)):
+        runs.stop(of_another)
+        assert runs.stopping is False
+    runs.stop(_ROW)
+    assert runs.stopping is True
+
+
+def test_a_stop_during_the_wait_after_the_limit_leaves_the_limits_reason():
+    child = _Child(ends_on=("kill",))
+    runs, threads = _run_with(child, limit=0, stop_wait=5)
+    child.wait, wait = lambda timeout: runs.stop(_ROW) or wait(timeout), child.wait
+    assert _over(runs, threads) == _did_not_finish("TIMED_OUT")
+    assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242)]
+
+
+def test_a_working_directory_that_is_gone_refuses_the_start(monkeypatch, caplog):
+    # As it does for the Terminal window (``_open_from_here``).
+    monkeypatch.setattr(menubar, "dashboard_cwd", lambda: None)
+    runs, threads = _run_with(_Child(), start_process=lambda _argv: pytest.fail("a process was started"))
+    assert _over(runs, threads) == _did_not_finish("NOT_STARTED")
+    assert caplog.messages == [f"The re-login helper of account 2 could not be started: {menubar.DASHBOARD_CWD_GONE}"]
+
+
+def test_a_run_whose_thread_cannot_start_has_an_end_all_the_same(caplog):
+    # How it ended is the store's to say, as for every other run (above).
+    def no_threads(_target):
+        raise RuntimeError("can't start new thread")
+
+    runs, _threads = _run_with(
+        _Child(), start_thread=no_threads, start_process=lambda _argv: pytest.fail("a process was started")
+    )
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("NOT_STARTED"))
+    assert caplog.messages == ["The re-login helper of account 2 could not be started: RuntimeError"]
+
+
+def test_a_run_whose_thread_cannot_start_has_its_end_before_the_line_about_it_is_written(monkeypatch):
+    # Else a log that raises would leave the run held with no end, and no click could start another.
+    threads, refusals = _ManualThreads(), [RuntimeError("can't start new thread")]
+    at_the_line = []  # the end of the run, as it was when the line was to be written
+
+    def start_thread(target):
+        if refusals:
+            raise refusals.pop()
+        threads(target)
+
+    def warning(*_args):
+        at_the_line.append(runs.ended)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    runs, _threads = _run_with(_Child(status=0), start_thread=start_thread)
+    with pytest.raises(OSError, match="No space left on device"):  # the one who asked for the start gets it
+        runs.start(_ROW, [_HELPER, "2"], None)
+    assert at_the_line == [menubar.ReloginDone(_ROW, _did_not_finish("NOT_STARTED"))]
+    assert runs.running is _ROW
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("NOT_STARTED"))
+    assert _over(runs, threads) == _did_not_finish("ENDED")  # and the next start is a run as any other
+
+
+def test_a_store_that_cannot_be_read_at_the_end_shows_no_new_sign_in(caplog):
+    # Nor does it show that the account moved. The error's own words can quote what was read.
+    def torn(_row):
+        raise ClaudeSwitchError("b@example.com could not be read")
+
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    runs, threads = _run_with(_Child(status=0), look=torn)
+    assert _over(runs, threads, before=_SAME) == _did_not_finish("ENDED")
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("INFO", "The re-login helper of account 2 ended with status 0"),
+        ("DEBUG", "How the sign-in of account 2 ended could not be read: ClaudeSwitchError"),
+    ]
+
+
+@pytest.mark.parametrize("after, end", [
+    (_SAME, menubar.ReloginEnd(menubar.ReloginResult.DID_NOT_FINISH, reason=menubar.ReloginRun.ENDED)),
+    (_LATER, menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_LATER)),  # the store decides here too
+])
+def test_a_run_that_fails_in_an_unforeseen_way_still_ends(caplog, after, end):
+    # Without an end the menu would say "signing in" until the app is quit.
+    def broken():
+        raise RuntimeError("no such process")
+
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child()
+    child.poll = broken
+    runs, threads = _run_with(child, look=lambda _row: LoginExpiry(held=True, expires_at=after))
+    assert _over(runs, threads, before=_SAME) == end
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("WARNING", "The background sign-in of account 2 stopped unexpectedly: RuntimeError"),
+        ("INFO", "The re-login helper of account 2 ended with status -15"),  # it was ended: see below
+    ]
+
+
+# No helper is left unwatched: the next run could start beside it. Below, a call
+# of the run's, or on its helper, raises whenever it is made while the helper lives.
+
+_each_way_it_ends = pytest.mark.parametrize("ends_on, steps, status", [
+    (("terminate", "kill"), [("terminate", 4242)], "status -15"),
+    (("kill",), [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ((), [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),  # each step once, and no more
+], ids=["on the terminate signal", "on the kill signal", "on neither"])
+
+
+def _end_step_by_step(child, *, stopped, wait_fails=False, **how):
+    """The end of a whole run whose helper is ``child``; its steps, the look at the store too, are in ``child.seen``.
+
+    At each step a tick comes, and a click for another account: no run starts
+    for it. With ``wait_fails`` a wait raises, and not because its time ran out.
+    """
+    wait, started = child.wait, []
+
+    def failing_wait(timeout):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            return wait(timeout)
+        raise OSError(errno.EIO, "no answer")
+
+    def a_tick_and_a_click():
+        runs.take()
+        started.append(runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None))
+
+    def signal_process(pid, *, kill):
+        a_tick_and_a_click()
+        child.signalled(pid, kill=kill)
+
+    def look(_row):
+        a_tick_and_a_click()
+        child.seen.append("the store")
+        return LoginExpiry(held=True)
+
+    if wait_fails:
+        child.wait = failing_wait
+    runs, threads = _run_with(child, look=look, signal_process=signal_process, stop_wait=5, **how)
+    end = _over(runs, threads, stopped=stopped)
+    assert not any(started)
+    return end
+
+
+@_each_way_it_ends
+def test_an_error_of_the_wait_for_a_helper_counts_as_not_ended_yet(caplog, ends_on, steps, status):
+    # The next step follows, as after a wait whose time ran out.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child = _Child(ends_on=ends_on)
+    assert _end_step_by_step(child, stopped=True, wait_fails=True) == _did_not_finish("STOPPED")
+    assert child.seen == [*steps, "the store"]
+    assert caplog.messages == [f"The re-login helper of account 2 ended with {status}"]
+
+
+@pytest.mark.parametrize("status", [0, -15])
+def test_a_wait_that_fails_with_the_status_of_the_helper_known_is_the_last_step(caplog, status):
+    # The helper was waited for by then: its number can be another process's.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child = _Child(ends_on=())
+
+    def wait(timeout):
+        child.seen.append(("wait", timeout))
+        child.returncode = status
+        raise OSError(errno.EIO, "no answer")
+
+    child.wait = wait
+    assert _end_step_by_step(child, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == [("terminate", 4242), ("wait", 5), "the store"]
+    assert caplog.messages == [f"The re-login helper of account 2 ended with status {status}"]
+
+
+@_each_way_it_ends
+@pytest.mark.parametrize("wait_fails", [False, True])
+@pytest.mark.parametrize("call, answers, stopped", [
+    pytest.param("poll", [], False, id="at the first look at it"),
+    pytest.param("clock", [100.0], False, id="at the clock"),  # the first answer is for the thirty minutes
+    pytest.param("poll", [None], True, id="at the look before a stop"),
+])
+def test_a_run_that_fails_once_its_helper_was_started_ends_it_as_a_stop_does(
+    caplog, ends_on, steps, status, wait_fails, call, answers, stopped
+):
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child, left = _Child(ends_on=ends_on), iter(answers)
+
+    def fails():
+        for answer in left:
+            return answer
+        raise RuntimeError("no answer")
+
+    if call == "poll":
+        child.poll = fails
+    how = {"clock": fails} if call == "clock" else {}
+    # Its reason is that of a run which ended by itself: what failed is no stop.
+    end = _end_step_by_step(child, stopped=stopped, wait_fails=wait_fails, **how)
+    assert end == _did_not_finish("ENDED")
+    assert child.seen == [*steps, "the store"]
+    assert caplog.messages == [
+        "The background sign-in of account 2 stopped unexpectedly: RuntimeError",
+        f"The re-login helper of account 2 ended with {status}",
+    ]
+
+
+@pytest.mark.parametrize("status", [0, 3])
+def test_a_run_that_fails_when_its_helper_has_ended_sends_no_signal(caplog, status):
+    # It was waited for by then: its number can be another process's.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child = _Child()
+
+    def poll():
+        child.returncode = status
+        raise RuntimeError("no answer")
+
+    child.poll = poll
+    assert _end_step_by_step(child, stopped=False) == _did_not_finish("ENDED")
+    assert child.seen == ["the store"]
+    assert caplog.messages == [
+        "The background sign-in of account 2 stopped unexpectedly: RuntimeError",
+        f"The re-login helper of account 2 ended with status {status}",
+    ]
+
+
+def test_a_run_that_fails_ends_its_helper_before_the_line_about_it_is_written(monkeypatch):
+    # So a log that raises, for that line and for the one about its own error, keeps nobody from ending the helper.
+    child = _Child(ends_on=("kill",))
+
+    def poll():
+        raise RuntimeError("no answer")
+
+    def warning(*_args):
+        child.seen.append("a line")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    child.poll = poll
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    runs, threads = _run_with(child, stop_wait=5)
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    with pytest.raises(OSError, match="No space left on device"):  # it ends the worker
+        threads.run_all()
+    assert child.seen == [("terminate", 4242), ("wait", 5), ("kill", 4242), "a line", "a line"]
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))  # the run has its end all the same
+
+
+@pytest.mark.parametrize("ended_by", ["a stop", "the limit", "a run that fails"])
+def test_a_signal_that_could_not_be_sent_is_told_once_every_step_was_tried(monkeypatch, ended_by):
+    # The same rule for the lines about the signals: a log that raises comes in
+    # between no two steps, and it has none of them tried a second time.
+    child = _Child(ends_on=())
+
+    def poll():
+        raise RuntimeError("no answer")
+
+    def signal_process(pid, *, kill):
+        child.signalled(pid, kill=kill)
+        raise RuntimeError("no signal")
+
+    def warning(*_args):
+        child.seen.append("a line")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    if ended_by == "a run that fails":
+        child.poll = poll
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    how = {"limit": 0} if ended_by == "the limit" else {}
+    runs, threads = _run_with(child, signal_process=signal_process, stop_wait=5, **how)
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True
+    if ended_by == "a stop":
+        runs.stop(_ROW)
+    with pytest.raises(OSError, match="No space left on device"):
+        threads.run_all()
+    assert child.seen[:4] == [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)]
+    assert set(child.seen[4:]) == {"a line"}
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("ENDED"))
+
+
+# The stand-in programs of the real runs: a helper, a child that a helper starts,
+# and a menu bar. Each is a file in the test's folder, and leaves its notes there.
+#
+# A test that failed can leave any of them, at any moment. It has the ``Popen``
+# of those it started itself and of no other, and a signal to a number can reach
+# a stranger. So each can be told to end through the folder: it ends by itself
+# once the stop file ``the-test-is-over`` is there, and after a minute anyway.
+#
+# Whether one has ended is asked of a lock on a file of the folder, which it
+# holds for as long as it lives (``_holder_has_ended``). One that another
+# stand-in starts is given a lock that was taken before the start: it is never
+# there without one, and the end of the test cannot overlook it.
+#
+# The first line of a file cannot name an interpreter whose path holds a space.
+# So the shell reads it, and hands the same file to Python in its place: to the
+# shell the second line is a command, and to Python it is a text.
+_STAND_IN = """\
+#!/bin/sh
+''''exec {python} "$0" "$@" # '''
+import json, os, signal, stat, subprocess, sys, time
+
+FOLDER = os.path.dirname(os.path.abspath(__file__))
+ENDS_AT = time.monotonic() + 60
+
+def note(name, value=True):
+    path = os.path.join(FOLDER, name)
+    with open(path + ".part", "w", encoding="utf-8") as f:
+        json.dump(value, f)
+    os.replace(path + ".part", path)
+
+def is_there(name):
+    return os.path.exists(os.path.join(FOLDER, name))
+
+def wait(until=lambda: False, looks=True):
+    # The program ends here when the test is over before ``until()`` holds, or its own minute is.
+    # Without ``looks`` it does not see that the test is over: a signal is what ends it in time.
+    while not until():
+        if looks and is_there("the-test-is-over") or time.monotonic() > ENDS_AT:
+            sys.exit(0)
+        time.sleep(0.01)
+
+def hold(name):
+    lock = open(os.path.join(FOLDER, name), "w")
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    return lock
+
+"""
+_HELPER_PROGRAM = _STAND_IN + """\
+if sys.argv[1] == "a child":  # of another helper, which holds a lock for it (``child``)
+    wait(lambda: is_there("signalled"))
+    note("the-child-answers")
+    wait()
+its_own_lock = hold("renew-login.lock")
+
+def child():
+    lock = hold("child.lock")
+    started = subprocess.Popen([sys.executable, __file__, "a child"], pass_fds=[lock.fileno()])
+    lock.close()  # the child has it now, and it alone
+    return started
+
+"""
+_WAITS = """\
+note("ready")
+wait()
+"""
+# Only a signal ends this one in time: it never looks whether the test is over.
+_NEVER_LOOKS = """\
+note("ready")
+wait(looks=False)
+"""
+
+# Every system says of its null device that it is a character device, which a
+# file and a pipe are not. POSIX also says which device it is.
+_REPORTS = """\
+null = os.stat(os.devnull)
+note("report", {
+    "argv": sys.argv[1:],
+    "stdin": sys.stdin.read(),
+    "null": [
+        os.path.samestat(os.fstat(fd), null) and stat.S_ISCHR(os.fstat(fd).st_mode) for fd in (0, 1, 2)
+    ],
+    "leads": [os.getsid(0), os.getpgrp()] == [os.getpid()] * 2 if hasattr(os, "setsid") else None,
+    "env": {k: os.environ.get(k) for k in ("CSWAP_TEST_MARK", "CLAUDE_CONFIG_DIR", "HOME")},
+    "cwd": os.path.realpath(os.getcwd()),
+})
+"""
+_WRITES_A_LOT = """\
+line = "https://example.com/authorize?for=b@example.com" * 100 + chr(10)
+for _ in range(1000):
+    sys.stdout.write(line)
+    sys.stderr.write(line)
+sys.exit(3)
+"""
+# It has a child in its group, as one that opened a tunnel or a browser has. The
+# child has no handler of its own: a terminate signal sent to the group ends it.
+# Whether it was sent one is asked of the child itself, once the test says that
+# the signal was sent: it answers, or it has ended of it and cannot.
+#
+# What a helper does on the terminate signal is set before it has a child, and
+# the signal is only noted as it comes. Else a stop could end the helper alone,
+# before its answer was set or halfway through the start, and leave the child.
+_ENDS_ON_TERMINATE = """\
+told = []
+signal.signal(signal.SIGTERM, lambda _signal, _frame: told.append(True))
+its_child = child()
+note("ready")
+wait(lambda: told)
+wait(lambda: is_there("the-child-answers") or its_child.poll() is not None)
+note("told", {"child_lives": is_there("the-child-answers")})
+its_child.kill()
+its_child.wait()
+"""
+_IGNORES_TERMINATE = """\
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child()
+note("ready")
+wait()
+"""
+
+
+def _until(holds, seconds=30):
+    """Whether ``holds()`` came true in time; long, for a machine that is busy."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if holds():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _holder_has_ended(lock: Path) -> bool:
+    """Whether the process that held ``lock`` has ended, reaped or not.
+
+    A signal to its number cannot say. The number of an ended process that
+    nobody has reaped still answers, as that of an orphan does where the
+    system's first process reaps none, and one that was given back can be
+    another process's by now. A lock goes with the last process that has the
+    file open. The tool's own ``FileLock`` asks, in the way of each system.
+    """
+    again = FileLock(lock)
+    free = again.acquire(timeout=0)
+    again.release()
+    return free
+
+
+def _still_held(folder: Path) -> list[str]:
+    """The locks of ``folder`` whose holder lives."""
+    return sorted(lock.name for lock in folder.glob("*.lock") if not _holder_has_ended(lock))
+
+
+@contextlib.contextmanager
+def _real_runs(folder: Path, *, patience=30):
+    """Real runs of a stand-in helper: ``make(body, **how)`` returns ``(run object, helper)``.
+
+    The helper's file names ``python`` as its interpreter. ``start(argv)``
+    starts a process of the test's own and ``menu_bar(helper)`` a stand-in menu
+    bar. ``procs`` holds what was started and ``threads`` the workers of the
+    runs; ``notes(name)`` waits for what a stand-in wrote, ``status()`` for the
+    exit status of the one helper, whether its run has given it up or not, and
+    ``ended(name)`` for the end of the one that holds a lock.
+
+    However the test ends, no process and no thread of it is left, and every
+    process it started was waited for; where that cannot be had, this fails
+    and says which part. An error raised through it goes on when all of that
+    is done. At a plain return it fails, also only then, when the test left a
+    run: one that was still going on, or one whose end it did not take.
+
+    The stop file comes first, for the stand-ins that nobody here can reach. A
+    helper is ended by its run object, on the thread that waits for it: that
+    one alone reaps it, so it alone knows that the number is still the
+    helper's. Nobody else does anything to the process before the thread is
+    over: with a thread that does not end, this fails there. What is left
+    after that is ended through its ``Popen``, which looks before it signals:
+    a process the test started itself, or a helper its run gave up. The locks
+    say when the last of the others has ended. ``patience`` is how long, in
+    seconds, each wait of this end has, a run's own as well: no helper is
+    given up here because the machine is busy.
+    """
+    folder.mkdir()
+    procs, threads, made = [], [], []
+
+    def program(name, text, python=sys.executable):
+        # With forward slashes: to Python a backslash in that text is an escape.
+        text = text.replace("{python}", shlex.quote(Path(python).as_posix()))
+        (folder / name).write_text(text, encoding="utf-8")
+        (folder / name).chmod(0o755)
+        return str(folder / name)
+
+    def start(argv, **how):
+        procs.append(subprocess.Popen(argv, **how))
+        return procs[-1]
+
+    def menu_bar(helper):
+        return start([sys.executable, program("menu-bar", _A_MENU_BAR), helper], start_new_session=True)
+
+    def start_process(argv):
+        # Through the interpreter, so that this runs where a file has no first line to run by.
+        return menubar.start_relogin_helper([sys.executable, *argv])
+
+    def start_thread(target):
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        threads.append(thread)  # once it has started: one the system refused cannot be waited for
+
+    def make(body, *, python=sys.executable, **how):
+        helper = program("renew-login", _HELPER_PROGRAM + body, python)
+        how = {
+            "look": _nothing_new, "start_process": start_process, "start_thread": start_thread, "poll": 0.01, **how,
+        }
+        runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), **how)
+        its_start = runs._start_process  # the one it has by itself when the test gave None
+        runs._start_process = lambda argv: procs.append(its_start(argv)) or procs[-1]
+        made.append(runs)
+        return runs, helper
+
+    def notes(name):
+        assert _until((folder / name).exists), f"the helper never wrote {name!r}"
+        return json.loads((folder / name).read_text(encoding="utf-8"))
+
+    def end_of(runs):
+        done = []
+        assert _until(lambda: done.append(runs.take()) or done[-1] is not None), "the run has no end"
+        return done[-1].end
+
+    def status():
+        # One thread at a time waits for a process: the run's own until it is over, and then this one.
+        (worker,) = threads
+        worker.join(timeout=30)
+        assert not worker.is_alive(), "the run has not come to its end"
+        (proc,) = procs
+        return proc.wait(timeout=30)
+
+    def ended(name):
+        assert (folder / name).exists(), f"no stand-in ever held {name!r}"
+        return _until(lambda: _holder_has_ended(folder / name))
+
+    try:
+        yield SimpleNamespace(
+            make=make, start=start, menu_bar=menu_bar, folder=folder, procs=procs, threads=threads,
+            notes=notes, end_of=end_of, status=status, ended=ended,
+        )
+    finally:
+        with contextlib.suppress(OSError):  # the folder is gone: what follows needs no file
+            (folder / "the-test-is-over").touch()
+        left = [runs for runs in made if runs.running is not None]
+        for runs in left:
+            runs._stop_wait = patience  # read when a wait begins
+            runs.stop(runs.running)
+        for thread in threads:
+            thread.join(timeout=3 * patience)  # a run has two such waits in there
+        # Before any look at a process: a thread that is still there may reap it.
+        assert not any(thread.is_alive() for thread in threads), "a thread of the test is still alive"
+        for proc in procs:
+            proc.kill()
+            proc.wait(timeout=patience)
+        assert _until(lambda: not _still_held(folder), patience), (
+            f"a process of the test is still alive, by the lock it holds: {', '.join(_still_held(folder))}"
+        )
+    assert left == [], "the test left a run going"
+
+
+@pytest.fixture
+def helper_runs(tmp_path):
+    """``_real_runs`` for one test.
+
+    The test runner comes back here with a plain return after a test that
+    failed too. So a run which that test left going is told as well, as an
+    error of the teardown beside the test's own failure.
+    """
+    with _real_runs(tmp_path / "my tools") as runs:
+        yield runs
+
+
+def _signals_by_number(monkeypatch):
+    """The threads that send a signal to a process or a group by its number, as
+    they do. A ``Popen`` that sends one is left out: it looks at its process first."""
+    senders = []
+
+    def noted(real):
+        def send(pid, sig):
+            if sys._getframe(1).f_globals["__name__"] != "subprocess":
+                senders.append(threading.get_ident())
+            return real(pid, sig)
+        return send
+
+    for name in ("kill", "killpg"):
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, noted(getattr(os, name)))
+    return senders
+
+
+# The two ways into the end of ``_real_runs`` from a test that failed.
+_both_ways = pytest.mark.parametrize("raised", [True, False], ids=["an error raised through it", "a plain return"])
+
+
+@contextlib.contextmanager
+def _a_test_that_fails(tmp_path, raised, *, told="the test left a run going"):
+    """``_real_runs`` for a test that fails once the block is through. Nothing of it is left then.
+
+    Its failure is ``raised`` through that, or it is a plain return, as the
+    test runner makes of it (``helper_runs``). On the second way ``told`` is
+    said as well: None when the test left no run going.
+    """
+    if raised:
+        ends = pytest.raises(RuntimeError, match="the test failed")
+    else:
+        ends = pytest.raises(AssertionError, match=told) if told else contextlib.nullcontext()
+    with ends:
+        with _real_runs(tmp_path / "my tools") as helper_runs:
+            yield helper_runs
+            if raised:
+                raise RuntimeError("the test failed")
+    assert [proc for proc in helper_runs.procs if proc.returncode is None] == []  # each was waited for
+    assert not any(thread.is_alive() for thread in helper_runs.threads)
+    assert _still_held(helper_runs.folder) == []
+
+
+@_both_ways
+def test_the_end_of_a_failed_test_sends_no_signal_by_a_number_from_the_tests_own_thread(tmp_path, monkeypatch, raised):
+    # The process is reaped by the run's own thread, which can do so at any
+    # moment. A signal by number from another thread could then reach a
+    # process or a group that has nothing to do with the test.
+    senders = _signals_by_number(monkeypatch)
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
+        runs, helper = helper_runs.make(_NEVER_LOOKS)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+    # One signal, from the run's worker: the helper ends of the terminate signal,
+    # and no kill follows. The count matters: a thread that starts once the
+    # worker is over can be given the worker's number.
+    assert senders == [helper_runs.threads[0].ident]
+
+
+@_both_ways
+def test_a_test_whose_folder_is_gone_leaves_nothing_all_the_same(tmp_path, raised):
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
+        runs, helper = helper_runs.make(_NEVER_LOOKS)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+        shutil.rmtree(helper_runs.folder, ignore_errors=True)
+        if _SESSIONS:  # else the file the helper has open keeps its folder
+            assert not helper_runs.folder.exists()
+
+
+@needs_sessions
+@_both_ways
+def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves_nothing(tmp_path, raised):
+    # The helper is held right before it says what it does on the signal, by a
+    # gate that nobody opens, so that the stop at the end of the test ends it
+    # as the system does.
+    gate = 'note("held")\nwait(lambda: is_there("go-on"), looks=False)\n'
+    body = _ENDS_ON_TERMINATE.replace("signal.signal(", f"{gate}signal.signal(")
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
+        runs, helper = helper_runs.make(body)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("held")
+    assert not (helper_runs.folder / "child.lock").exists()  # it had no child by then: nobody would end it
+
+
+@needs_sessions
+@pytest.mark.parametrize("body", [
+    pytest.param(f"child()\n{_WAITS}", id="its helper ends as the system does"),
+    pytest.param(_ENDS_ON_TERMINATE, id="its helper ends in its own way"),
+    pytest.param(_IGNORES_TERMINATE, id="its helper ignores the signal"),
+])
+@_both_ways
+def test_a_test_that_fails_while_a_child_of_its_helper_lives_leaves_nothing(tmp_path, body, raised):
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
+        runs, helper = helper_runs.make(body)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+        assert _still_held(helper_runs.folder) == ["child.lock", "renew-login.lock"]  # premise: both live
+
+
+@needs_sessions
+@_both_ways
+def test_a_helper_that_its_run_gave_up_is_ended_with_its_child_at_the_end_of_the_test(
+    tmp_path, monkeypatch, caplog, raised
+):
+    # The kill signal is dropped here, so the run gives up a helper that lives.
+    # What ends it is the stop file, or its ``Popen``: the run is over by then.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    senders = _signals_by_number(monkeypatch)
+
+    def signal_process(pid, *, kill):
+        if not kill:
+            menubar.signal_relogin_helper(pid, kill=False)
+
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:  # the end of its run was taken
+        runs, helper = helper_runs.make(_IGNORES_TERMINATE, signal_process=signal_process, stop_wait=0.1)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+        runs.stop(_ROW)
+        assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
+        assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
+        assert _still_held(helper_runs.folder) == ["child.lock", "renew-login.lock"]  # premise: both live
+    assert senders == [helper_runs.threads[0].ident]  # the terminate signal, and no other by a number
+
+
+@needs_sessions
+@pytest.mark.parametrize("quits", [False, True])
+@_both_ways
+def test_a_test_of_quitting_that_fails_before_the_helper_wrote_its_note_leaves_nothing(tmp_path, quits, raised):
+    # The helper has a session of its own, and it is no child of the test's. It
+    # is held as soon as it runs, when it has no lock but the one it was given.
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:  # the run is the menu bar's
+        _runs, helper = helper_runs.make(_GOES_ON)
+        text = Path(helper).read_text(encoding="utf-8")
+        held = text.replace("its_own_lock = ", 'note("held")\nwait()\nits_own_lock = ')
+        Path(helper).write_text(held, encoding="utf-8")
+        app = helper_runs.menu_bar(helper)
+        helper_runs.notes("held")
+        if quits:
+            (helper_runs.folder / "quit").touch()
+            app.wait(timeout=30)
+        assert _still_held(helper_runs.folder) == ["menu-bar.lock"]  # premise: it lives, the menu bar or not
+    assert not (helper_runs.folder / "ready").exists()
+
+
+@pytest.mark.parametrize("ended", [False, True])
+@_both_ways
+def test_a_test_that_fails_with_a_process_of_its_own_nobody_waited_for_leaves_nothing(tmp_path, ended, raised):
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:
+        _runs, helper = helper_runs.make(_NEVER_LOOKS)
+        proc = helper_runs.start([sys.executable, helper, "2"])
+        helper_runs.notes("ready")
+        if ended:
+            proc.kill()
+            assert helper_runs.ended("renew-login.lock")
+        assert proc.returncode is None  # premise
+
+
+def test_the_status_of_a_helper_that_its_run_gave_up_comes_from_the_wait_for_it(helper_runs):
+    # Its run was over before it ended: it has no status until somebody waits for it again.
+    helper, bounds = SimpleNamespace(returncode=None, kill=lambda: None), []
+
+    def wait(timeout):
+        bounds.append(timeout)
+        helper.returncode = 3
+        return helper.returncode
+
+    helper.wait = wait
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+    helper_runs.threads.append(worker)
+    helper_runs.procs.append(helper)
+    assert helper_runs.status() == 3
+    assert bounds == [30]  # a status is something that must come: it has the long bound
+
+
+def test_a_stand_in_helper_ends_by_itself_once_the_test_is_over(helper_runs):
+    runs, helper = helper_runs.make(_WAITS)
+    runs.start(_ROW, [helper, "2"], None)
+    helper_runs.notes("ready")
+    (helper_runs.folder / "the-test-is-over").touch()
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")  # and not by a stop
+
+
+@pytest.fixture
+def somebodys_lock(tmp_path):
+    """A lock in the folder of ``_real_runs`` that this process holds in place of
+    a stand-in nobody here can reach: held once the folder is there."""
+    lock = FileLock(tmp_path / "my tools" / "somebody.lock", create_parent=False)
+    yield lock
+    lock.release()
+
+
+def test_the_end_of_a_test_waits_until_a_lock_that_is_held_is_free(tmp_path, monkeypatch, somebodys_lock):
+    real, looks = _holder_has_ended, []
+
+    def look(lock):
+        looks.append((lock.name, real(lock)))
+        somebodys_lock.release()  # right after the first look
+        return looks[-1][1]
+
+    monkeypatch.setitem(globals(), "_holder_has_ended", look)
+    with _real_runs(tmp_path / "my tools"):
+        assert somebodys_lock.acquire()
+    assert looks == [("somebody.lock", False), ("somebody.lock", True)]
+
+
+@_both_ways
+def test_a_test_fails_when_a_lock_stays_held(tmp_path, somebodys_lock, raised):
+    with pytest.raises(AssertionError, match="a process of the test is still alive.*: somebody.lock"):
+        with _real_runs(tmp_path / "my tools", patience=0.1):
+            assert somebodys_lock.acquire()
+            if raised:
+                raise RuntimeError("the test failed")
+
+
+def test_the_end_of_a_test_does_not_wait_for_a_thread_the_system_refused(tmp_path, monkeypatch):
+    def refuse(_thread):
+        raise RuntimeError("can't start new thread")
+
+    with _real_runs(tmp_path / "my tools") as helper_runs:
+        runs, helper = helper_runs.make("")
+        with monkeypatch.context() as refused:
+            refused.setattr(threading.Thread, "start", refuse)
+            runs.start(_ROW, [helper, "2"], None)
+        assert helper_runs.end_of(runs) == _did_not_finish("NOT_STARTED")
+
+
+def test_a_test_that_does_not_take_the_end_of_its_run_fails_as_one_that_left_it_going(tmp_path):
+    with _a_test_that_fails(tmp_path, raised=False) as helper_runs:
+        runs, helper = helper_runs.make("")
+        runs.start(_ROW, [helper, "2"], None)
+        assert helper_runs.status() == 0 and runs.running is _ROW  # premise: it has ended, and nobody was told
+
+
+def test_the_end_of_a_test_gives_a_run_the_long_bound_to_end_its_helper(tmp_path):
+    # The test names no patience of its own. With a shorter wait a helper that is
+    # about to end would be given up on a machine that is busy.
+    waits = []
+    helper = SimpleNamespace(
+        pid=4242, returncode=0, poll=lambda: None, kill=lambda: None, wait=lambda timeout: waits.append(timeout)
+    )
+    with _a_test_that_fails(tmp_path, raised=False) as helper_runs:
+        runs, _path = helper_runs.make(
+            "", start_process=lambda _argv: helper, signal_process=lambda _pid, *, kill: None
+        )
+        runs.start(_ROW, [_HELPER, "2"], None)
+    assert waits == [30, 30]  # the run's own wait, and then the one the end of the test has itself
+
+
+@_both_ways
+def test_a_test_whose_thread_does_not_end_fails_and_leaves_the_helper_to_that_thread(tmp_path, raised):
+    # The thread is held right before it signals its helper by the number. Were
+    # the helper waited for beside it, the number could be another process's
+    # when the signal goes. The helper is a stand-in that notes whatever is asked
+    # of it, a call or a plain look, and by which thread; it never ends.
+    asked, waits, release = [], [], threading.Event()
+
+    class Helper:
+        def __getattr__(self, name):
+            asked.append((threading.get_ident(), name))
+            has = {"pid": 4242, "returncode": None, "wait": lambda timeout: waits.append(timeout)}
+            return has.get(name, lambda *_args: None)
+
+    try:
+        with pytest.raises(AssertionError, match="a thread of the test is still alive") as told:
+            with _real_runs(tmp_path / "my tools", patience=0.1) as helper_runs:
+                runs, _path = helper_runs.make(
+                    "", start_process=lambda _argv: Helper(), signal_process=lambda _pid, *, kill: release.wait()
+                )
+                runs.start(_ROW, [_HELPER, "2"], None)
+                assert _until(lambda: asked), "the thread has no helper"
+                if raised:
+                    raise RuntimeError("the test failed")
+        # The body came to its end: what it raised stands behind what was told.
+        assert repr(told.value.__context__) == ("RuntimeError('the test failed')" if raised else "None")
+        assert {thread for thread, _name in asked} == {helper_runs.threads[0].ident}
+    finally:
+        release.set()
+        helper_runs.threads[0].join(timeout=30)
+    assert not helper_runs.threads[0].is_alive()
+    assert waits == [0.1]  # a run waits here as long as everything else does
+
+
+@pytest.fixture
+def something_to_read():
+    """This process has a line on its standard input. The test runner gives it
+    the null device, and a program that inherits that has nothing to read either."""
+    kept, (read_end, write_end) = os.dup(0), os.pipe()
+    os.write(write_end, b"typed for the app\n")
+    os.close(write_end)
+    os.dup2(read_end, 0)
+    os.close(read_end)
+    yield
+    os.dup2(kept, 0)
+    os.close(kept)
+
+
+def test_the_helper_has_nothing_to_read_nowhere_to_write_and_a_session_of_its_own(
+    helper_runs, something_to_read, tmp_path, monkeypatch
+):
+    folder = tmp_path / "working folder"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("CSWAP_TEST_MARK", "the app's own")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "profiles/work")
+    runs, helper = helper_runs.make(_REPORTS)
+    runs.start(_ROW, [helper, "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
+    report = helper_runs.notes("report")
+    assert report.pop("leads") is (True if _SESSIONS else None)
+    assert report == {
+        "argv": ["2"],
+        "stdin": "",
+        "null": [True, True, True],
+        "env": {
+            "CSWAP_TEST_MARK": "the app's own", "CLAUDE_CONFIG_DIR": "profiles/work", "HOME": os.environ["HOME"],
+        },
+        "cwd": os.path.realpath(folder),
+    }
+
+
+@pytest.mark.skipif(not _SESSIONS, reason="needs a system that runs a file by its first line")
+def test_a_run_starts_the_helper_file_itself(helper_runs):
+    # With nothing put in place of the start: the setting names a program, not a script for one.
+    runs, helper = helper_runs.make(_REPORTS, start_process=None)
+    runs.start(_ROW, [helper, "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
+    assert helper_runs.notes("report")["argv"] == ["2"]
+
+
+def test_the_stand_in_helper_starts_from_an_interpreter_whose_path_holds_a_space(helper_runs, tmp_path):
+    # The path of the tests' own holds one only where the checkout's does. This
+    # one leaves its mark and hands its arguments on to the tests' own.
+    python = tmp_path / "an interpreter" / "python3"
+    python.parent.mkdir()
+    marked = 'CSWAP_TEST_MARK="by way of it"\nexport CSWAP_TEST_MARK'
+    python.write_text(f'#!/bin/sh\n{marked}\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    # A system that runs no file by its first line has the file read by Python, that path in it.
+    runs, helper = helper_runs.make(_REPORTS, python=python, **({"start_process": None} if _SESSIONS else {}))
+    runs.start(_ROW, [helper, "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
+    report = helper_runs.notes("report")
+    assert report["argv"] == ["2"]
+    if _SESSIONS:
+        assert report["env"]["CSWAP_TEST_MARK"] == "by way of it"
+
+
+def test_a_helper_that_writes_a_lot_is_not_held_up_and_none_of_it_is_kept(helper_runs, caplog, capfd):
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    runs, helper = helper_runs.make(_WRITES_A_LOT)
+    runs.start(_ROW, [helper, "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")  # one that is held up never ends
+    assert caplog.messages == ["The re-login helper of account 2 ended with status 3"]
+    captured = capfd.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+
+
+@pytest.mark.parametrize("path", ["no-such-program", "", "bad\0name"], ids=["not there", "a folder", "no name at all"])
+def test_a_real_start_that_fails_is_a_helper_that_could_not_be_started(helper_runs, tmp_path, caplog, path):
+    runs, _helper_path = helper_runs.make("", start_process=None)
+    runs.start(_ROW, [f"{tmp_path}{os.sep}{path}", "2"], None)
+    assert helper_runs.end_of(runs) == _did_not_finish("NOT_STARTED")
+    (line,) = caplog.messages
+    # The class of the error, and its number when it has one: which they are is the system's.
+    assert re.fullmatch(r"The re-login helper of account 2 could not be started: \w+Error( \(errno \d+\))?", line)
+
+
+@needs_sessions
+def test_a_process_that_ended_and_was_not_reaped_counts_as_ended(helper_runs):
+    # What a killed helper's child is where nobody reaps an orphan. It is the
+    # fixture that waits for this one, whatever becomes of the test.
+    _runs, helper = helper_runs.make(_WAITS)
+    proc = helper_runs.start([sys.executable, helper, "2"])
+    helper_runs.notes("ready")
+    assert not _holder_has_ended(helper_runs.folder / "renew-login.lock")
+    proc.kill()  # this process is its parent, and has not asked for its end
+    assert helper_runs.ended("renew-login.lock")
+    assert menubar._pid_alive(proc.pid)  # premise: its number still answers
+
+
+@needs_sessions
+def test_the_terminate_signal_reaches_the_helper_alone(helper_runs):
+    def signal_process(pid, *, kill):
+        menubar.signal_relogin_helper(pid, kill=kill)
+        (helper_runs.folder / "signalled").touch()  # each process it went to has it by now
+
+    runs, helper = helper_runs.make(_ENDS_ON_TERMINATE, signal_process=signal_process, stop_wait=30)
+    runs.start(_ROW, [helper, "2"], None)
+    helper_runs.notes("ready")
+    runs.stop(_ROW)
+    told = helper_runs.notes("told")
+    assert told["child_lives"] is True  # its child was not signalled: what to end, and when, is the helper's
+    assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
+    assert helper_runs.status() == 0  # it ended in its own way, with no kill
+    assert helper_runs.ended("child.lock")
+
+
+@needs_sessions
+@pytest.mark.parametrize("early", ["a stop", "the limit"])
+def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_after_the_wait(helper_runs, early):
+    sent, ahead = [], [0.0]
+
+    def signal_process(pid, *, kill):
+        sent.append((kill, time.monotonic()))
+        menubar.signal_relogin_helper(pid, kill=kill)
+
+    runs, helper = helper_runs.make(
+        _IGNORES_TERMINATE, signal_process=signal_process, stop_wait=0.4, clock=lambda: time.monotonic() + ahead[0]
+    )
+    runs.start(_ROW, [helper, "2"], None)
+    helper_runs.notes("ready")  # it ignores the signal, and its child runs
+    if early == "a stop":
+        runs.stop(_ROW)
+    else:
+        ahead[0] = 1800.0  # its thirty minutes are over
+    assert helper_runs.end_of(runs) == _did_not_finish("STOPPED" if early == "a stop" else "TIMED_OUT")
+    ((first, asked), (second, killed)) = sent
+    assert (first, second) == (False, True) and killed - asked >= 0.4
+    # The run waits as short for what comes of the kill, and may have given the helper up by now.
+    assert helper_runs.status() == -signal.SIGKILL
+    assert helper_runs.ended("child.lock")
+
+
+# A menu bar that starts the helper of its first argument, and does no more. Told
+# to quit, it ends with all of its process group: what is left in the group of a
+# program that launchd ran ends with it.
+#
+# Its lock goes on to the helper. The start is the real one but for that: only
+# this program knows of the helper, and it can be ended right after the start.
+_A_MENU_BAR = _STAND_IN + """\
+import functools, logging
+from claude_swap import menubar
+
+lock = hold("menu-bar.lock")
+subprocess.Popen = functools.partial(subprocess.Popen, pass_fds=[lock.fileno()])
+runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), look=lambda row: menubar.LoginExpiry(held=True))
+row = menubar.ReloginRow(num="2", email="b@example.com", org="", account="2", time="", spoken="2", due=False)
+runs.start(row, [sys.argv[1], "2"], None)
+wait(lambda: is_there("quit"))
+os.killpg(os.getpid(), signal.SIGKILL)
+"""
+_GOES_ON = """\
+menu_bar = os.getppid()
+note("ready")
+wait(lambda: os.getppid() != menu_bar)
+note("alone")
+"""
+
+
+@needs_sessions
+def test_the_helper_goes_on_when_the_menu_bar_and_all_of_its_process_group_end(helper_runs):
+    _runs, helper = helper_runs.make(_GOES_ON)
+    app = helper_runs.menu_bar(helper)
+    helper_runs.notes("ready")
+    (helper_runs.folder / "quit").touch()
+    assert app.wait(timeout=30) == -signal.SIGKILL
+    helper_runs.notes("alone")
+    assert helper_runs.ended("renew-login.lock")  # and it ends by itself
+
+
+def test_the_thread_a_run_makes_by_itself_does_not_keep_the_app_alive():
+    # Python waits for every thread that is no daemon before it ends, and a
+    # helper can take half an hour. One that is not told what to be takes after
+    # the thread that made it: here the test's own, which is no daemon.
+    made = []
+
+    def start_process(_argv):
+        made.append(threading.current_thread())
+        return _Child(status=0)
+
+    runs = menubar.BackgroundRelogin(
+        logging.getLogger("claude-swap"), look=_nothing_new, start_process=start_process
+    )
+    starter = threading.Thread(target=lambda: runs.start(_ROW, [_HELPER, "2"], None), daemon=False)
+    starter.start()
+    starter.join(timeout=30)
+    assert _until(lambda: runs.take() is not None)
+    (worker,) = made
+    worker.join(timeout=30)
+    assert worker is not starter and not worker.is_alive()
+    assert worker.daemon is True
+
+
+@pytest.mark.parametrize("refusal", [ProcessLookupError, PermissionError])  # it is gone; its leader alone is left
+def test_a_signal_to_a_helper_that_has_ended_raises_nothing(monkeypatch, refusal):
+    # Stand-ins for the calls: the number of a process that is gone can be
+    # another's by now. Windows has no group to signal and no kill signal, and
+    # gets a stand-in for those as well.
+    sent = []
+
+    def refuse(call):
+        def refused(number, sig):
+            sent.append((call, number, sig))
+            raise refusal
+        return refused
+
+    monkeypatch.setattr(os, "kill", refuse("process"))
+    monkeypatch.setattr(os, "killpg", refuse("group"), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", getattr(signal, "SIGKILL", 9), raising=False)
+    menubar.signal_relogin_helper(4242, kill=False)
+    menubar.signal_relogin_helper(4242, kill=True)
+    assert sent == [("process", 4242, signal.SIGTERM), ("group", 4242, signal.SIGKILL)]
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"
@@ -3477,6 +5298,189 @@ def test_notify_holds_no_call_that_writes_a_line_and_its_helpers_for_one_are_gon
         for name in ("_debug_notice", "_error_name")
         if name in path.read_text(encoding="utf-8")
     ] == []
+
+
+# --- the helper in the background: what the log has of an error ------------------------
+#
+# An error can say anything: in its own words, as its ``strerror``, as its number,
+# and as the name of a class built at run time. Nothing it says reaches the log.
+
+@pytest.fixture
+def relogin_log(caplog):
+    """``caplog`` with every record of the run in it: of any logger, at any level."""
+    for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
+        caplog.set_level(1, logger=logger)
+    return caplog
+
+
+def _nameless(part, said):
+    """An error whose class raises, with ``said``, when the module asks it for ``part`` of its name.
+
+    Only when the module does: pytest reads the name as well to report a test
+    that failed, and an error there ends the whole run.
+    """
+    class Meta(type):
+        def __getattribute__(cls, name):
+            if name == part and sys._getframe(1).f_globals is vars(menubar):
+                raise RuntimeError(said)
+            return super().__getattribute__(name)
+
+    class Nameless(Exception, metaclass=Meta):
+        pass
+
+    return Nameless()
+
+
+def _told_of(caplog, secret):
+    """What the log has of ``secret``, of its start or its end alone too: in a line, in a
+    traceback, or in an argument that the line does not show."""
+    said = [caplog.text] + [f"{r.getMessage()} {r.args!r}" for r in caplog.records]
+    return [line for line in said if secret[:8] in line or secret[-12:] in line]
+
+
+# Where a run can meet an error, the reason its end then has, and the start of the log's line.
+_MET_BY_A_RUN = [
+    pytest.param("start_thread", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="thread"),
+    pytest.param("start_process", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="start"),
+    pytest.param("clock", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="unforeseen"),
+    pytest.param("helper", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="with-a-helper"),
+    pytest.param("signal_process", "STOPPED", "The re-login helper of account 2 could not be signalled: ", id="signal"),
+    pytest.param("look", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="store"),
+]
+
+
+def _end_of_a_run_that_meets(error, place):
+    """The end of a whole run of account 2, with ``error`` raised at ``place``, once."""
+    child = _Child(None if place in ("signal_process", "helper") else 0)
+
+    def meet(*args, **kwargs):
+        if kwargs.get("kill"):  # the terminate signal could not be sent, and this one can
+            return child.signalled(*args, **kwargs)
+        raise error
+
+    if place == "helper":  # at the look whether it lives, and then at the terminate signal and the wait too
+        child.poll = child.wait = meet
+    runs, threads = _run_with(child, **{"signal_process" if place == "helper" else place: meet})
+    return _over(runs, threads, stopped=place == "signal_process")
+
+
+@pytest.mark.parametrize("place, reason, line", _MET_BY_A_RUN)
+@pytest.mark.parametrize("error, name, number", [
+    # One of a trusted module is named, and where a start failed its number stands beside the name.
+    pytest.param(lambda said: FileNotFoundError(2, said, said), "FileNotFoundError", "errno 2", id="not-there"),
+    pytest.param(lambda said: PermissionError(13, said, said), "PermissionError", "errno 13", id="not-allowed"),
+    pytest.param(lambda said: OSError(8, said), "OSError", "errno 8", id="no-program"),
+    pytest.param(lambda said: ClaudeSwitchError(said), "ClaudeSwitchError", None, id="one-of-the-tools-own"),
+    # Only a plain whole number is a number (a long one: below).
+    pytest.param(lambda said: OSError(said, said), "OSError", None, id="a-text-as-its-number"),
+    pytest.param(lambda said: PermissionError(True, said), "PermissionError", None, id="true-as-its-number"),
+    # Any other class has no name here, whatever it claims, and one that cannot be asked for it stops nothing.
+    pytest.param(lambda said: _named_after(said), "Exception", None, id="named-after-a-secret"),
+    pytest.param(lambda said: _nameless("__name__", said), "Exception", None, id="whose-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__qualname__", said), "Exception", None, id="whose-full-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__module__", said), "Exception", None, id="whose-module-cannot-be-read"),
+])
+def test_a_line_of_a_background_run_names_an_error_by_the_logs_own_rule(
+    relogin_log, place, reason, line, error, name, number
+):
+    secret = _secret()
+    assert _end_of_a_run_that_meets(error(secret), place) == _did_not_finish(reason)  # it has its end all the same
+    assert _told_of(relogin_log, secret) == []
+    named = f"{name} ({number})" if number and reason == "NOT_STARTED" else name
+    assert [m for m in relogin_log.messages if m.startswith(line)] == [line + named]
+
+
+@pytest.fixture(params=["the interpreter's limit", "no limit"])
+def digits_of_a_number(request):
+    """The interpreter's limit for writing a whole number out, as it comes and switched off."""
+    kept = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(sys.int_info.default_max_str_digits if request.param != "no limit" else 0)
+    yield
+    sys.set_int_max_str_digits(kept)
+
+
+@pytest.mark.parametrize("number, shown", [
+    pytest.param(10 ** 19, " (errno 10000000000000000000)", id="20-characters"),
+    pytest.param(-(10 ** 18), " (errno -1000000000000000000)", id="20-with-the-sign"),
+    pytest.param(10 ** 20, "", id="21-characters"),
+    pytest.param(-(10 ** 19), "", id="21-with-the-sign"),
+    pytest.param(10 ** 5000, "", id="5001-characters"),
+])
+def test_the_number_of_an_error_that_could_not_start_a_helper_is_told_when_its_text_is_short(
+    digits_of_a_number, caplog, number, shown
+):
+    def refuse(_argv):
+        raise OSError(number, "no")
+
+    runs, threads = _run_with(_Child(), start_process=refuse)
+    assert _over(runs, threads) == _did_not_finish("NOT_STARTED")
+    assert caplog.messages == [f"The re-login helper of account 2 could not be started: OSError{shown}"]
+
+
+class _WordedInteger(int):
+    """An integer of a class of its own, which decides what is printed for it."""
+
+    def __str__(self):
+        return "unsent@example.com"
+
+    __repr__ = __str__
+
+
+@contextlib.contextmanager
+def _full_log(caplog):
+    """The disk under the tool's log is full, for each line the menu bar writes, at any level.
+
+    A handler that cannot write prints its error to our output, which is a log
+    file of launchd's, and with it any error being handled at that moment.
+    """
+    class Full:
+        def write(self, _text):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    logger, handler = logging.getLogger("claude-swap"), logging.StreamHandler(Full())
+    handler.addFilter(lambda record: record.module == "menubar")
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        logger.addHandler(handler)
+        try:
+            yield
+        finally:
+            logger.removeHandler(handler)
+
+
+@pytest.mark.parametrize("place, reason, line", _MET_BY_A_RUN)
+def test_a_log_that_cannot_be_written_prints_no_words_of_an_error_a_run_met(caplog, capsys, place, reason, line):
+    secret = _secret()
+    with _full_log(caplog):
+        assert _end_of_a_run_that_meets(RuntimeError(secret), place) == _did_not_finish(reason)
+    printed = capsys.readouterr().err
+    assert line.replace("2", "%s") in printed  # premise: the line was tried
+    assert secret not in printed
+
+
+@pytest.mark.parametrize("status, said", [
+    (0, "status 0"), (3, "status 3"), (-15, "status -15"),
+    # A process gives a plain whole number or nothing. Anything else is no status, and what it is stays out of the log.
+    pytest.param("unsent@example.com", "no status", id="a-text"),
+    pytest.param("0", "no status", id="zero-as-a-text"),
+    pytest.param(0.0, "no status", id="zero-as-a-float"),
+    pytest.param(False, "no status", id="false"),
+    pytest.param(True, "no status", id="true"),
+    pytest.param(_Status.POSTED, "no status", id="zero-of-an-enumeration"),
+    pytest.param(_WordedInteger(0), "no status", id="zero-of-another-kind-of-integer"),
+])
+def test_only_a_plain_whole_number_is_the_status_of_a_helper(relogin_log, status, said):
+    runs, threads = _run_with(_Child(status))
+    assert _over(runs, threads) == _did_not_finish("ENDED")
+    assert _told_of(relogin_log, "unsent@example.com") == []
+    line = "The re-login helper of account 2 ended with "
+    assert [m for m in relogin_log.messages if m.startswith(line)] == [line + said]
+
+
+def test_a_helper_that_outlives_the_kill_signal_has_no_status(caplog):
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    runs, threads = _run_with(_Child(ends_on=()))
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
 
 
 # --- snapshot worker logging --------------------------------------------------------

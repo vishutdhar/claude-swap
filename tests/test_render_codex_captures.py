@@ -288,6 +288,50 @@ def test_relogin_scene_shows_each_kind_of_row(scene):
     ]
 
 
+def test_relogin_scene_while_the_dead_login_is_being_signed_in(scene):
+    # The idle scene's rows in the idle scene's places, by the same builder.
+    idle, rows = scene("relogin-submenu"), scene("relogin-submenu-running")
+    assert [(row.account, row.time, row.due, row.divider_before) for row in rows] == [
+        ("5  fifth", "signing in\u2026", True, False),
+        *[(row.account, row.time, row.due, row.divider_before) for row in idle[1:]],
+    ]
+    assert [row.off for row in idle] == [False] * 6 and [row.off for row in rows] == [True] * 6
+
+
+@pytest.mark.parametrize("appearance", ["darkAqua", "aqua"])
+def test_the_running_capture_holds_every_text_and_the_row_that_stops_it(tmp_path, monkeypatch, appearance):
+    pytest.importorskip("AppKit")
+    from AppKit import NSColor, NSForegroundColorAttributeName
+
+    from claude_swap import menubar_panel_view as pv
+
+    build, _highlighted = captures.SCENES["relogin-submenu-running"]
+    command = captures.SUBMENUS["relogin-submenu-running"]
+    assert command == menubar.RELOGIN_STOP and captures.SUBMENUS["relogin-submenu"] is None
+    rows = build()
+    real, path = pv.relogin_titles, tmp_path / "submenu.png"
+
+    def picture(row=None, unseen=None, command=command):
+        titles = [title.mutableCopy() for title in real(rows)]
+        if row is not None:
+            start, end, _step = unseen.indices(titles[row].length())
+            titles[row].addAttribute_value_range_(
+                NSForegroundColorAttributeName, NSColor.clearColor(), (start, end - start)
+            )
+        monkeypatch.setattr(pv, "relogin_titles", lambda _rows: titles)
+        captures.draw_submenu(rows, str(path), appearance, command=command)
+        return path.read_bytes()
+
+    whole = picture()
+    assert picture() == whole
+    for i, row in enumerate(rows):
+        columns = len(row.account)
+        assert picture(i, slice(columns)) != whole, f"the account of {row.account}"
+        if row.time:
+            assert picture(i, slice(columns, None)) != whole, f"the right column of {row.account}"
+    assert picture(command=" ") != whole  # the same panel with an empty last row: its text is drawn
+
+
 def test_capture_refuses_a_scene_it_does_not_have(root):
     _refused(["render", str(root / "new"), "relogin-submenu", "no-such-scene"])
     assert not (root / "new").exists()
