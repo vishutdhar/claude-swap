@@ -413,6 +413,53 @@ class TestDisplaySitesUseTheCache:
         assert keychain.calls == [], "inside the cooldown a pass must not spawn"
 
 
+class TestWhenASignInEndsReadsFresh:
+    """A background re-login compares two of these reads. Its helper is
+    another program, whose write to the store no cache here sees."""
+
+    @staticmethod
+    def _until(tag: str, ends_at: float) -> str:
+        login = json.loads(_cred(tag))
+        login["claudeAiOauth"]["refreshTokenExpiresAt"] = int(ends_at * 1000)
+        return json.dumps(login)
+
+    @staticmethod
+    def _row(s: ClaudeAccountSwitcher, num: str) -> float | None:
+        (row,) = [a for a in s.accounts_snapshot(fetch=set()).accounts if a.number == num]
+        return row.login_expires_at
+
+    def test_a_login_another_program_stored_is_read_past_the_cache(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+    ):
+        s = _switcher(temp_home, block_real_keychain, 2)
+        block_real_keychain.data[_backup_key(2)] = self._until("old", 1000)
+        assert self._row(s, "2") == 1000  # and the cache holds it
+        block_real_keychain.data[_backup_key(2)] = self._until("new", 2000)
+        assert self._row(s, "2") == 1000  # premise: the views are behind the store
+
+        assert s.read_login_expires_at("2") == 2000
+        # The views follow at once when they are told to, and not before.
+        assert self._row(s, "2") == 1000
+        s.drop_login_cache()
+        assert self._row(s, "2") == 2000
+
+    def test_whose_login_is_live_is_judged_past_the_cache_too(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+    ):
+        """The config names account 1. The login that is live went to account
+        2's slot after the cache was filled, so it is account 2's, and account
+        1's sign-in ends when its own stored login says."""
+        s = _switcher(temp_home, block_real_keychain, 2)
+        live = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        block_real_keychain.data[_backup_key(1)] = self._until("old1", 1000)
+        block_real_keychain.data[_backup_key(2)] = self._until("old2", 2000)
+        assert self._row(s, "2") == 2000  # and the cache holds it
+        block_real_keychain.data[_backup_key(2)] = block_real_keychain.data[live] = self._until("new", 3000)
+
+        assert s.read_login_expires_at("1") == 1000
+        assert s.read_login_expires_at("2") == 3000
+
+
 class TestStrikeBindingReadsFresh:
     """A display-cached fingerprint may over-hold a strike; it must never
     heal one — ``clear_dead_token`` is a persisted write that also lifts the

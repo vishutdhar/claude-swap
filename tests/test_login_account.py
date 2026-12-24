@@ -14,7 +14,9 @@ import pytest
 
 from claude_swap import credentials, macos_keychain, signin
 from claude_swap.exceptions import (
+    AccountNotFoundError,
     ConfigError,
+    CredentialReadError,
     SignInError,
     SwitchError,
     ValidationError,
@@ -796,6 +798,147 @@ def test_asking_whether_the_account_in_use_is_signed_out_writes_nothing(
     assert stored() == before
     s.accounts_snapshot(fetch=set())
     assert stored() != before  # the pass this read stands in for does write
+
+
+# -- when does an account's sign-in end? (what the menu's re-login compares) --
+
+
+def _creds_until(tag: str, ends_at: float) -> str:
+    """A login whose sign-in ends at ``ends_at`` (seconds since the epoch)."""
+    login = json.loads(_creds(tag))
+    login["claudeAiOauth"]["refreshTokenExpiresAt"] = int(ends_at * 1000)
+    return json.dumps(login)
+
+
+def _until(s: ClaudeAccountSwitcher) -> dict[str, float | None]:
+    """The answer for each slot."""
+    return {num: s.read_login_expires_at(num) for num in s._get_sequence_data()["accounts"]}
+
+
+def _snapshot_until(s: ClaudeAccountSwitcher) -> dict[str, float | None]:
+    """What the rows of the menu count from."""
+    return {a.number: a.login_expires_at for a in s.accounts_snapshot(fetch=set()).accounts}
+
+
+def _store_logins(s: ClaudeAccountSwitcher, first: str, second: str) -> None:
+    s._write_account_credentials("1", "a@example.com", first)
+    s._write_account_credentials("2", "b@example.com", second)
+
+
+def test_a_sign_in_ends_when_the_login_its_row_counts_from_says(temp_home: Path):
+    """The live login for the account in use, whose stored one can be behind
+    it, and the stored login for any other."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000.5), _creds_until("old2", 2000))
+    s._write_credentials(_creds_until("live1", 3000))
+    assert _until(s) == _snapshot_until(s) == {"1": 3000.0, "2": 2000.0}
+
+
+def test_the_account_in_use_is_the_one_whose_login_is_live(temp_home: Path):
+    """The live config still names account 1 while the live login is account
+    2's: the rows go by the login, and so does this."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    s._write_credentials(_creds_until("old2", 3000))
+    assert _until(s) == _snapshot_until(s) == {"1": 1000.0, "2": 3000.0}
+
+
+def test_with_no_account_in_use_a_sign_in_ends_when_its_stored_login_says(temp_home: Path):
+    s = _switcher(temp_home, live=None, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    assert _until(s) == _snapshot_until(s) == {"1": 1000.0, "2": 2000.0}
+
+
+@pytest.mark.parametrize("login", [_creds("no-time"), _EMPTIED, ""], ids=["no time in it", "blank", "no login"])
+def test_a_login_that_carries_no_time_is_read_and_has_none(temp_home: Path, login):
+    """Read, and not known: another answer than a read that failed."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(login)
+    if login:
+        s._write_account_credentials("2", "b@example.com", login)
+    else:
+        s._store._delete_account_credentials("2", "b@example.com")
+    assert _until(s) == _snapshot_until(s) == {"1": None, "2": None}
+
+
+def test_a_live_login_that_cannot_be_read_has_no_answer_for_the_account_in_use(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
+    get_credentials_path().mkdir()  # a read that fails on every system
+    with pytest.raises(CredentialReadError):
+        s.read_login_expires_at("1")
+    assert s.read_login_expires_at("2") == 2000.0  # its own login could be read
+
+
+def test_a_stored_login_that_cannot_be_read_has_no_answer(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds_until("live1", 3000))
+    s._store._delete_account_credentials("2", "b@example.com")
+    s._store._backup_enc_path("2", "b@example.com").mkdir()  # there, and no file
+    with pytest.raises(CredentialReadError):
+        s.read_login_expires_at("2")
+    assert s.read_login_expires_at("1") == 3000.0
+
+
+@pytest.mark.parametrize("in_the_file", [None, _creds_until("behind", 3000)], ids=["no file", "a login"])
+def test_a_keychain_that_does_not_answer_has_no_answer_for_any_account(
+    temp_home: Path, monkeypatch, in_the_file
+):
+    """A login file that stands in for the Keychain can be behind it, so the
+    time in it is not the time the sign-in ends."""
+    def locked(*_args, **_kwargs):
+        raise macos_keychain.KeychainError("keychain is locked")
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.platform = Platform.MACOS
+    for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+        s._store._delete_account_credentials(num, email)  # what Linux and Windows keep in files
+    if in_the_file is not None:
+        get_credentials_path().write_text(in_the_file, encoding="utf-8")
+    monkeypatch.setattr(credentials, "_ACTIVE_READ_RETRY_DELAY", 0)
+    monkeypatch.setattr(macos_keychain, "get_password", locked)
+    for num in ("1", "2"):
+        with pytest.raises(CredentialReadError):
+            s.read_login_expires_at(num)
+
+
+@pytest.mark.parametrize("torn", ["config", "roster"])
+def test_a_store_that_cannot_be_read_has_no_answer_for_when_a_sign_in_ends(temp_home: Path, torn):
+    """Without the config nobody can say which login is the account's: a time
+    read from the other one, before or after, would tell a renewal that was none."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    path = s._get_claude_config_path() if torn == "config" else s.sequence_file
+    path.write_text('{"cut": {', encoding="utf-8")
+    with pytest.raises(ConfigError, match="could not be parsed"):
+        s.read_login_expires_at("2")
+
+
+def test_a_slot_that_is_not_there_has_no_answer_for_when_its_sign_in_ends(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    with pytest.raises(AccountNotFoundError):
+        s.read_login_expires_at("3")
+
+
+def test_asking_when_a_sign_in_ends_writes_nothing(temp_home: Path, block_real_keychain):
+    """Not even what a snapshot pass writes: the roster is one it rewrites."""
+    def stored() -> tuple[dict, dict]:
+        files = {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in temp_home.rglob("*") if path.is_file()
+        }
+        return files, dict(block_real_keychain.data)
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds_until("live1", 3000))
+    data = s._get_sequence_data()
+    del data["accounts"]["2"]["organizationUuid"]
+    s._write_json(s.sequence_file, data)
+
+    before = stored()
+    assert _until(s) == {"1": 3000.0, "2": None}
+    assert stored() == before
+    s.accounts_snapshot(fetch=set())
+    assert stored() != before  # the pass this read stands beside does write
 
 
 def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
