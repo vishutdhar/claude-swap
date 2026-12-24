@@ -3523,8 +3523,11 @@ note("ready")
 wait()
 """
 # Only a signal ends this one in time: it never looks whether the test is over.
+# As long as it lives it can be asked for an answer.
 _NEVER_LOOKS = """\
 note("ready")
+wait(lambda: is_there("asked"), looks=False)
+note("answer")
 wait(looks=False)
 """
 
@@ -3630,7 +3633,8 @@ def _real_runs(folder: Path, *, patience=30):
     helper's. Nobody else looks at the process before the thread is over. What
     is there even then is ended through its ``Popen``, which looks before it
     signals. The locks say when the last of the others has ended. ``patience``
-    is how long, in seconds, each of these is waited for.
+    is how long, in seconds, each of these is waited for. ``end_all(patience)``
+    is that end, for a test that keeps it from its work and then lets it.
     """
     folder.mkdir()
     procs, threads, made = [], [], []
@@ -3688,13 +3692,7 @@ def _real_runs(folder: Path, *, patience=30):
         assert (folder / name).exists(), f"no stand-in ever held {name!r}"
         return _until(lambda: _holder_has_ended(folder / name))
 
-    left = []
-    try:
-        yield SimpleNamespace(
-            make=make, start=start, menu_bar=menu_bar, folder=folder, procs=procs, threads=threads,
-            notes=notes, end_of=end_of, status=status, ended=ended,
-        )
-    finally:
+    def end_all(patience):
         (folder / "the-test-is-over").touch()
         left = [runs for runs in made if runs.running is not None]
         for runs in left:
@@ -3711,6 +3709,16 @@ def _real_runs(folder: Path, *, patience=30):
         assert _until(lambda: not _still_held(folder), patience), (
             f"a process of the test is still alive, by the lock it holds: {', '.join(_still_held(folder))}"
         )
+        return left
+
+    left = []
+    try:
+        yield SimpleNamespace(
+            make=make, start=start, menu_bar=menu_bar, folder=folder, procs=procs, threads=threads,
+            notes=notes, end_of=end_of, status=status, ended=ended, end_all=end_all,
+        )
+    finally:
+        left = end_all(patience)
     assert left == [], "the test left a run going"
 
 
@@ -3889,7 +3897,8 @@ def test_a_test_that_leaves_a_run_going_fails(tmp_path):
     assert [proc for proc in helper_runs.procs if proc.returncode is None] == []
 
 
-def test_a_test_whose_thread_does_not_end_fails_for_that(tmp_path):
+@_both_ways
+def test_a_test_whose_thread_does_not_end_fails_for_that(tmp_path, raised):
     # Its run is still going as well. The thread has not come to the start of
     # its helper, and could start one after everybody looked.
     release = threading.Event()
@@ -3903,11 +3912,43 @@ def test_a_test_whose_thread_does_not_end_fails_for_that(tmp_path):
             with _real_runs(tmp_path / "my tools", patience=0.1) as helper_runs:
                 runs, helper = helper_runs.make(_WAITS, start_process=start_process)
                 runs.start(_ROW, [helper, "2"], None)
+                if raised:
+                    raise RuntimeError("the test failed")
     finally:
         release.set()
     for thread in helper_runs.threads:
         thread.join(timeout=30)
     assert not any(thread.is_alive() for thread in helper_runs.threads)
+
+
+@_both_ways
+def test_the_helper_of_a_thread_that_does_not_end_is_left_to_that_thread(tmp_path, raised):
+    # The thread has a helper by then, and is held right before it signals it by
+    # its number. Were the helper ended and waited for beside it, the number
+    # could be another process's when the signal goes.
+    release = threading.Event()
+
+    def signal_process(_pid, *, kill):
+        release.wait()
+        helper_runs.procs[0].kill()  # this looks first, should the helper have been waited for all the same
+
+    try:
+        with pytest.raises(AssertionError, match="a thread of the test is still alive"):
+            with _real_runs(tmp_path / "my tools", patience=0.1) as helper_runs:
+                runs, helper = helper_runs.make(_NEVER_LOOKS, signal_process=signal_process)
+                runs.start(_ROW, [helper, "2"], None)
+                helper_runs.notes("ready")
+                if raised:
+                    raise RuntimeError("the test failed")
+        assert [proc.returncode for proc in helper_runs.procs] == [None]  # nobody waited for it,
+        assert _still_held(helper_runs.folder) == ["renew-login.lock"]  # and it lives
+        # Asked now, it answers: one that was sent the kill signal by then never would.
+        (helper_runs.folder / "asked").touch()
+        assert helper_runs.notes("answer") is True
+    finally:
+        release.set()
+        helper_runs.end_all(30)
+    assert None not in [proc.returncode for proc in helper_runs.procs]
 
 
 @pytest.fixture
