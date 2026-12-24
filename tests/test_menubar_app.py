@@ -4435,6 +4435,21 @@ def test_the_window_that_does_not_open_leaves_the_mark(app, relogins, notes, bac
     assert app._relogin_background.running is None
 
 
+def test_the_window_that_does_not_open_sets_no_mark(app, relogins, notes, background, monkeypatch):
+    # The click went to the window because the time could not be read, and not because of a mark.
+    app.switcher.sign_ins = {"2": menubar.CredentialReadError("the login of b@example.com cannot be read")}
+    with monkeypatch.context() as broken:
+        broken.setattr(menubar, "open_relogin_from_here", lambda *_a: (False, "Terminal said no"))
+        _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open the re-login", "Terminal said no")]  # premise: it was tried
+    app.switcher.sign_ins = {"2": _NOW + 20 * _DAY}
+    _press_relogin(app, "2")
+    assert relogins == []
+    background.wait_for_start()
+    assert background.started == [[background.helper, "2"]]
+
+
 def test_the_tools_own_command_opens_its_window_with_a_mark_and_leaves_it(app, relogins, background, monkeypatch):
     _run_that_does_not_finish(app, background, "2")
     with monkeypatch.context() as signed_out:
