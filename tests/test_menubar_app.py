@@ -4405,6 +4405,23 @@ def test_a_run_that_did_not_finish_marks_its_own_account_alone(app, relogins, ba
     assert background.started == [[background.helper, "2"], [background.helper, "3"]] and relogins == []
 
 
+def test_a_run_that_did_not_finish_marks_no_other_organization_of_its_address(app, relogins, background, refreshes):
+    # One address in two organizations is two accounts.
+    orgs, shared = {"1": "", "2": "org-a", "3": "org-b"}, "shared@example.com"
+    app.switcher.roster, app.switcher.roster_orgs = {"1": "a@example.com", "2": shared, "3": shared}, orgs
+    _draw_relogin_rows(app, orgs, slot2=shared, slot3=shared)
+    _run_that_does_not_finish(app, background, "2")
+    _press_relogin(app, "3")
+    assert relogins == []
+    background.wait_for_start(2)
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)  # tells it, which takes off no mark but its own
+    app.on_sync_tick(None)
+    _press_relogin(app, "2")
+    assert relogins == [("2", [background.helper, "2"], app.switcher.backup_dir)]
+    assert background.started == [[background.helper, "2"], [background.helper, "3"]]
+
+
 def test_the_window_that_does_not_open_leaves_the_mark(app, relogins, notes, background, monkeypatch):
     _run_that_does_not_finish(app, background, "2")
     del notes[:]
