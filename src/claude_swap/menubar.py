@@ -1492,10 +1492,10 @@ def relogin_rows(
     rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]
     if running is not None:
         rows.insert(signing_in.index, running)  # past the end is the last place
-    return [
-        replace(row, index=i, divider_before=i > 0 and rows[i - 1].due and not row.due)
-        for i, row in enumerate(rows)
-    ]
+    # One divider at the most. The rows' own order gives no second place for one;
+    # around a row that keeps its index, one below it can become due.
+    divider = next((i for i in range(1, len(rows)) if rows[i - 1].due and not rows[i].due), None)
+    return [replace(row, index=i, divider_before=i == divider) for i, row in enumerate(rows)]
 
 
 # ---- a command in a Terminal window: the dashboard, a re-login --------------------

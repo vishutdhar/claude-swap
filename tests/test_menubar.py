@@ -1298,6 +1298,21 @@ def test_the_running_row_is_due_as_it_was_at_the_click_and_the_divider_goes_by_e
     ]
 
 
+def test_the_account_rows_have_one_divider_when_rows_on_both_sides_of_the_running_one_become_due():
+    # Three sign-ins of one evening: they come within seven days one after the other.
+    accts = [_login_row(n, 7 * _DAY + 60 * int(n)) for n in "123"] + [_login_row("4", 20 * _DAY)]
+    idle = _relogin_rows(*accts)
+    assert [(r.num, r.due, r.divider_before) for r in idle] == [(n, False, False) for n in "1234"]  # premise
+    rows = _rows_while(_row_of("2", idle), *accts, now=_NOW + 600)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("1", True, False), ("2", False, True), ("3", True, False), ("4", False, False),
+    ]
+    # With no sign-in running the same rows are in their own order, and have theirs where it always was.
+    assert [(r.num, r.due, r.divider_before) for r in _rows_while(None, *accts, now=_NOW + 600)] == [
+        ("1", True, False), ("2", True, False), ("3", True, False), ("4", False, True),
+    ]
+
+
 @pytest.mark.parametrize("holder", [
     _login_row("1", 6 * _DAY, email="other@example.com", org="org-a"),
     _login_row("1", 6 * _DAY, email="mon@example.com", org="org-b"),  # its address in another organization
