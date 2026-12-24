@@ -3019,16 +3019,17 @@ def test_a_notice_names_an_account_the_menu_does_not_hold_by_its_number_alone(by
 
 
 @pytest.mark.parametrize("names_only", [True, False])
-@pytest.mark.parametrize("alias", [None, "Mon"])
+@pytest.mark.parametrize("first, second", [(None, "Wed"), ("Mon", "Wed"), ("Mon", None)])
 @pytest.mark.parametrize("nums, clicked", [(("1", "3"), "1"), (("1", "3"), "3"), (("3", "4"), "1")], ids=[
     "in its slot, listed first, and another", "in its slot, listed second, and another", "in two others",
 ])
 def test_a_notice_names_an_account_in_two_slots_as_the_clicked_row_does_while_it_is_there(
-    nums, clicked, alias, names_only
+    nums, clicked, first, second, names_only
 ):
     # A roster edited by hand can hold one account twice. What the person
     # clicked is a row; with that row gone, either of the others could be meant.
-    aliases = {nums[0]: alias, nums[1]: "Wed"}
+    # A row with no name of its own shows its address, whatever the other one's name is.
+    aliases = {nums[0]: first, nums[1]: second}
     by_now = [_login_row(n, 6 * _DAY, alias=aliases[n], email="mon@example.com", org="org-a") for n in nums]
     how = {"num": clicked, "org": "org-a", "by_now": by_now, "names_only": names_only}
     rows = {row.num: row.account.split()[1:] for row in _relogin_rows(*by_now, names_only=names_only)}
