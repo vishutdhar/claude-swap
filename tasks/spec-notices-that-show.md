@@ -43,7 +43,7 @@ The suite turns the runner off for the app's tests (the constant names none), so
 
 1. No words of a notice change, and no notice is added or taken away.
 2. The dashboard, the menu and what the app does without a notice stay as they are.
-3. A text of a notice appears in no argument of a program and in no line of a log.
+3. `notify` puts a text of a notice into no argument of a program and into no line of a log. (Older warnings beside some of the notices log the same words; they are not this change's.)
 4. Text the fork writes carries no em dash and no emoji. Synthetic fixtures only.
 5. Tests first, each shown RED before its code. The pure parts (the string, the script, the order of the route with a stand-in runner) are tested where they hold on Linux, Windows and macOS.
 6. A fix outside this change's own code is a change of its own (`tasks/lessons.md`, 2026-12-23).
@@ -78,3 +78,4 @@ With the change that follows it (the background re-login), on the owner's word. 
 
 1. A banner posted through the script runner carries that runner's icon, and a click on it opens the system's script editor. The owner's rotation job posts its banners the same way.
 2. When the system stops showing the runner's notices, step 2 is all that is left, and it shows nothing on macOS 27.3 today.
+3. The caller waits for the runner (3.4), so a runner that hangs holds the menu for up to the limit of 10 seconds for each notice, and several notices of one tick add up.
