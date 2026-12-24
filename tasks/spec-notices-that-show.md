@@ -29,7 +29,7 @@ Every notice the menu bar app posts is seen on macOS 27.
 
 `notify` itself writes NO line to the log and prints nothing, on any path. (The tool's own program starter, through which the runner is started as every program of the tool is, can write one debug line of its own the first time it keeps its older way of starting in a process. That line is older code and holds a descriptor's number.) Its first versions wrote a debug line for step 2 and one for step 3, and two review rounds in a row each found a way for such a line to carry what it must not: a class built at run time can carry any text as its name, and when a log handler cannot write, Python's own logging prints the calling source line and the error that is being handled. A line about a failure is one more place for a notice's text or an error's words to land, and in an install whose log is written at the info level such a line was never seen. So there is none. A notice that neither route posted is lost without a trace, as every notice was before this change (section 9).
 
-`notify` raises no error into its caller. What ends the whole process (a keyboard interrupt, an exit, a cancelled task) is no error in this sense and passes through. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
+`notify` raises no error into its caller. An error here is what derives from Python's `Exception`: the runner's and the library's failures, a cancellation of the `concurrent.futures` kind among them. What does not derive from it (a keyboard interrupt, an exit, a cancellation of the asyncio kind) is not caught and passes through, from the runner's call, from the read of its status and from the library alike. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
 
 ### 3.3 A text as a string of the script
 
@@ -67,6 +67,10 @@ The suite turns the runner off for the app's tests (the constant names none), so
 11. For each way a named runner does not post, the runner was tried exactly once before the library. With no runner named it is not tried at all.
 12. A status that is zero as a member of a subclass of the whole number type is no status.
 13. No name of the package's source stands for a debug line of a notice any more: the helpers that wrote and named those lines are gone, and the scan of item 6 finds no logging call inside `notify`.
+14. A stand-in runner that counts as false when asked for its truth is still the one that is used.
+15. The silence of item 5 holds on the default path as well: no stand-in is given, a runner is named, and the tool's program starter is replaced by a stand-in.
+16. No record of any thread during the call holds a value of the test's notice; a record of another thread that holds none is allowed.
+17. An exit, a cancellation of the asyncio kind and a keyboard interrupt each pass through `notify`, raised by the runner's call, by the read of its status and by the library; a cancellation of the `concurrent.futures` kind from the runner goes to the library.
 
 ## 6. Review
 
