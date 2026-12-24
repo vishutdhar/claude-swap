@@ -4514,6 +4514,53 @@ def test_signed_in_again_takes_the_accounts_mark_off(app, relogins, background, 
     assert app._relogin_marks == set()
 
 
+@pytest.mark.parametrize("moment, ends_at, windows, runs", [
+    # Before the mark is right, the run is still held: the click is dropped.
+    ("as the mark changes", None, 0, 1), ("as the mark changes", "later", 0, 1),
+    # Once the next run can start, the click finds the mark set, or taken off.
+    ("as the run is given free", None, 1, 1), ("as the run is given free", "later", 0, 2),
+])
+def test_a_click_that_comes_while_the_tick_takes_the_end_finds_the_run_held_or_the_mark_right(
+    app, relogins, background, refreshes, monkeypatch, moment, ends_at, windows, runs
+):
+    # The click was made on the rows of before, and its worker looks at the run
+    # and at the mark in between two steps of the tick.
+    row, held = _drawn_row(app, "2"), app._relogin_background
+    on_its_way = [app._make_relogin(row)] * 2
+    on_its_way.pop()(None)
+    background.wait_for_start()
+    background.end(ends_at=ends_at and _in_27_days())
+
+    def the_click_comes():
+        if on_its_way:
+            on_its_way.pop()(None)  # back once its worker is over
+
+    class Marks(set):
+        def add(self, account):
+            the_click_comes()
+            super().add(account)
+
+        def discard(self, account):
+            the_click_comes()
+            super().discard(account)
+
+    def take(taken=held.take):
+        done = taken()
+        the_click_comes()
+        return done
+
+    if ends_at:
+        app._relogin_marks.add(app._relogin_account(row))  # as it would be, had it been marked while this one ran
+    if moment == "as the mark changes":
+        monkeypatch.setattr(app, "_relogin_marks", Marks(app._relogin_marks))
+    else:
+        monkeypatch.setattr(held, "take", take)
+    app.on_sync_tick(None)
+    assert on_its_way == []  # premise
+    assert (len(relogins), len(background.threads)) == (windows, runs)
+    assert (held.running is not None) is (runs == 2)
+
+
 def test_the_rows_can_be_clicked_again_at_the_first_rebuild_after_the_end_was_told(app, background, refreshes):
     idle = _relogin_titles(app)
     _press_relogin(app, "2")

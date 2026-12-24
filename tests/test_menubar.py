@@ -3192,10 +3192,13 @@ def test_the_run_object_says_which_account_is_being_signed_in_until_its_end_was_
     assert runs.running is _ROW
     runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None)  # refused, and it changes nothing
     assert runs.running is _ROW
+    assert runs.ended is None
     threads.run_all()
-    assert runs.running is _ROW  # it has ended, and nobody was told
-    runs.take()
-    assert runs.running is None
+    end = runs.ended
+    assert end is not None and runs.running is _ROW  # it has ended, and nobody was told: a look does not take it
+    assert runs.start(replace(_ROW, num="3"), [_HELPER, "3"], None) is False
+    assert runs.take() is end
+    assert runs.running is None and runs.ended is None
 
 
 def test_a_stop_as_soon_as_an_account_is_being_signed_in_ends_the_run():

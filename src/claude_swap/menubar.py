@@ -2394,6 +2394,13 @@ class BackgroundRelogin:
         with self._lock:
             return self._row is not None and self._stop.is_set()
 
+    @property
+    def ended(self) -> ReloginDone | None:
+        """The end of the run that is held, once it has one. The run stays held until
+        :meth:`take`: what the next start goes by is put right in between."""
+        with self._lock:
+            return self._done
+
     def take(self) -> ReloginDone | None:
         """Return the end of the run, once (main thread); the next one can start then."""
         with self._lock:
@@ -4215,8 +4222,13 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
 
         def _drain_relogin_end(self):
             """Take the end of a background sign-in, once: the mark, a new
-            reading, the rows again, and one notice (the main thread)."""
-            done = self._relogin_background.take()
+            reading, the rows again, and one notice (the main thread).
+
+            The mark comes before the run is given free. A click that was on
+            its way asks for the run and then for the mark, on a thread of its
+            own: it is dropped, or it finds the mark as it is to be.
+            """
+            done = self._relogin_background.ended
             if done is None:
                 return
             row, end = done.row, done.end
@@ -4225,6 +4237,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._relogin_marks.add(self._relogin_account(row))
             elif end.result is ReloginResult.SIGNED_IN_AGAIN:
                 self._relogin_marks.discard(self._relogin_account(row))
+            self._relogin_background.take()
+            if end.result is ReloginResult.SIGNED_IN_AGAIN:
                 # Another program wrote the login. The views' cache does not
                 # know of it, and a refresh already in flight may have read
                 # the old one: the bump drops its reading, as after a pause.
