@@ -3228,8 +3228,11 @@ def test_the_check_of_silence_reads_no_record_that_its_own_reading_makes(library
 
 @pytest.mark.parametrize("kind", [None, KeyboardInterrupt], ids=["returned", "raised"])
 def test_a_record_that_is_made_when_the_call_is_over_is_none_of_the_calls(
-    library, monkeypatch, caplog, capfd, notify_in_silence, kind,
+    library, monkeypatch, capfd, notify_in_silence, kind,
 ):
+    late, own, written = logging.getLogger("claude-swap.test-late"), logging.Handler(), []
+    own.emit = lambda record: written.append(record.getMessage())
+    monkeypatch.setattr(late, "handlers", [own])
     passing, streams = kind and kind(), capfd.readouterr
 
     def run(_argv, **_kwargs):
@@ -3238,12 +3241,12 @@ def test_a_record_that_is_made_when_the_call_is_over_is_none_of_the_calls(
         return _Proc(0)
 
     def read():
-        logging.getLogger("claude-swap").debug(_NOTICE[2])
+        late.debug(_NOTICE[2])
         return streams()
 
     monkeypatch.setattr(capfd, "readouterr", read)  # the check reads the streams through this very object
     made = notify_in_silence(run, passing=passing)
-    assert _NOTICE[2] in caplog.messages  # premise: the line was written, as the streams were read
+    assert written == [_NOTICE[2]]  # premise: the line came, as the streams were read
     assert [r.msg for r in made if r.thread == threading.get_ident()] == []  # nor the check's own line
 
 
