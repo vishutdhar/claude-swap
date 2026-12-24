@@ -3893,6 +3893,23 @@ def test_a_test_that_fails_with_a_process_of_its_own_nobody_waited_for_leaves_no
         assert proc.returncode is None  # premise
 
 
+def test_the_status_of_a_helper_that_its_run_gave_up_comes_from_the_wait_for_it(helper_runs):
+    # Its run was over before it ended: it has no status until somebody waits for it again.
+    helper = SimpleNamespace(returncode=None, kill=lambda: None)
+
+    def wait(timeout):
+        helper.returncode = 3
+        return helper.returncode
+
+    helper.wait = wait
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    worker.join()
+    helper_runs.threads.append(worker)
+    helper_runs.procs.append(helper)
+    assert helper_runs.status() == 3
+
+
 def test_a_stand_in_helper_ends_by_itself_once_the_test_is_over(helper_runs):
     runs, helper = helper_runs.make(_WAITS)
     runs.start(_ROW, [helper, "2"], None)
