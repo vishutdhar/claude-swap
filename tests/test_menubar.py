@@ -3047,14 +3047,27 @@ def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(lib
     assert "a line of another thread" in said  # premise: it came during the call
 
 
-def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, monkeypatch, caplog, every_level):
-    here = threading.get_ident()
+@pytest.fixture
+def full_disk(every_level):
+    """A handler of the root logger that raises at every line of this thread.
+
+    It is the test's own and takes a line of any level: pytest's handlers
+    take the level a run gives them (``--log-level``), and a line below that
+    never reaches them.
+    """
+    here, root, handler = threading.get_ident(), logging.getLogger(), logging.Handler()
 
     def refuse(record):
         if record.thread == here:  # the logger is shared: a line of another thread is let be
             raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(caplog.handler, "emit", refuse)  # a handler of the root logger, there for this test alone
+    handler.emit = refuse
+    root.addHandler(handler)
+    yield
+    root.removeHandler(handler)
+
+
+def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, full_disk):
     menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
     assert library == ["runner", _NOTICE]
     with pytest.raises(OSError):  # premise: a line of the tool's log reaches it
