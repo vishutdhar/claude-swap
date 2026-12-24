@@ -3204,7 +3204,7 @@ def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, notify_in_s
 @pytest.mark.parametrize("rumps", _LIBRARIES)
 @pytest.mark.parametrize("run", [_POSTED, *_NOT_POSTED])
 def test_notify_is_as_silent_with_the_tools_own_starter(monkeypatch, notify_in_silence, run, rumps):
-    # As the app calls it: no ``run`` is given.
+    # As for the app: the caller names no runner of its own, so ``notify`` takes the tool's starter.
     started = []
     monkeypatch.setitem(sys.modules, "rumps", rumps)
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", "/no/such/runner")
