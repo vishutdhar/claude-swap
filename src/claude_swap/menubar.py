@@ -23,6 +23,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2177,6 +2178,229 @@ class DashboardLauncher(TerminalLauncher):
             script_dir = Path(script_dir)
             open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
         super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
+
+
+# ---- a re-login helper in the background -------------------------------------------
+#
+# The helper that ``relogin_helper`` names does its work through the browser, so
+# it needs no terminal: it runs out of sight, and the store says how it went.
+
+RELOGIN_STOP_WAIT = 20  # seconds a helper has to end by itself after the terminate signal
+
+
+def start_relogin_helper(argv: list[str]) -> subprocess.Popen:
+    """Start the helper with nothing to read and nowhere to write.
+
+    Its output can name an account and hold the link of the sign-in, so
+    nobody keeps it. It leads a session of its own: it is no part of the
+    menu bar's process group and goes on when the menu bar quits. The
+    environment and the working directory are the menu bar's.
+
+    ``subprocess`` directly: ``spawn.run`` waits for its program, and hands a
+    call that asks for a session to ``subprocess`` anyway.
+    """
+    return subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def signal_relogin_helper(pid: int, *, kill: bool) -> None:
+    """The terminate signal to the helper alone, or with ``kill`` the kill signal to its group.
+
+    The helper leads its group, so ``pid`` is the group's number as well. For
+    a helper that has not been reaped yet: until then the number is its own.
+    """
+    try:
+        if kill:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass  # it has ended; macOS refuses a signal to a group whose ended leader alone is left
+
+
+@dataclass(frozen=True)
+class ReloginDone:
+    """A background sign-in that is over: the row that was clicked, and its end."""
+
+    row: ReloginRow
+    end: ReloginEnd
+
+
+class BackgroundRelogin:
+    """Runs the re-login helper of one account out of sight, one run for the whole app.
+
+    Mirrors :class:`TerminalLauncher`, for a run that takes minutes: each run
+    has a worker thread, which starts the helper, waits for it, and asks the
+    store how the sign-in ended; the main-thread sync tick collects that with
+    :meth:`take`. One run is held from its :meth:`start` until its end was
+    taken, and a start in between is refused: the helper is one program for
+    every account, and would refuse a second run of itself minutes later.
+
+    ``held(row)`` says whether the row's account still holds its slot, and
+    ``ends_at(num)`` when the sign-in of a slot ends, both as the store has it
+    at that moment and both raising when it cannot be read. The rest are seams
+    for tests, and the waits, in seconds.
+    """
+
+    def __init__(
+        self,
+        logger,
+        *,
+        held: Callable[[ReloginRow], bool],
+        ends_at: Callable[[str], float | None],
+        start_process=None,
+        signal_process=None,
+        start_thread=None,
+        clock=time.monotonic,
+        now=time.time,
+        limit: float = RELOGIN_RUN_LIMIT,
+        stop_wait: float = RELOGIN_STOP_WAIT,
+        poll: float = 0.2,
+    ):
+        self._logger = logger
+        self._held = held
+        self._ends_at = ends_at
+        self._start_process = start_process or start_relogin_helper
+        self._signal_process = signal_process or signal_relogin_helper
+        self._start_thread = start_thread or (
+            lambda target: threading.Thread(target=target, daemon=True).start()
+        )
+        self._clock = clock
+        self._now = now
+        self._limit = limit
+        self._stop_wait = stop_wait
+        self._poll = poll
+        self._lock = threading.Lock()
+        self._stop: threading.Event | None = None  # of the run that is held; None: none is
+        self._done: ReloginDone | None = None  # its end, until the tick takes it
+
+    def start(self, row: ReloginRow, argv: list[str], before: float | None) -> bool:
+        """Begin a run of ``argv`` for the account of ``row``; False while one is held.
+
+        ``before`` is when the account's sign-in ends, read right before this
+        (None: its login carries no time).
+        """
+        with self._lock:
+            if self._stop is not None:
+                return False
+            stop = self._stop = threading.Event()
+        try:
+            self._start_thread(lambda: self._work(row, argv, before, stop))
+        except Exception as exc:
+            self._not_started(row, exc)
+            self._over(row, ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.NOT_STARTED))
+        return True
+
+    def stop(self) -> None:
+        """End the run that is held; nothing with none, or when it is ending already."""
+        with self._lock:
+            if self._stop is not None:
+                self._stop.set()
+
+    @property
+    def stopping(self) -> bool:
+        """Whether the run that is held was told to stop."""
+        stop = self._stop
+        return stop is not None and stop.is_set()
+
+    def take(self) -> ReloginDone | None:
+        """Return the end of the run, once (main thread); the next one can start then."""
+        with self._lock:
+            done, self._done = self._done, None
+            if done is not None:
+                self._stop = None
+            return done
+
+    def _over(self, row: ReloginRow, end: ReloginEnd) -> None:
+        with self._lock:
+            self._done = ReloginDone(row, end)
+
+    def _not_started(self, row: ReloginRow, exc: Exception) -> None:
+        self._logger.warning(
+            "The re-login helper of account %s could not be started: %s",
+            row.num, getattr(exc, "strerror", None) or type(exc).__name__,
+        )
+
+    def _work(self, row: ReloginRow, argv: list[str], before: float | None, stop: threading.Event) -> None:
+        """One run, on its worker thread. Whatever happens here, it comes to an
+        end, or the menu would say that the account is being signed in for good."""
+        end = ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.ENDED)
+        try:
+            run = self._run(row, argv, stop)
+            end = self._judge(row, before, run)
+        except Exception as exc:
+            self._logger.warning(
+                "The background sign-in of account %s stopped unexpectedly: %s", row.num, type(exc).__name__
+            )
+        finally:
+            self._over(row, end)
+
+    def _run(self, row: ReloginRow, argv: list[str], stop: threading.Event) -> ReloginRun:
+        """Start the helper and wait for it to end, by itself or early."""
+        deadline = self._clock() + self._limit
+        if dashboard_cwd() is None:
+            # As for the Terminal window (``_open_from_here``): the helper runs
+            # in this directory, and a relative path in its environment would
+            # lead nowhere.
+            self._logger.warning(
+                "The re-login helper of account %s could not be started: %s", row.num, DASHBOARD_CWD_GONE
+            )
+            return ReloginRun.NOT_STARTED
+        try:
+            proc = self._start_process(argv)
+        except Exception as exc:
+            self._not_started(row, exc)
+            return ReloginRun.NOT_STARTED
+        run = ReloginRun.ENDED
+        while proc.poll() is None:
+            if stop.wait(self._poll):
+                run = ReloginRun.STOPPED
+            elif self._clock() >= deadline:
+                run = ReloginRun.TIMED_OUT
+            else:
+                continue
+            self._end_early(proc)
+            break
+        # The status alone. It decides nothing, and the helper's output is not kept.
+        self._logger.info("The re-login helper of account %s ended with status %s", row.num, proc.returncode)
+        return run
+
+    def _end_early(self, proc: subprocess.Popen) -> None:
+        """The terminate signal, a wait, and the kill signal for a helper that did not end.
+
+        A helper that is terminated can end its own work in its own order: the
+        sign-in it was at, its locks. A kill leaves that half done.
+        """
+        for kill in (False, True):
+            self._signal_process(proc.pid, kill=kill)
+            try:
+                proc.wait(timeout=self._stop_wait)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+
+    def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:
+        """How the sign-in ended, as the store has it now (``relogin_end``).
+
+        A store that cannot be read shows no new sign-in, nor that the
+        account moved: the sign-in did not finish as far as anyone can tell.
+        """
+        held, after = True, None
+        try:
+            held = self._held(row)
+            if held:
+                after = self._ends_at(row.num)
+        except Exception as exc:
+            # The class alone: a message could quote what was read.
+            self._logger.debug(
+                "How the sign-in of account %s ended could not be read: %s", row.num, type(exc).__name__
+            )
+        return relogin_end(held=held, before=before, after=after, now=self._now(), run=run)
 
 
 # ---- notices ----------------------------------------------------------------------
