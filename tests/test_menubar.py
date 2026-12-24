@@ -2712,6 +2712,45 @@ def test_a_relogin_click_is_dropped_before_a_program_is_chosen():
     assert menubar.relogin_route(running=True, program=None, marked=False) is menubar.ReloginRoute.DROPPED
 
 
+# --- how a background sign-in ended ---------------------------------------------------
+
+_RUNS = ["ENDED", "STOPPED", "TIMED_OUT", "NOT_STARTED"]  # by itself, by the person, by the limit, never
+
+
+@pytest.mark.parametrize("run", _RUNS)
+@pytest.mark.parametrize("held, before, after, result", [
+    # The account left its slot: nothing the store says of the slot counts.
+    (False, 100.0, 200.0, "ACCOUNT_MOVED"),
+    (False, None, 200.0, "ACCOUNT_MOVED"),
+    (False, 100.0, 100.0, "ACCOUNT_MOVED"),
+    (False, 100.0, None, "ACCOUNT_MOVED"),
+    (False, None, None, "ACCOUNT_MOVED"),
+    # The sign-in ends later than it did, or its end is known where it was not.
+    (True, 100.0, 200.0, "SIGNED_IN_AGAIN"),
+    (True, 100.0, 100.5, "SIGNED_IN_AGAIN"),
+    (True, None, 200.0, "SIGNED_IN_AGAIN"),
+    # Nothing new was stored.
+    (True, 100.0, 100.0, "DID_NOT_FINISH"),
+    (True, 100.0, 99.5, "DID_NOT_FINISH"),
+    (True, 100.0, None, "DID_NOT_FINISH"),
+    (True, None, None, "DID_NOT_FINISH"),
+])
+def test_how_a_background_sign_in_ended(held, before, after, result, run):
+    # The store decides, for each way the run itself can go. That way gives
+    # the reason of a sign-in that did not finish, and nothing else.
+    end = menubar.relogin_end(held=held, before=before, after=after, run=menubar.ReloginRun[run])
+    assert end == menubar.ReloginEnd(
+        menubar.ReloginResult[result],
+        reason=menubar.ReloginRun[run] if result == "DID_NOT_FINISH" else None,
+        ends_at=after if result == "SIGNED_IN_AGAIN" else None,
+    )
+
+
+def test_a_background_sign_in_has_three_ends_and_four_reasons():
+    assert [result.name for result in menubar.ReloginResult] == ["SIGNED_IN_AGAIN", "DID_NOT_FINISH", "ACCOUNT_MOVED"]
+    assert [run.name for run in menubar.ReloginRun] == _RUNS
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"

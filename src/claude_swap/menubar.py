@@ -1656,6 +1656,55 @@ def relogin_route(*, running: bool, program: ReloginProgram | None, marked: bool
     return ReloginRoute.HELPER_IN_BACKGROUND
 
 
+class ReloginRun(Enum):
+    """How the helper's run in the background went."""
+
+    ENDED = auto()  # by itself, whatever its exit status
+    STOPPED = auto()  # by the person
+    TIMED_OUT = auto()
+    NOT_STARTED = auto()  # it could not be
+
+
+class ReloginResult(Enum):
+    """What a background sign-in came to."""
+
+    SIGNED_IN_AGAIN = auto()
+    DID_NOT_FINISH = auto()
+    ACCOUNT_MOVED = auto()
+
+
+@dataclass(frozen=True)
+class ReloginEnd:
+    """How a background sign-in ended, as ``relogin_end`` decides it."""
+
+    result: ReloginResult
+    reason: ReloginRun | None = None  # of DID_NOT_FINISH; ENDED says no more than that
+    ends_at: float | None = None  # of SIGNED_IN_AGAIN: when the new sign-in ends
+
+
+def relogin_end(
+    *, held: bool, before: float | None, after: float | None, run: ReloginRun
+) -> ReloginEnd:
+    """How a background sign-in ended, the first of these that holds.
+
+    1. The account is no longer ``held`` by the slot of the click, under its
+       address and organization: it moved, and the slot's login is not its own.
+    2. Its sign-in ends later than it did (``after`` than ``before``, None: no
+       time known), or its end is known where it was not: signed in again,
+       however the run went. A sign-in the person approved stands, also when
+       they then stopped the helper.
+    3. It did not finish, and ``run`` is the reason.
+
+    The helper's exit status is not asked for. A helper can end with 0 and
+    have saved nothing, and can be interrupted after its sign-in stands.
+    """
+    if not held:
+        return ReloginEnd(ReloginResult.ACCOUNT_MOVED)
+    if after is not None and (before is None or after > before):
+        return ReloginEnd(ReloginResult.SIGNED_IN_AGAIN, ends_at=after)
+    return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
+
+
 # Environment variables that decide which profile, data directory, and copy of
 # the package the dashboard runs with. The dashboard starts in a fresh Terminal
 # shell whose rc files may export their own values, so each key is pinned to
