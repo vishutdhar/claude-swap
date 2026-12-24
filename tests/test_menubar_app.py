@@ -4670,6 +4670,14 @@ def test_a_sign_in_that_was_approved_before_the_stop_stands(app, notes, backgrou
 def test_quit_neither_waits_for_a_running_sign_in_nor_ends_it(app, notes, background, monkeypatch):
     _start_and_draw(app, background, "2")
     runs, sleep, here = app._relogin_background, time.sleep, threading.get_ident()
+    asked = []
+
+    class Watched:
+        """The run object, as the app has it while it quits: it notes what is asked of it."""
+
+        def __getattr__(self, name):
+            asked.append(name)
+            return getattr(runs, name)
 
     def sleep_elsewhere(seconds):
         if threading.get_ident() == here:
@@ -4677,10 +4685,12 @@ def test_quit_neither_waits_for_a_running_sign_in_nor_ends_it(app, notes, backgr
         sleep(seconds)
 
     with monkeypatch.context() as at_quit:
+        at_quit.setattr(app, "_relogin_background", Watched())
         at_quit.setattr(time, "sleep", sleep_elsewhere)
         at_quit.setattr(app._codex, "close", lambda timeout: True)  # a wait of its own, and none for a sign-in
         quits, alerts, _took = _quit(app, monkeypatch)
     assert quits == [1] and alerts == []
+    assert asked == []  # no stop, no wait and not even a look: the quit does not know of the run
     # Asked of the run: were it told to stop, its worker could send the signal at any moment after this.
     assert runs.running is not None and runs.stopping is False
     assert background.signals == [] and background.processes[-1].poll() is None
