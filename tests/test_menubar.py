@@ -2894,17 +2894,35 @@ def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(libr
 
 
 def _uses_of_the_librarys_notice(source: str) -> list[str]:
-    """The function around each place that takes ``notification`` from a module or an object."""
+    """The function around each place that takes ``notification`` from a module or an object.
+
+    The bare name as a string counts as well: it is what ``getattr`` is given,
+    also when a variable holds it first.
+    """
     def walk(node, inside):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, ast.Attribute) and child.attr == "notification":
                 yield inside
             elif isinstance(child, ast.ImportFrom) and any(a.name == "notification" for a in child.names):
                 yield inside
+            elif isinstance(child, ast.Constant) and child.value == "notification":
+                yield inside
             named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
             yield from walk(child, child.name if named else inside)
 
     return list(walk(ast.parse(source), ""))
+
+
+@pytest.mark.parametrize("line, found", [
+    ('rumps.notification("a", "b", "c")', ["post"]),
+    ("told = rumps.rumps.notification", ["post"]),
+    ("from rumps import notification as told", ["post"]),
+    ('getattr(rumps, "notification")("a", "b", "c")', ["post"]),
+    ('name = "notification"; getattr(rumps, name)("a", "b", "c")', ["post"]),
+    ('rumps.alert("no notification")', []),
+])
+def test_the_scan_finds_the_librarys_notice_by_attribute_by_import_and_by_name(line, found):
+    assert _uses_of_the_librarys_notice(f"import rumps\ndef post():\n    {line}\n") == found
 
 
 def test_only_notify_asks_the_library_to_post_a_notice():
