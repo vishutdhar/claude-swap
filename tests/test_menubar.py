@@ -2642,6 +2642,76 @@ def test_relogin_helper_is_judged_at_each_call(launched_as, tmp_path: Path):
     assert menubar.relogin_command("2", helper, live_signed_out=False) == ([helper, "2"], None)
 
 
+# --- where a click on a Re-login row runs ---------------------------------------------
+
+def test_relogin_choice_names_the_program_with_its_command(launched_as, tmp_path: Path):
+    usable, missing = str(_helper(tmp_path / "my tools")), str(tmp_path / "missing")
+    for helper, signed_out, program, cmd, problem in [
+        ("", None, "OWN", _own_command(launched_as), None),
+        (usable, False, "HELPER", [usable, "2"], None),
+        (usable, True, "OWN", _own_command(launched_as), None),
+        (usable, None, "OWN", _own_command(launched_as), None),
+        (missing, False, "OWN", _own_command(launched_as), "no such file"),
+    ]:
+        choice = menubar.relogin_choice("2", helper, live_signed_out=signed_out)
+        assert (choice[0].name, *choice[1:]) == (program, cmd, problem)
+        # The command and the problem are the ones every click has had.
+        assert menubar.relogin_command("2", helper, live_signed_out=signed_out) == (cmd, problem)
+
+
+def test_relogin_choice_goes_by_the_setting_and_not_by_the_commands_look(launched_as):
+    # The setting may name the tool itself: it is run as a helper all the same.
+    exe = _helper(Path(launched_as).parent)
+    exe = exe.rename(exe.with_name("cswap"))
+    program, cmd, problem = menubar.relogin_choice("2", str(exe), live_signed_out=False)
+    assert (program.name, cmd, problem) == ("HELPER", [str(exe), "2"], None)
+    assert cmd[0] == launched_as  # premise: one file for both
+
+
+def test_relogin_choice_judges_the_helper_once(launched_as, tmp_path: Path, monkeypatch):
+    # Asked twice, it could answer twice: the program and the command would disagree.
+    looked_at = []
+    monkeypatch.setattr(menubar, "relogin_helper_problem", looked_at.append)  # None: usable
+    menubar.relogin_choice("2", "/opt/renew-login", live_signed_out=False)
+    assert looked_at == ["/opt/renew-login"]
+
+
+@pytest.mark.parametrize("num", _NOT_SLOT_NUMBERS)
+def test_no_relogin_program_is_chosen_for_a_number_the_tool_does_not_write(launched_as, tmp_path: Path, num):
+    for helper in ("", str(_helper(tmp_path / "my tools"))):
+        with pytest.raises(ValueError, match="is not an account number. Nothing was started."):
+            menubar.relogin_choice(num, helper, live_signed_out=False)
+
+
+@pytest.mark.parametrize("running, program, marked, route", [
+    # A sign-in is running: dropped, whatever else holds.
+    (True, "OWN", False, "DROPPED"),
+    (True, "OWN", True, "DROPPED"),
+    (True, "HELPER", False, "DROPPED"),
+    (True, "HELPER", True, "DROPPED"),
+    # The tool's own command needs a terminal, with a mark or without one.
+    (False, "OWN", False, "OWN_IN_TERMINAL"),
+    (False, "OWN", True, "OWN_IN_TERMINAL"),
+    # The helper, after a background sign-in that did not finish.
+    (False, "HELPER", True, "HELPER_IN_TERMINAL"),
+    (False, "HELPER", False, "HELPER_IN_BACKGROUND"),
+])
+def test_where_a_relogin_click_runs(running, program, marked, route):
+    answer = menubar.relogin_route(running=running, program=menubar.ReloginProgram[program], marked=marked)
+    assert answer is menubar.ReloginRoute[route]
+
+
+def test_a_relogin_click_has_four_places_to_go():
+    assert [route.name for route in menubar.ReloginRoute] == [
+        "DROPPED", "OWN_IN_TERMINAL", "HELPER_IN_TERMINAL", "HELPER_IN_BACKGROUND",
+    ]
+
+
+def test_a_relogin_click_is_dropped_before_a_program_is_chosen():
+    # The choice reads the store; a click that is dropped has no need of it.
+    assert menubar.relogin_route(running=True, program=None, marked=False) is menubar.ReloginRoute.DROPPED
+
+
 def test_adapt_snapshot_records_each_accounts_organization():
     a = _FakeAcct("1", "a@x.com", True, _FakeEntry())
     a.org_uuid = "org-a"

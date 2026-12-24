@@ -30,6 +30,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
+from enum import Enum, auto
 from pathlib import Path
 from typing import ClassVar
 
@@ -1583,10 +1584,25 @@ def relogin_helper_problem(path: str) -> str | None:
     return None
 
 
+class ReloginProgram(Enum):
+    """The program that renews an account."""
+
+    OWN = auto()  # the tool's own ``cswap login N``, which needs a terminal
+    HELPER = auto()  # the one the ``relogin_helper`` setting names
+
+
 def relogin_command(
     num: str, helper: str, *, live_signed_out: bool | None
 ) -> tuple[list[str], str | None]:
-    """Argv that renews account ``num``, and why a set ``helper`` is not the one that does.
+    """The command of ``relogin_choice``, and why a set ``helper`` is not the one that runs."""
+    _program, cmd, problem = relogin_choice(num, helper, live_signed_out=live_signed_out)
+    return cmd, problem
+
+
+def relogin_choice(
+    num: str, helper: str, *, live_signed_out: bool | None
+) -> tuple[ReloginProgram, list[str], str | None]:
+    """The program that renews account ``num``, its argv, and why a set ``helper`` is not it.
 
     The tool's own ``cswap login N``, unless ``helper`` (the ``relogin_helper``
     setting) names a usable program, which is called as ``<program> N``. For
@@ -1606,8 +1622,38 @@ def relogin_command(
     if helper and live_signed_out is False:
         problem = relogin_helper_problem(helper)
         if problem is None:
-            return [helper, num], None
-    return [*cswap_executable(), "login", num], problem
+            return ReloginProgram.HELPER, [helper, num], None
+    return ReloginProgram.OWN, [*cswap_executable(), "login", num], problem
+
+
+class ReloginRoute(Enum):
+    """Where a click on a Re-login row runs."""
+
+    DROPPED = auto()  # nowhere, and nothing is said
+    OWN_IN_TERMINAL = auto()
+    HELPER_IN_TERMINAL = auto()
+    HELPER_IN_BACKGROUND = auto()
+
+
+def relogin_route(*, running: bool, program: ReloginProgram | None, marked: bool) -> ReloginRoute:
+    """Where a click runs, the first of these that holds.
+
+    1. A background sign-in is ``running``, for any account: the click is
+       dropped. The rows are off while one runs, so it was already on its way.
+       ``program`` may be None here: a dropped click needs no choice.
+    2. The program is the tool's own command: a Terminal window. It prints a
+       link and takes a pasted code.
+    3. The account is ``marked``, its last background sign-in did not finish:
+       the helper in a Terminal window, where it can take a code as well.
+    4. The helper in the background.
+    """
+    if running:
+        return ReloginRoute.DROPPED
+    if program is not ReloginProgram.HELPER:
+        return ReloginRoute.OWN_IN_TERMINAL
+    if marked:
+        return ReloginRoute.HELPER_IN_TERMINAL
+    return ReloginRoute.HELPER_IN_BACKGROUND
 
 
 # Environment variables that decide which profile, data directory, and copy of
