@@ -1382,6 +1382,13 @@ class ReloginRow:
     spoken: str
     due: bool  # the sign-in is over, or ends within ``oauth.LOGIN_DUE_WITHIN_S``
     divider_before: bool = False  # the first row that is not due, after one that is
+    expires_at: float | None = None  # with ``dead``, what gave the row its place
+    dead: bool = False
+    off: bool = False  # greyed, and cannot be clicked: a sign-in runs
+
+
+SIGNING_IN = "signing in…"  # the right column of the account that is being signed in
+RELOGIN_STOP = "Stop signing in"  # the submenu's last row while a sign-in runs
 
 
 # What would break a text out of its line (a row's name, a notice's string), or
@@ -1409,7 +1416,15 @@ def _is_slot_number(text: str) -> bool:
     return _is_ascii_digits(text) and not text.startswith("0")
 
 
-def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow]:
+def _is_account_of(row: ReloginRow, num: str, email: str, org: str | None) -> bool:
+    """Whether the slot ``num`` still holds the account of ``row``: the rule of
+    the store's ``_holds_identity``, on what a snapshot has."""
+    return (row.num, row.email) == (num, email) and (row.org is None or (org or "") == row.org)
+
+
+def relogin_rows(
+    snap: dict, *, names_only: bool, now: float, signing_in: ReloginRow | None = None
+) -> list[ReloginRow]:
     """The accounts that can be signed in again, the most urgent first.
 
     Sign-ins that are over (a dead login, a time that has passed) lead, then
@@ -1421,6 +1436,11 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
     slot of a roster edited by hand whose number is not in the form the tool
     writes (``_is_slot_number``, ``relogin_command``).
     A stored name is shown on one line, whatever it holds.
+
+    ``signing_in`` is the row that was clicked while its account is being
+    signed in: that account's row says so, and every row is off. It keeps the
+    place its login gave it at the click. A helper stores the new login before
+    it ends, and a refresh in between would send the row down the list.
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
@@ -1430,9 +1450,12 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
         number = str(num)
         if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
             continue
-        expires_at = extra[0] if extra else None
+        expires_at, is_dead = extra[0] if extra else None, num in dead
+        running = signing_in is not None and _is_account_of(signing_in, number, email, orgs.get(num))
+        if running:
+            expires_at, is_dead = signing_in.expires_at, signing_in.dead
         left = None if expires_at is None else expires_at - now
-        if num in dead or (left is not None and left <= 0):
+        if is_dead or (left is not None and left <= 0):
             time_text, note, due, urgency = "needed", "re-login needed", True, (0, 0.0)
         elif left is None:
             time_text, note, due, urgency = "", "", False, (2, 0.0)
@@ -1441,10 +1464,13 @@ def relogin_rows(snap: dict, *, names_only: bool, now: float) -> list[ReloginRow
             note = f"re-login in {time_text}"
             due = oauth.login_time_left(expires_at, False, now) is not None
             urgency = (1, left)
+        if running:
+            time_text, note = SIGNING_IN, "signing in"
         account = f"{number}  {_account_on_one_line(email, alias, names_only=names_only)}"
         row = ReloginRow(
             num=number, email=email, org=orgs.get(num), account=account, time=time_text,
             spoken=f"{account}, {note}" if note else account, due=due,
+            expires_at=expires_at, dead=is_dead, off=signing_in is not None,
         )
         keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
     rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]

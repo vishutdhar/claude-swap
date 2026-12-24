@@ -1179,6 +1179,107 @@ def test_relogin_divider_only_between_two_groups_that_have_a_row(lefts, divider_
     assert [r.num for r in rows if r.divider_before] == ([] if divider_at is None else [divider_at])
 
 
+# --- the rows while one account is being signed in ------------------------------------
+
+def _roster():
+    return [
+        _login_row("1", 6 * _DAY, alias="Mon"),
+        _login_row("2", 20 * _DAY, alias="Wed"),
+        _login_row("3", 27 * _DAY, alias="Thu"),
+        _login_row("4", sentinel="re-login needed", alias="Fri"),
+        _login_row("5", alias="Sat"),
+    ]
+
+
+def _rows_while(signing_in, *accts, now=_NOW):
+    """The rows of ``accts`` while the account of the row ``signing_in`` is signed in."""
+    return menubar.relogin_rows(
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=now, signing_in=signing_in
+    )
+
+
+def _row_of(num, rows):
+    (row,) = [r for r in rows if r.num == num]
+    return row
+
+
+@pytest.mark.parametrize("num", ["1", "2", "3", "4", "5"])
+def test_the_running_row_keeps_its_place_and_says_so(num):
+    # Whichever row was clicked: the due one, the dead one, one in the middle,
+    # the last with no time at all.
+    idle = _relogin_rows(*_roster())
+    rows = _rows_while(_row_of(num, idle), *_roster())
+    assert [r.num for r in rows] == ["4", "1", "2", "3", "5"] == [r.num for r in idle]
+    assert [r.divider_before for r in rows] == [r.divider_before for r in idle]
+    for row, was in zip(rows, idle):
+        if row.num == num:
+            assert row.time == "signing in\u2026"  # one character, as in "Open dashboard\u2026"
+            assert row.spoken == f"{was.account}, signing in"
+        else:
+            assert (row.time, row.spoken) == (was.time, was.spoken)
+        assert (row.account, row.email, row.org, row.due) == (was.account, was.email, was.org, was.due)
+
+
+def test_every_row_is_off_while_one_runs_and_none_is_when_none_does():
+    idle = _relogin_rows(*_roster())
+    assert [r.off for r in idle] == [False] * 5
+    assert [r.off for r in _rows_while(idle[0], *_roster())] == [True] * 5
+
+
+def test_no_running_account_leaves_every_row_as_it_is():
+    assert _rows_while(None, *_roster()) == _relogin_rows(*_roster())
+
+
+@pytest.mark.parametrize("num", ["1", "4", "5"])
+def test_the_running_row_stays_when_its_new_login_shows_before_the_helper_has_ended(num):
+    # A helper stores the login first and ends some moments later. A refresh
+    # in between reads the new time, which would send the row to another place.
+    idle = _relogin_rows(*_roster())
+    renewed = [_login_row(num, 25 * _DAY, alias=a.alias) if a.number == num else a for a in _roster()]
+    assert [r.num for r in _relogin_rows(*renewed)] != [r.num for r in idle]  # premise
+    rows = _rows_while(_row_of(num, idle), *renewed)
+    assert [r.num for r in rows] == [r.num for r in idle]
+    assert [r.divider_before for r in rows] == [r.divider_before for r in idle]
+    assert _row_of(num, rows).time == "signing in\u2026"
+
+
+def test_the_rows_of_a_long_run_have_one_divider():
+    # The running row is due by the same clock as the others: were it held at
+    # what it was at the click, a row after it could become due before it does.
+    accts = [_login_row("1", 7 * _DAY + 60), _login_row("2", 7 * _DAY + 120), _login_row("3", 20 * _DAY)]
+    clicked = _relogin_rows(*accts)[0]
+    assert (clicked.num, clicked.due) == ("1", False)  # premise
+    rows = _rows_while(clicked, *accts, now=_NOW + 600)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("1", True, False), ("2", True, False), ("3", False, True),
+    ]
+
+
+@pytest.mark.parametrize("holder", [
+    _login_row("1", 6 * _DAY, email="other@example.com", org="org-a"),
+    _login_row("1", 6 * _DAY, email="mon@example.com", org="org-b"),  # its address in another organization
+    _login_row("2", 6 * _DAY, email="mon@example.com", org="org-a"),  # it moved to another slot
+])
+def test_a_slot_that_changed_hands_does_not_say_it_is_being_signed_in(holder):
+    (clicked,) = _relogin_rows(_login_row("1", 6 * _DAY, email="mon@example.com", org="org-a"))
+    (row,) = _rows_while(clicked, holder)
+    assert (row.time, row.off) == ("6d 0h", True)  # but no second run can start
+
+
+def test_the_running_account_is_known_by_its_address_when_its_organization_was_not():
+    # As the click's own check of the roster has it (``_holds_identity``).
+    snap = menubar._adapt_snapshot(_FakeSnap([_login_row("1", 6 * _DAY)]))
+    del snap["orgs"]
+    (clicked,) = menubar.relogin_rows(snap, names_only=True, now=_NOW)
+    assert clicked.org is None  # premise
+    (row,) = _rows_while(clicked, _login_row("1", 6 * _DAY, org="org-a"))
+    assert row.time == "signing in\u2026"
+
+
+def test_the_row_that_ends_a_sign_in_has_its_title():
+    assert menubar.RELOGIN_STOP == "Stop signing in"
+
+
 def test_adapt_snapshot_names_the_api_key_slots():
     snap = menubar._adapt_snapshot(_FakeSnap([
         _login_row("1"), _login_row("2", kind="api_key"), _FakeAcct("3", "c@example.com", False, _FakeEntry()),
