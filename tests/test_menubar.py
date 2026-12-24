@@ -36,6 +36,7 @@ from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
 from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from tests.conftest import RealStoreWriteBlocked
 
 
 # --- notification identity -----------------------------------------------------
@@ -2878,15 +2879,14 @@ def _library_that_raises(error):
 def _readable(*parts):
     """Yields what each of ``parts`` gives when it is called; one that raises is passed over and hides none of the others.
 
-    Only an interrupt and an exit end the reading: a cancellation of the
-    asyncio kind, which is no ``Exception``, is passed over like any error.
+    Passed over are an error and a cancellation of the asyncio kind, which is
+    no ``Exception``. Anything else ends the reading: an interrupt, an exit,
+    and the suite's own guard of the real account store, which nothing may take.
     """
     for part in parts:
         try:
             given = part()
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException:
+        except (Exception, asyncio.CancelledError):
             continue
         yield given
 
@@ -3008,8 +3008,8 @@ def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found)
     assert _marks_in(logging.makeLogRecord(given)) == found
 
 
-@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
-def test_an_interrupt_and_an_exit_end_the_reading_of_a_record(kind):
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, RealStoreWriteBlocked])
+def test_an_interrupt_an_exit_and_the_suites_own_guard_end_the_reading_of_a_record(kind):
     with pytest.raises(kind):
         _marks_in(logging.makeLogRecord({"msg": "about", "value": _Unwritable(kind)}))
 
