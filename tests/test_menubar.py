@@ -3016,6 +3016,23 @@ def test_a_notice_names_an_account_the_menu_does_not_hold_by_its_number_alone(by
     )
 
 
+@pytest.mark.parametrize("names_only", [True, False])
+@pytest.mark.parametrize("alias", [None, "Mon"])
+@pytest.mark.parametrize("nums", [("1", "3"), ("3", "4")], ids=["in its slot too", "in two others"])
+def test_a_notice_names_an_account_in_two_slots_as_the_clicked_row_does_while_it_is_there(nums, alias, names_only):
+    # A roster edited by hand can hold one account twice. What the person
+    # clicked is a row; with that row gone, either of the others could be meant.
+    aliases = {nums[0]: alias, nums[1]: "Wed"}
+    by_now = [_login_row(n, 6 * _DAY, alias=aliases[n], email="mon@example.com", org="org-a") for n in nums]
+    how = {"org": "org-a", "by_now": by_now, "names_only": names_only}
+    rows = {row.num: row.account.split()[1:] for row in _relogin_rows(*by_now, names_only=names_only)}
+    name = " ".join(rows["1"]) if "1" in rows else None
+    subtitle, _message = _relogin_notice("SIGNED_IN_AGAIN", ends_at=_NOW + _DAY, **how)
+    assert subtitle == f"{name or 'Account 1'} is signed in again"
+    subtitle, _message = _relogin_notice("DID_NOT_FINISH", reason=menubar.ReloginRun.ENDED, **how)
+    assert subtitle == f"The sign-in of {name or 'account 1'} did not finish"
+
+
 @pytest.mark.parametrize("nums, name", [
     (("1", "3"), "in slot 1"),  # still in the slot that was clicked, whoever else has its address
     (("3",), "in slot 3"),

@@ -1427,9 +1427,11 @@ def _is_account_of(row: ReloginRow, email: str, org: str | None) -> bool:
 def _entry_of(row: ReloginRow, snap: dict) -> tuple | None:
     """The entry ``snap`` has of the account of ``row``.
 
-    That of the row's own slot while the account is in it, else of the one
-    slot that holds it now. None when no slot does, or more than one: a row
-    whose organization is not known can fit two.
+    That of the row's own slot while the account is in it, also when another
+    slot holds it as well; else that of the one other slot that holds it now.
+    None when no slot does, or when more than one other does: a row whose
+    organization is not known can fit two, and a roster edited by hand can
+    hold an account twice.
     """
     orgs = snap.get("orgs") or {}
     entries = [entry for entry in snap["accounts"] if _is_account_of(row, entry[1], orgs.get(entry[0]))]
