@@ -2684,6 +2684,37 @@ def library(monkeypatch):
     return posted
 
 
+@pytest.fixture
+def failing_library(monkeypatch):
+    """The same for a library that raises at each notice."""
+    asked = []
+
+    def notification(*texts):
+        asked.append(texts)
+        raise ValueError(*texts)
+
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    return asked
+
+
+@pytest.fixture
+def failing_log(caplog):
+    """The lines about a notice the tool's log was given; it raises at each."""
+    asked = []
+
+    class Failing(logging.Handler):
+        def emit(self, record):
+            if "notice" in record.getMessage():  # the logger is shared: no other line is touched
+                asked.append(record.getMessage())
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+    logger, handler = logging.getLogger("claude-swap"), Failing()
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    logger.addHandler(handler)
+    yield asked
+    logger.removeHandler(handler)
+
+
 def _notice_lines(caplog):
     """What was logged about a notice: debug lines alone, with no text of it and no traceback."""
     assert "@example.com" not in caplog.text
@@ -2763,19 +2794,24 @@ def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(li
 
 
 @pytest.mark.parametrize("run, reason", _NOT_POSTED)
-def test_a_notice_nothing_can_post_raises_nothing(monkeypatch, caplog, run, reason):
-    asked = []
-
-    def notification(*texts):
-        asked.append(texts)
-        raise ValueError(*texts)
-
-    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+def test_a_notice_nothing_can_post_raises_nothing(failing_library, caplog, run, reason):
     caplog.set_level(logging.DEBUG, logger="claude-swap")
     menubar.notify(*_NOTICE, run=run)
-    assert asked == [_NOTICE]
+    assert failing_library == [_NOTICE]
     first, second = _notice_lines(caplog)
     assert f"({reason})" in first and "(ValueError)" in second
+
+
+def test_a_log_that_cannot_be_written_keeps_no_notice_from_the_library(library, failing_log):
+    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+    assert library == [_NOTICE]
+    assert len(failing_log) == 1  # the line was tried, and raised
+
+
+def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(failing_library, failing_log):
+    menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+    assert failing_library == [_NOTICE]
+    assert len(failing_log) == 2
 
 
 def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, caplog):

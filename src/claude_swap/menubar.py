@@ -2034,6 +2034,14 @@ def notice_script(title: str, subtitle: str, message: str) -> str:
     )
 
 
+def _debug_notice(line: str, *args) -> None:
+    """One debug line about a notice. A log that cannot be written stops no notice."""
+    try:
+        logging.getLogger("claude-swap").debug(line, *args)
+    except Exception:
+        pass  # there is nowhere left to say it
+
+
 def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     """Post one notice; never raises.
 
@@ -2049,7 +2057,6 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     which can quote the script. ``run`` defaults to ``spawn.run``, looked up
     at call time.
     """
-    log = logging.getLogger("claude-swap")
     if not NOTICE_RUNNER:
         failure = "none is named"
     else:
@@ -2066,13 +2073,13 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
             failure = "no status" if status is None else f"status {status}"
         except Exception as exc:
             failure = type(exc).__name__
-    log.debug("notice not confirmed by the script runner (%s); trying the library", failure)
+    _debug_notice("notice not confirmed by the script runner (%s); trying the library", failure)
     try:
         import rumps  # lazy, as everywhere here: this module loads without it
 
         rumps.notification(title, subtitle, message)
     except Exception as exc:
-        log.debug("notice not posted by the library either (%s)", type(exc).__name__)
+        _debug_notice("notice not posted by the library either (%s)", type(exc).__name__)
 
 
 def _take_worker_snapshot(
