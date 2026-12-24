@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import datetime as _dt
+import enum
 import errno
 import json
 import logging
@@ -2805,6 +2806,19 @@ def _nameless(part, script):
     return Nameless()
 
 
+class _Status(enum.IntEnum):
+    POSTED = 0
+
+
+class _Whole(int):
+    """An integer of a class of its own, which decides what is printed for it."""
+
+    def __str__(self):
+        return "unsent@example.com"
+
+    __repr__ = __str__
+
+
 # How the runner can fail to post, and the word for it in the log. Each error
 # carries the script, as a real one can.
 _NOT_POSTED = [
@@ -2841,6 +2855,8 @@ _NOT_POSTED = [
     pytest.param(lambda argv, **kw: _Proc(0.0), "no status", id="zero-as-a-float"),
     pytest.param(lambda argv, **kw: _Proc(False), "no status", id="false-as-status"),
     pytest.param(lambda argv, **kw: _Proc(True), "no status", id="true-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(_Status.POSTED), "no status", id="zero-of-an-enumeration"),
+    pytest.param(lambda argv, **kw: _Proc(_Whole(0)), "no status", id="zero-of-another-kind-of-integer"),
 ]
 
 
