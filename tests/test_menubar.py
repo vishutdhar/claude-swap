@@ -2673,8 +2673,10 @@ def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
     )
 
 
-# Each text names an account, as a notice can.
-_NOTICE = ("title one@example.com", "subtitle two@example.com", "message three@example.com")
+# Each text names an account, as a notice can. No other test uses the domain,
+# so a line that holds a piece of these texts is about this notice.
+_NOTICE = ("title one@notice.example", "subtitle two@notice.example", "message three@notice.example")
+_MARKS = ("title one", "subtitle two", "message three", "@notice.example")
 
 
 @pytest.fixture
@@ -2852,6 +2854,48 @@ def _library_that_raises(error):
     return SimpleNamespace(notification=notification)
 
 
+def _marks_in(record):
+    """The pieces of ``_NOTICE`` a log record holds: in its line, in an error's words, in anything it was given."""
+    held = f"{logging.Formatter().format(record)} {vars(record)!r}"
+    return [mark for mark in _MARKS if mark in held]
+
+
+@pytest.mark.parametrize("given, found", [
+    pytest.param({"msg": "about %s", "args": ("title one",)}, ["title one"], id="in-its-line"),
+    pytest.param(
+        {"msg": "about %.0s", "args": ("subtitle two",)}, ["subtitle two"], id="in-an-argument-the-line-does-not-show",
+    ),
+    pytest.param({"msg": "about", "notice": "message three"}, ["message three"], id="in-an-extra-value"),
+    pytest.param(
+        {"msg": "about", "exc_info": (Exception, type("_", (Exception,), {"__str__": lambda _: _NOTICE[0]})(), None)},
+        ["title one", "@notice.example"], id="in-the-words-of-its-error",
+    ),
+    pytest.param({"msg": "about %s", "args": ("title two",)}, [], id="nowhere"),
+])
+def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found):
+    assert _marks_in(logging.makeLogRecord(given)) == found
+
+
+@pytest.fixture
+def notify_in_silence(every_record, capfd):
+    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that came meanwhile."""
+    def post(run=None):
+        records = []
+        every_record(records.append)
+        menubar.notify(*_NOTICE, run=run)
+        printed = capfd.readouterr()
+        logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
+        # An app that another test left running on a thread may write beside it.
+        mine = [r.getMessage() for r in records if r.thread == threading.get_ident()]
+        assert mine == ["a line of this test"]
+        # No thread writes a line that holds a piece of the notice.
+        assert [(r.getMessage(), marks) for r in records if (marks := _marks_in(r))] == []
+        assert (printed.out, printed.err) == ("", "")
+        return records
+
+    return post
+
+
 @pytest.mark.parametrize("rumps", [
     pytest.param(SimpleNamespace(notification=lambda *texts: None), id="the-library-posts"),
     pytest.param(_library_that_raises(ValueError), id="the-library-raises"),
@@ -2863,19 +2907,22 @@ def _library_that_raises(error):
     pytest.param(None, id="no-runner-named"),
     *_NOT_POSTED,
 ])
-def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, every_record, capfd, run, rumps):
+def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, notify_in_silence, run, rumps):
     monkeypatch.setitem(sys.modules, "rumps", rumps)
     if run is None:
         monkeypatch.setattr(menubar, "NOTICE_RUNNER", None)
-    records = []
-    every_record(records.append)
-    menubar.notify(*_NOTICE, run=run)
-    printed = capfd.readouterr()
-    logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
-    # An app that another test left running on a thread may write beside it.
-    mine = [r.getMessage() for r in records if r.thread == threading.get_ident()]
-    assert mine == ["a line of this test"]
-    assert (printed.out, printed.err) == ("", "")
+    notify_in_silence(run)
+
+
+def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(library, notify_in_silence):
+    def run(_argv, **_kwargs):
+        worker = threading.Thread(target=logging.getLogger("claude-swap").debug, args=("a line of another thread",))
+        worker.start()
+        worker.join()
+        return _Proc(0)
+
+    said = [r.getMessage() for r in notify_in_silence(run)]
+    assert "a line of another thread" in said  # premise: it came during the call
 
 
 def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, every_record):
