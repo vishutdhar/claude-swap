@@ -4669,9 +4669,20 @@ def test_a_sign_in_that_was_approved_before_the_stop_stands(app, notes, backgrou
 
 def test_quit_neither_waits_for_a_running_sign_in_nor_ends_it(app, notes, background, monkeypatch):
     _start_and_draw(app, background, "2")
-    quits, alerts, took = _quit(app, monkeypatch)
-    assert quits == [1] and alerts == [] and took < 3
-    time.sleep(0.2)  # the worker would have sent its signal by now
+    runs, sleep, here = app._relogin_background, time.sleep, threading.get_ident()
+
+    def sleep_elsewhere(seconds):
+        if threading.get_ident() == here:
+            pytest.fail("the quit waits")  # by sleeping, as it does for a rename
+        sleep(seconds)
+
+    with monkeypatch.context() as at_quit:
+        at_quit.setattr(time, "sleep", sleep_elsewhere)
+        at_quit.setattr(app._codex, "close", lambda timeout: True)  # a wait of its own, and none for a sign-in
+        quits, alerts, _took = _quit(app, monkeypatch)
+    assert quits == [1] and alerts == []
+    # Asked of the run: were it told to stop, its worker could send the signal at any moment after this.
+    assert runs.running is not None and runs.stopping is False
     assert background.signals == [] and background.processes[-1].poll() is None
     assert notes == []
 
