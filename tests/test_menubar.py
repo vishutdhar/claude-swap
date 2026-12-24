@@ -3700,7 +3700,8 @@ def _real_runs(folder: Path, *, patience=30):
         return _until(lambda: _holder_has_ended(folder / name))
 
     def end_all(patience):
-        (folder / "the-test-is-over").touch()
+        with contextlib.suppress(OSError):  # the folder is gone: what follows needs no file
+            (folder / "the-test-is-over").touch()
         left = [runs for runs in made if runs.running is not None]
         for runs in left:
             # Read when a wait begins. Both may run out: a helper that is given up is ended below.
@@ -3791,6 +3792,17 @@ def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_s
         helper_runs.notes("ready")
     assert len(helper_runs.procs) == 1
     assert senders and threading.get_ident() not in senders
+
+
+@_both_ways
+def test_a_test_whose_folder_is_gone_leaves_nothing_all_the_same(tmp_path, raised):
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
+        runs, helper = helper_runs.make(_NEVER_LOOKS)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+        shutil.rmtree(helper_runs.folder, ignore_errors=True)
+        if _SESSIONS:  # else the file the helper has open keeps its folder
+            assert not helper_runs.folder.exists()
 
 
 @needs_sessions
