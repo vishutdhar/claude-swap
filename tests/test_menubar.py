@@ -3834,6 +3834,31 @@ def test_a_test_that_fails_while_a_child_of_its_helper_lives_leaves_nothing(tmp_
 
 
 @needs_sessions
+@_both_ways
+def test_a_helper_that_its_run_gave_up_is_ended_with_its_child_at_the_end_of_the_test(
+    tmp_path, monkeypatch, caplog, raised
+):
+    # The kill signal is dropped here, so the run gives up a helper that lives.
+    # What ends it is the stop file, or its ``Popen``: the run is over by then.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    senders = _signals_by_number(monkeypatch)
+
+    def signal_process(pid, *, kill):
+        if not kill:
+            menubar.signal_relogin_helper(pid, kill=False)
+
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:  # the end of its run was taken
+        runs, helper = helper_runs.make(_IGNORES_TERMINATE, signal_process=signal_process, stop_wait=0.1)
+        runs.start(_ROW, [helper, "2"], None)
+        helper_runs.notes("ready")
+        runs.stop()
+        assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
+        assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
+        assert _still_held(helper_runs.folder) == ["child.lock", "renew-login.lock"]  # premise: both live
+    assert senders == [helper_runs.threads[0].ident]  # the terminate signal, and no other by a number
+
+
+@needs_sessions
 @pytest.mark.parametrize("quits", [False, True])
 @_both_ways
 def test_a_test_of_quitting_that_fails_before_the_helper_wrote_its_note_leaves_nothing(tmp_path, quits, raised):
@@ -4084,35 +4109,6 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
     ((first, asked), (second, killed)) = sent
     assert (first, second) == (False, True) and killed - asked >= 0.4
     # The run waits as short for what comes of the kill, and may have given the helper up by now.
-    assert helper_runs.status() == -signal.SIGKILL
-    assert helper_runs.ended("child.lock")
-
-
-@needs_sessions
-def test_a_helper_whose_end_comes_after_the_run_gave_it_up_has_its_status_and_its_child_ends(helper_runs, caplog):
-    # What a machine that is busy makes of the test above: the kill signal has
-    # done nothing yet when the run's second wait is over. Here it is sent only
-    # then, by the run's own thread, which has read the status by the time it
-    # asks the store.
-    caplog.set_level(logging.INFO, logger="claude-swap")
-    held_back = []
-
-    def signal_process(pid, *, kill):
-        if kill:
-            held_back.append(pid)
-        else:
-            menubar.signal_relogin_helper(pid, kill=False)
-
-    def look(row):
-        menubar.signal_relogin_helper(held_back.pop(), kill=True)
-        return _nothing_new(row)
-
-    runs, helper = helper_runs.make(_IGNORES_TERMINATE, signal_process=signal_process, look=look, stop_wait=0.1)
-    runs.start(_ROW, [helper, "2"], None)
-    helper_runs.notes("ready")
-    runs.stop()
-    assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
-    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]  # premise: it was given up
     assert helper_runs.status() == -signal.SIGKILL
     assert helper_runs.ended("child.lock")
 
