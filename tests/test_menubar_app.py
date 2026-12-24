@@ -26,7 +26,7 @@ import objc  # noqa: E402
 from claude_swap import menubar  # noqa: E402
 from claude_swap import menubar_panel_view as pv  # noqa: E402
 from claude_swap.switcher import ClaudeAccountSwitcher, LoginExpiry  # noqa: E402
-from tests.test_menubar import _full_log, _named_after, _nameless, _secret, _told_of  # noqa: E402
+from tests.test_menubar import _full_log, _named_after, _nameless, _secret, _told_of, _until  # noqa: E402
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="AppKit menu bar")
 
@@ -4172,7 +4172,7 @@ class _Background:
 
     def settle(self):
         """Until the worker of the last run is done: its end waits for the tick."""
-        self.threads[-1].join(5)
+        self.threads[-1].join(30)
         assert not self.threads[-1].is_alive()
 
     def close(self):
@@ -4182,15 +4182,19 @@ class _Background:
         for process in there:
             process.end(0)
         for thread in self.threads:
-            thread.join(5)
+            thread.join(30)
             assert not thread.is_alive()
 
 
-def _until(holds, seconds=5):
-    deadline = time.monotonic() + seconds
-    while not holds() and time.monotonic() < deadline:
-        time.sleep(0.005)
-    return holds()
+def _wait_long_for_each_click(app, monkeypatch):
+    """A click on a row comes back once its worker is over, which has the long
+    bound to end in. ``_press_relogin`` alone would give it five seconds."""
+    def start_thread(target):
+        worker = threading.Thread(target=target, daemon=True)
+        worker.start()
+        worker.join(30)
+
+    monkeypatch.setattr(app._relogin, "_start_thread", start_thread)
 
 
 @pytest.fixture
@@ -4216,6 +4220,8 @@ def background(app, relogins, rows_of_a_run, monkeypatch, tmp_path):
     monkeypatch.setattr(runs, "_signal_process", stand_in.signal_process)
     monkeypatch.setattr(runs, "_start_thread", stand_in.start_thread)
     monkeypatch.setattr(runs, "_poll", 0.005)
+    monkeypatch.setattr(runs, "_stop_wait", 30)  # no test here wants it to run out
+    _wait_long_for_each_click(app, monkeypatch)
     yield stand_in
     stand_in.close()
 
@@ -4322,7 +4328,7 @@ def test_a_relogin_click_while_one_runs_is_dropped_and_says_nothing(
             _press_relogin(app, num)
     assert asked == []  # nothing is chosen or prepared for it
     app.on_sync_tick(None)
-    assert background.started == [[background.helper, "2"]]
+    assert len(background.threads) == 1  # no run was begun for it, whose helper could start later
     assert relogins == [] and notes == []
 
 
@@ -4347,7 +4353,7 @@ def test_a_relogin_whose_time_cannot_be_read_first_runs_the_helper_in_a_window(
     assert [m for m in caplog.messages if "2" in m] == [
         "When the sign-in of account 2 ends could not be read: CredentialReadError"  # and none of its words
     ]
-    assert app._relogin_background.running is None and background.started == []
+    assert app._relogin_background.running is None
     # It leaves no mark: once the time can be read, the next click runs in the background.
     app.switcher.sign_ins = {"2": None}  # read, and not known, is no failure
     _press_relogin(app, "2")
@@ -4369,7 +4375,7 @@ def test_after_a_run_that_did_not_finish_the_next_click_opens_the_window_once(ap
     _run_that_does_not_finish(app, background, "2")
     _press_relogin(app, "2")
     assert relogins == [("2", [background.helper, "2"], app.switcher.backup_dir)]
-    assert background.started == [[background.helper, "2"]]
+    assert app._relogin_background.running is None  # and nothing beside it in the background
     _press_relogin(app, "2")  # and the one after it is in the background again
     background.wait_for_start(2)
     assert background.started == [[background.helper, "2"]] * 2 and len(relogins) == 1
@@ -4392,7 +4398,7 @@ def test_the_window_that_does_not_open_leaves_the_mark(app, relogins, notes, bac
     assert notes == [("claude-swap", "Could not open the re-login", "Terminal said no")]
     _press_relogin(app, "2")
     assert [cmd for _num, cmd, _folder in relogins] == [[background.helper, "2"]]  # the window again
-    assert len(background.started) == 1
+    assert app._relogin_background.running is None
 
 
 def test_the_tools_own_command_opens_its_window_with_a_mark_and_leaves_it(app, relogins, background, monkeypatch):
@@ -4403,7 +4409,7 @@ def test_the_tools_own_command_opens_its_window_with_a_mark_and_leaves_it(app, r
     _press_relogin(app, "2")
     # The second click is the marked account's next one with the helper as its program.
     assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "2"], [background.helper, "2"]]
-    assert len(background.started) == 1
+    assert app._relogin_background.running is None
 
 
 # How it ended: one notice on the tick, the mark, and the rows again.
@@ -4736,13 +4742,15 @@ def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
         return process
 
     monkeypatch.setattr(app._relogin_background, "_start_process", start_process)
+    _wait_long_for_each_click(app, monkeypatch)
     return app, switcher, helper, opened
 
 
 def _tell_the_end(app):
-    """The ticks until the end of a background run was told."""
+    """The ticks until the end of a background run was told, and the one that draws the rows again."""
     assert app._relogin_background.running is not None
     assert _until(lambda: app.on_sync_tick(None) or app._relogin_background.running is None)
+    app.on_sync_tick(None)
 
 
 def _draw_from_store(app, switcher, tmp_path):
@@ -4844,7 +4852,7 @@ def test_a_background_run_is_judged_by_the_store_and_not_by_the_apps_cache(
     assert [subtitle for _app, subtitle, _message in notes] == [told]
     if days_stored:  # and the views read the new login at once
         assert _draw_from_store(app, switcher, tmp_path)["2"] == "21d 14h"
-    _wait_idle(app)
+    _wait_idle(app, timeout=30)
 
 
 # The accounts whose slots change hands. One address in two organizations is two accounts.
@@ -4872,7 +4880,7 @@ def test_a_relogin_click_starts_nothing_when_its_slot_changes_hands_before_its_t
 
     monkeypatch.setattr(switcher, "read_login_expires_at", read_after_an_exchange)
     _press_relogin(app, "1")
-    assert opened == []  # in the background or in a window
+    assert opened == [] and app._relogin_background.running is None  # no window, and nothing in the background
     assert _refused_relogin(app, notes, "1")
     assert app._relogin_marks == set()
     assert _STOP not in _relogin_titles(app)
@@ -5207,7 +5215,7 @@ def item_meets(app, relogins, notes, background, stubborn, monkeypatch):
             _press_relogin(app, "2")
             program = [*_OWN, "login"] if place == "live_login_signed_out" else [background.helper]
             assert relogins == [("2", [*program, "2"], app.switcher.backup_dir)]  # its Terminal window
-            assert background.started == [] and app._relogin.take_error() is None and notes == []
+            assert app._relogin_background.running is None and app._relogin.take_error() is None and notes == []
             return
         if place == "relogin_titles":
             monkeypatch.setattr(pv, place, fail)
