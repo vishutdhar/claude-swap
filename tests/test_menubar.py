@@ -2978,6 +2978,46 @@ def test_only_notify_asks_the_library_to_post_a_notice():
     assert uses == [("menubar.py", "notify")]
 
 
+# What writes a line: a logger's methods, ``print``, the ``warning`` of the
+# tool's own printer, and ``write`` of a stream.
+_WRITES = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log", "print", "write"}
+
+
+def _writes_in(function: str, source: str) -> list[str]:
+    """Each call in the body of ``function`` of a name in ``_WRITES``, bare or on an object.
+
+    A helper it calls is not looked into; the test that takes every record of
+    the log and both streams sees what such a one writes.
+    """
+    (body,) = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == function]
+    called = [n.func for n in ast.walk(body) if isinstance(n, ast.Call)]
+    names = [f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "") for f in called]
+    return [name for name in names if name in _WRITES]
+
+
+@pytest.mark.parametrize("line, found", [
+    ('logging.getLogger("claude-swap").debug("a")', ["debug"]),
+    ('_logger.log(10, "a")', ["log"]),
+    ('print("a")', ["print"]),
+    ('warning("a")', ["warning"]),
+    ('sys.stderr.write("a")', ["write"]),
+    ('error = "print"', []),
+])
+def test_the_scan_finds_what_writes_a_line(line, found):
+    assert _writes_in("post", f'def post():\n    {line}\ndef other():\n    print("b")\n') == found
+
+
+def test_notify_holds_no_call_that_writes_a_line_and_its_helpers_for_one_are_gone():
+    package = Path(menubar.__file__).parent
+    assert _writes_in("notify", (package / "menubar.py").read_text(encoding="utf-8")) == []
+    assert [
+        (path.relative_to(package).as_posix(), name)
+        for path in sorted(package.rglob("*.py"))
+        for name in ("_debug_notice", "_error_name")
+        if name in path.read_text(encoding="utf-8")
+    ] == []
+
+
 # --- snapshot worker logging --------------------------------------------------------
 #
 # The worker keeps the last good snapshot when a read fails, so a failing or
