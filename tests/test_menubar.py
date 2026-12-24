@@ -3689,9 +3689,10 @@ def _real_runs(folder: Path, *, patience=30):
 
     def status():
         # One thread at a time waits for a process: the run's own until it is over, and then this one.
-        (worker,), (proc,) = threads, procs
+        (worker,) = threads
         worker.join(timeout=30)
         assert not worker.is_alive(), "the run has not come to its end"
+        (proc,) = procs
         return proc.wait(timeout=30)
 
     def ended(name):
@@ -3931,12 +3932,11 @@ def test_a_test_fails_when_a_lock_stays_held(tmp_path, somebodys_lock, raised):
                 raise RuntimeError("the test failed")
 
 
-def test_a_test_that_leaves_a_run_going_fails(tmp_path):
-    with pytest.raises(AssertionError, match="the test left a run going"):
-        with _real_runs(tmp_path / "my tools") as helper_runs:
-            runs, helper = helper_runs.make(_WAITS)
-            runs.start(_ROW, [helper, "2"], None)
-    assert [proc for proc in helper_runs.procs if proc.returncode is None] == []
+def test_a_test_that_does_not_take_the_end_of_its_run_fails_as_one_that_left_it_going(tmp_path):
+    with _a_test_that_fails(tmp_path, raised=False) as helper_runs:
+        runs, helper = helper_runs.make("")
+        runs.start(_ROW, [helper, "2"], None)
+        assert helper_runs.status() == 0 and runs.running is _ROW  # premise: it has ended, and nobody was told
 
 
 @_both_ways
