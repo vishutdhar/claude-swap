@@ -3677,8 +3677,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             """One row for each account that can be signed in again (``relogin_rows``).
 
             While one is being signed in, every row is off and a last row,
-            after a divider of its own, ends the sign-in. It is there with no
-            account to show as well.
+            after a divider of its own, ends the sign-in; it is off too once
+            it was clicked. It is there with no account to show as well.
             """
             menu = rumps.MenuItem("Re-login account")
             running = self._relogin_running  # read once, for the rows and the last row alike
@@ -3699,7 +3699,8 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 menu.add(self._relogin_item(rumps, row, title))
             if running is not None:
                 menu.add(None)
-                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=None))
+                stopping = self._relogin_background.stopping  # clicked already: greyed until the end
+                menu.add(rumps.MenuItem(RELOGIN_STOP, callback=None if stopping else self.on_stop_relogin))
             return menu
 
         def _relogin_item(self, rumps, row, title):
@@ -4031,6 +4032,11 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._relogin.start(row)
             return cb
 
+        def on_stop_relogin(self, _sender):
+            """End the background sign-in; its worker does, and the tick tells the end."""
+            self._relogin_background.stop()
+            self._dirty = True  # greys the row on the next tick
+
         def _open_relogin(self, row):
             """Start the re-login of the account ``row`` showed (the launcher's worker thread).
 
@@ -4205,6 +4211,9 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                     self.switcher._logger.debug("Codex monitor did not stop in time; its child was killed")
             except Exception:
                 self.switcher._logger.debug("could not close the Codex monitor", exc_info=True)
+            # A background sign-in is left alone, neither waited for nor
+            # ended: its helper goes on in a session of its own, and the
+            # store has the result. No notice tells it.
             self._stop_engine()
             rumps.quit_application()
 

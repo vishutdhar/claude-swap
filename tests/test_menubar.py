@@ -3401,6 +3401,40 @@ def test_a_helper_that_ignores_the_terminate_signal_is_killed_with_its_group_aft
     assert _until(lambda: not menubar._pid_alive(child))
 
 
+# A menu bar that starts the helper of its first argument, and does no more.
+_A_MENU_BAR = """\
+import logging, sys, time
+from claude_swap import menubar
+
+runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), held=lambda row: True, ends_at=lambda num: None)
+row = menubar.ReloginRow(num="2", email="b@example.com", org="", account="2", time="", spoken="2", due=False)
+runs.start(row, [sys.argv[1], "2"], None)
+time.sleep(60)
+"""
+_GOES_ON = """\
+menu_bar = os.getppid()
+note("ready", True)
+for _ in range(3000):
+    if os.getppid() != menu_bar:
+        note("alone", os.getpid())
+        break
+    time.sleep(0.02)
+"""
+
+
+@needs_sessions
+def test_the_helper_goes_on_when_the_menu_bar_and_all_of_its_process_group_end(helper_runs):
+    # What is left in the group of a program that launchd ran ends with it.
+    _runs, helper = helper_runs.make(_GOES_ON)
+    app = subprocess.Popen([sys.executable, "-c", _A_MENU_BAR, helper], start_new_session=True)
+    helper_runs.procs.append(app)  # should this fail before the next lines, the fixture ends it
+    helper_runs.notes("ready")
+    os.killpg(app.pid, signal.SIGKILL)
+    app.wait(timeout=30)
+    alone = helper_runs.notes("alone")
+    assert _until(lambda: not menubar._pid_alive(alone))  # and it ends by itself
+
+
 @needs_sessions
 @pytest.mark.parametrize("refusal", [ProcessLookupError, PermissionError])  # it is gone; its leader alone is left
 def test_a_signal_to_a_helper_that_has_ended_raises_nothing(monkeypatch, refusal):

@@ -4113,6 +4113,7 @@ class _Background:
     def __init__(self, app, helper):
         self.app, self.helper = app, helper
         self.started, self.signals, self.processes, self.threads = [], [], [], []
+        self.ends_when_told = True  # False: it has work of its own to end first (``end``)
 
     def start_process(self, argv):
         self.started.append(argv)
@@ -4121,7 +4122,8 @@ class _Background:
 
     def signal_process(self, _pid, *, kill):
         self.signals.append("kill" if kill else "terminate")
-        self.processes[-1].end(-9 if kill else -15)
+        if self.ends_when_told:
+            self.processes[-1].end(-9 if kill else -15)
 
     def start_thread(self, target):
         self.threads.append(threading.Thread(target=target, daemon=True))
@@ -4439,6 +4441,74 @@ def test_the_notice_names_the_account_as_its_row_is_named_by_then(app, notes, ba
     background.end(ends_at=_in_27_days())
     app.on_sync_tick(None)
     assert [subtitle for _app, subtitle, _message in notes] == ["Tue is signed in again"]
+
+
+# Ending one early, and quitting while one runs.
+
+def _start_and_draw(app, background, num):
+    """Account ``num`` is being signed in, and the menu shows it; the row that stops it."""
+    count = len(background.started)
+    _press_relogin(app, num)
+    background.wait_for_start(count + 1)
+    app.on_sync_tick(None)
+    return _stop_row(app)
+
+
+def _stop_row(app):
+    item = _relogin_items_as_shown(app)[-1]
+    assert item.title() == _STOP
+    return item
+
+
+def test_stop_signing_in_ends_the_run_and_is_greyed_until_it_has_ended(app, notes, background):
+    background.ends_when_told = False
+    stop = _start_and_draw(app, background, "2")
+    assert stop.target() is not None and stop.action() is not None and stop.isEnabled()
+    assert stop.attributedTitle() is None and stop.view() is None  # a plain item
+    drawn = _relogin_titles(app)
+    _press_menu_item(stop)
+    assert _until(lambda: background.signals == ["terminate"])
+    app.on_sync_tick(None)
+    assert _off(_stop_row(app))
+    assert _relogin_titles(app) == drawn and notes == []  # it runs until it has ended
+
+    background.end(status=0)
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "The sign-in of b@example.com did not finish", f"It was stopped. {_CLICK_AGAIN}"),
+    ]
+    assert _STOP not in _relogin_titles(app)
+    stop = _start_and_draw(app, background, "3")  # the next one can be stopped again
+    assert stop.action() is not None and stop.isEnabled()
+
+
+def test_a_second_click_on_stop_before_it_is_greyed_does_nothing(app, background):
+    background.ends_when_told = False
+    stop = _start_and_draw(app, background, "2")
+    _press_menu_item(stop)
+    assert _until(lambda: background.signals == ["terminate"])
+    _press_menu_item(stop)
+    background.end(status=0)
+    assert background.signals == ["terminate"]
+
+
+def test_a_sign_in_that_was_approved_before_the_stop_stands(app, notes, background, refreshes):
+    background.ends_when_told = False
+    _press_menu_item(_start_and_draw(app, background, "2"))
+    assert _until(lambda: background.signals == ["terminate"])
+    background.end(status=1, ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    assert [subtitle for _app, subtitle, _message in notes] == ["b@example.com is signed in again"]
+
+
+def test_quit_neither_waits_for_a_running_sign_in_nor_ends_it(app, notes, background, monkeypatch):
+    _start_and_draw(app, background, "2")
+    quits, alerts, took = _quit(app, monkeypatch)
+    assert quits == [1] and alerts == [] and took < 3
+    time.sleep(0.2)  # the worker would have sent its signal by now
+    assert background.signals == [] and background.processes[-1].poll() is None
+    assert notes == []
 
 
 def test_the_mark_follows_its_account_to_another_slot(app, relogins, background):
