@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -4213,29 +4214,57 @@ def background(app, relogins, rows_of_a_run, monkeypatch, tmp_path):
 
 
 def test_a_background_stand_in_says_that_a_helper_started_once_its_process_is_there(app, monkeypatch):
-    # Making the process takes the worker a moment.
-    background, real = _Background(app, "/no/helper"), _HelperProcess
-    monkeypatch.setitem(globals(), "_HelperProcess", lambda: time.sleep(0.1) or real())
-    background.start_thread(lambda: background.start_process(["/no/helper", "2"]))
-    background.wait_for_start()
-    assert len(background.processes) == 1 and background.started == [["/no/helper", "2"]]
-    background.close()
+    # The worker is held while it makes the process, until the first look for it was made.
+    background, real, real_until = _Background(app, "/no/helper"), _HelperProcess, _until
+    making, looked, first_looks = threading.Event(), threading.Event(), []
+
+    def make_process():
+        making.set()
+        looked.wait()
+        return real()
+
+    def until(holds):
+        assert making.wait(30)
+        first_looks.append(holds())
+        looked.set()
+        return real_until(holds)
+
+    monkeypatch.setitem(globals(), "_HelperProcess", make_process)
+    monkeypatch.setitem(globals(), "_until", until)
+    try:
+        background.start_thread(lambda: background.start_process(["/no/helper", "2"]))
+        background.wait_for_start()
+        assert first_looks == [False]
+        assert len(background.processes) == 1 and background.started == [["/no/helper", "2"]]
+    finally:
+        looked.set()
+        background.close()
 
 
 def test_a_background_stand_in_ends_a_process_that_starts_while_the_test_ends(app):
-    # The worker of a click can come to its start after the look at what runs.
+    # The worker of a click can come to its start after the look at what runs:
+    # this one does when the end of the test begins to wait for it.
     background, release = _Background(app, "/no/helper"), threading.Event()
 
     def late():
-        release.wait(5)
-        background.start_process(["/no/helper", "2"]).wait(5)
+        release.wait()
+        background.start_process(["/no/helper", "2"])
 
     background.start_thread(late)
-    timer = threading.Timer(0.05, release.set)
-    timer.start()
-    background.close()
-    timer.join(5)
-    assert background.processes[-1].poll() == 0
+    (worker,) = background.threads
+
+    def join(timeout):
+        assert background.processes == []  # premise: it looked, and found none
+        release.set()
+        worker.join(timeout)
+
+    background.threads = [SimpleNamespace(join=join, is_alive=worker.is_alive)]
+    try:
+        background.close()
+        assert [process.poll() for process in background.processes] == [0]
+    finally:
+        release.set()
+        worker.join(30)
 
 
 def _relogin_titles(app):
