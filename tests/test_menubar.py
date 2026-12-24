@@ -2917,7 +2917,7 @@ def _entries_of(mapping):
 
 
 def _texts_of(record):
-    """Yields a log record's line, the words of an error attached to it, and each of its names and values in both forms.
+    """Yields a log record's line, each of its names and values and its error in both forms, and the error's traceback.
 
     The forms are ``repr`` and ``str``: an error can show in the one what it
     leaves out of the other. A name is read by itself, not with its value, so
@@ -2929,6 +2929,9 @@ def _texts_of(record):
         held += _entries_of(args)
     else:
         held += args or ()
+    # An attached error is read by itself, before its traceback: Python's writer
+    # of that takes whatever the text of the error raises, an interrupt too.
+    held += _readable(lambda: record.exc_info[1])
     parts = [record.getMessage, *(partial(form, each) for each in held for form in (repr, str))]
     if record.exc_info:
         parts.append(partial(logging.Formatter().formatException, record.exc_info))
@@ -2969,6 +2972,11 @@ def _section(**entries):
     return settings["section"]
 
 
+def _caused_by(cause, error):
+    error.__cause__ = cause
+    return error
+
+
 _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the file name out
 
 
@@ -2985,6 +2993,10 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
     pytest.param(
         {"msg": "about", "exc_info": (Exception, type("_", (Exception,), {"__str__": lambda _: _NOTICE[0]})(), None)},
         [_MARKS[0], _MARKS[3]], id="in-the-words-of-its-error",
+    ),
+    pytest.param(  # which the traceback alone tells
+        {"msg": "about", "exc_info": (ValueError, _caused_by(ValueError(_NOTICE[0]), ValueError("failed")), None)},
+        [_MARKS[0], _MARKS[3]], id="in-the-words-of-the-cause-of-its-error",
     ),
     # An error names its file only as text, so the text of each value is read too.
     pytest.param({"msg": "about", "failure": _ABSENT}, [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-extra-value"),
@@ -3014,6 +3026,17 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
         {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)},
         [_MARKS[2], _MARKS[3]], id="in-the-words-of-its-error-when-its-line-cannot-be-written",
     ),
+    pytest.param(
+        {"msg": "about", "failure": _ABSENT,
+         "exc_info": (Exception, type("_", (Exception,), {"__str__": _no_list})(_NOTICE[0]), None)},
+        [_MARKS[0], _MARKS[2], _MARKS[3]], id="in-and-beside-its-error-when-the-text-of-that-cannot-be-written",
+    ),
+    # ``exc_info`` as logging never leaves it, but a record may hold anything there.
+    pytest.param(
+        {"msg": "about", "exc_info": True, "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
+        id="beside-the-mere-word-that-there-is-an-error",
+    ),
+    pytest.param({"msg": "about", "exc_info": _ABSENT}, [_MARKS[2], _MARKS[3]], id="in-its-error-given-by-itself"),
     pytest.param(
         {"msg": "about", "value": _Unwritable(asyncio.CancelledError), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
         id="beside-a-value-that-raises-a-cancellation-when-it-is-written",
@@ -3059,10 +3082,23 @@ def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found)
     assert _marks_in(logging.makeLogRecord(given)) == found
 
 
+@pytest.mark.parametrize("raising", [
+    pytest.param(lambda stop: {"value": _Unwritable(stop)}, id="a-value"),
+    pytest.param(
+        lambda stop: {"args": type("_", (dict,), {"__iter__": lambda _: repr(_Unwritable(stop))})(x="ok")},
+        id="the-names-of-its-arguments",
+    ),
+    pytest.param(
+        lambda stop: {"exc_info": (
+            Exception, type("_", (Exception,), {"__str__": lambda _: repr(_Unwritable(stop))})(), None,
+        )},
+        id="the-text-of-its-error",
+    ),
+])
 @pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, RealStoreWriteBlocked])
-def test_an_interrupt_an_exit_and_the_suites_own_guard_end_the_reading_of_a_record(kind):
+def test_an_interrupt_an_exit_and_the_suites_own_guard_end_the_reading_of_a_record(kind, raising):
     with pytest.raises(kind):
-        _marks_in(logging.makeLogRecord({"msg": "about", "value": _Unwritable(kind)}))
+        _marks_in(logging.makeLogRecord({"msg": "about", **raising(kind)}))
 
 
 def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library, monkeypatch, every_record):
