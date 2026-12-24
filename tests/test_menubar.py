@@ -3482,10 +3482,13 @@ def note(name, value=True):
         json.dump(value, f)
     os.replace(path + ".part", path)
 
+def is_there(name):
+    return os.path.exists(os.path.join(FOLDER, name))
+
 def wait(until=lambda: False):
     # The program ends here when the test is over before ``until()`` holds, or its own minute is.
     while not until():
-        if os.path.exists(os.path.join(FOLDER, "the-test-is-over")) or time.monotonic() > ENDS_AT:
+        if is_there("the-test-is-over") or time.monotonic() > ENDS_AT:
             sys.exit(0)
         time.sleep(0.01)
 
@@ -3502,6 +3505,8 @@ def hold(name):
 """
 _HELPER_PROGRAM = _STAND_IN + """\
 if sys.argv[1] == "a child":  # of another helper, which holds a lock for it (``child``)
+    wait(lambda: is_there("signalled"))
+    note("the-child-answers")
     wait()
 its_own_lock = hold("renew-login.lock")
 
@@ -3546,6 +3551,8 @@ sys.exit(3)
 """
 # It has a child in its group, as one that opened a tunnel or a browser has. The
 # child has no handler of its own: a terminate signal sent to the group ends it.
+# Whether it was sent one is asked of the child itself, once the test says that
+# the signal was sent: it answers, or it has ended of it and cannot.
 #
 # What a helper does on the terminate signal is set before it has a child, and
 # the signal is only noted as it comes. Else a stop could end the helper alone,
@@ -3556,8 +3563,8 @@ signal.signal(signal.SIGTERM, lambda _signal, _frame: told.append(True))
 its_child = child()
 note("ready")
 wait(lambda: told)
-time.sleep(0.2)
-note("told", {"child_lives": its_child.poll() is None})
+wait(lambda: is_there("the-child-answers") or its_child.poll() is not None)
+note("told", {"child_lives": is_there("the-child-answers")})
 its_child.kill()
 its_child.wait()
 """
@@ -3688,7 +3695,8 @@ def _real_runs(folder: Path, *, patience=30):
         (folder / "the-test-is-over").touch()
         left = [runs for runs in made if runs.running is not None]
         for runs in left:
-            runs._stop_wait = 0.5  # read when the wait begins
+            # Read when a wait begins. Both may run out: a helper that is given up is ended below.
+            runs._stop_wait = 0.5
             runs.stop()
         for thread in threads:
             thread.join(timeout=patience)
@@ -3937,9 +3945,9 @@ def test_the_stand_in_helper_starts_from_an_interpreter_whose_path_holds_a_space
 
 def test_a_helper_that_writes_a_lot_is_not_held_up_and_none_of_it_is_kept(helper_runs, caplog, capfd):
     caplog.set_level(logging.DEBUG, logger="claude-swap")
-    runs, helper = helper_runs.make(_WRITES_A_LOT, limit=20)
+    runs, helper = helper_runs.make(_WRITES_A_LOT)
     runs.start(_ROW, [helper, "2"], None)
-    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")
+    assert helper_runs.end_of(runs) == _did_not_finish("ENDED")  # one that is held up never ends
     assert caplog.messages == ["The re-login helper of account 2 ended with status 3"]
     captured = capfd.readouterr()
     assert (captured.out, captured.err) == ("", "")
@@ -3970,15 +3978,18 @@ def test_a_process_that_ended_and_was_not_reaped_counts_as_ended(helper_runs):
 
 @needs_sessions
 def test_the_terminate_signal_reaches_the_helper_alone(helper_runs):
-    runs, helper = helper_runs.make(_ENDS_ON_TERMINATE)
+    def signal_process(pid, *, kill):
+        menubar.signal_relogin_helper(pid, kill=kill)
+        (helper_runs.folder / "signalled").touch()  # each process it went to has it by now
+
+    runs, helper = helper_runs.make(_ENDS_ON_TERMINATE, signal_process=signal_process, stop_wait=30)
     runs.start(_ROW, [helper, "2"], None)
     helper_runs.notes("ready")
     runs.stop()
     told = helper_runs.notes("told")
     assert told["child_lives"] is True  # its child was not signalled: what to end, and when, is the helper's
     assert helper_runs.end_of(runs) == _did_not_finish("STOPPED")
-    (proc,) = helper_runs.procs
-    assert proc.returncode == 0  # it ended in its own way, with no kill
+    assert helper_runs.status() == 0  # it ended in its own way, with no kill
     assert helper_runs.ended("child.lock")
 
 
@@ -4052,7 +4063,7 @@ subprocess.Popen = functools.partial(subprocess.Popen, pass_fds=[lock.fileno()])
 runs = menubar.BackgroundRelogin(logging.getLogger("claude-swap"), look=lambda row: menubar.LoginExpiry(held=True))
 row = menubar.ReloginRow(num="2", email="b@example.com", org="", account="2", time="", spoken="2", due=False)
 runs.start(row, [sys.argv[1], "2"], None)
-wait(lambda: os.path.exists(os.path.join(FOLDER, "quit")))
+wait(lambda: is_there("quit"))
 os.killpg(os.getpid(), signal.SIGKILL)
 """
 _GOES_ON = """\
