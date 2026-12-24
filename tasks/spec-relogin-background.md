@@ -128,7 +128,8 @@ No notice when the sign-in starts: the browser window that opens is the sign.
 7. A fix outside this change's own code is a change of its own (`tasks/lessons.md`, 2026-12-23).
 8. Text the fork writes carries no em dash and no emoji. Synthetic fixtures only.
 9. Tests first, each shown RED before its code. Pure parts (where a click runs, how a run ended, the rows, the texts of the notices) are tested where they hold on Linux, Windows and macOS. What needs a child process is tested where the system can give a process a session of its own and a terminate signal, with the condition on the assertion that needs it. What needs AppKit goes in the macOS-only app tests.
-10. Symmetry is the measure of the submenu: one left edge, one right edge of the right column, equal row heights. The picture of each state is looked at, light and dark, before it is shown.
+10. A log line of the Re-login item says how something failed by the module's own rule for a log and never with an error's own words: an error is named through `_error_name` (the name of its class only when a trusted module really holds that class under that name), and a status is printed only when it is exactly a whole number. A class built at run time can carry any text as its name, and an error's words can quote what was read.
+11. Symmetry is the measure of the submenu: one left edge, one right edge of the right column, equal row heights. The picture of each state is looked at, light and dark, before it is shown.
 
 ## 5. Tests the change owes
 
@@ -139,7 +140,7 @@ No notice when the sign-in starts: the browser window that opens is the sign.
 5. Ending early (3.3): the terminate signal goes to the helper alone; a helper that ends on it within the wait gets no kill; one that does not gets the kill on its group after the wait; a second stop does nothing.
 6. The limit ends a run the same way, and gives its own reason.
 7. How it ended (3.4), each row exactly: the account moved; "after" later than "before"; "after" later than "before" and already past; "before" unknown and "after" known; "after" equal to "before"; "after" unknown; and each of those with exit status 0, with another status, after a stop and after the limit. A helper that could not be started.
-8. The exit status is logged with the account's number; nothing of the output is.
+8. The exit status is logged with the account's number; nothing of the output is. Rule 10 of section 4 for every log line of the Re-login item: an error of a class built at run time and named after a secret leaves nothing of that name in any log record; a status that is not exactly a whole number is not printed; an error whose class cannot be named stops nothing.
 9. The rows (3.5): the running row keeps its place and reads `signing in…`; every account row is off; the row "Stop signing in" is there only while one runs, after a divider of its own, and is off after its click; the spoken texts; one right edge with the longer right text.
 10. The notices (3.6): the exact subtitle and message of each outcome and each reason; the account named with "Show names only" on and off; one notice for one run; none at the start.
 11. After it ended (3.7): the cache is dropped and a refresh is asked for after "signed in again", and not after the others; the mark is set, used once and taken off as 3.1 and 3.7 say.
