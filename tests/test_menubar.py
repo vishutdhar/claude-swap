@@ -2875,26 +2875,40 @@ def _library_that_raises(error):
     return SimpleNamespace(notification=notification)
 
 
+def _readable(*parts):
+    """Yields what each of ``parts`` gives when it is called; one that raises is passed over and hides none of the others.
+
+    Only an interrupt and an exit end the reading: a cancellation of the
+    asyncio kind, which is no ``Exception``, is passed over like any error.
+    """
+    for part in parts:
+        try:
+            given = part()
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
+            continue
+        yield given
+
+
 def _texts_of(record):
     """Yields a log record's line, the words of an error attached to it, and each of its names and values in both forms.
 
     The forms are ``repr`` and ``str``: an error can show in the one what it
-    leaves out of the other. A name is read by itself, not with its value: a
-    part that raises when it is written is passed over, so it hides none of
-    the others.
+    leaves out of the other. A name is read by itself, not with its value, so
+    that one of the two that cannot be written does not hide the other.
     """
     named = dict(vars(record))  # a copy: another thread may still add to the record
-    held = [*named, *named.values()]
-    # One mapping given to a line stands for its arguments, as logging has it.
-    held += [*record.args, *record.args.values()] if isinstance(record.args, Mapping) else record.args or ()
+    held, args = [*named, *named.values()], record.args
+    if isinstance(args, Mapping):  # one mapping given to a line stands for its arguments, as logging has it
+        for some in _readable(lambda: [*args], lambda: [*args.values()]):
+            held += some
+    else:
+        held += args or ()
     parts = [record.getMessage, *(partial(form, each) for each in held for form in (repr, str))]
     if record.exc_info:
         parts.append(partial(logging.Formatter().formatException, record.exc_info))
-    for written in parts:
-        try:
-            yield written()
-        except Exception:
-            pass
+    yield from _readable(*parts)
 
 
 def _marks_in(record):
@@ -2906,10 +2920,17 @@ def _marks_in(record):
 class _Unwritable:
     """A value that raises when it is written, in either form."""
 
+    def __init__(self, error=RuntimeError):
+        self._error = error
+
     def __repr__(self):
-        raise RuntimeError("no form")
+        raise self._error("no form")
 
     __str__ = __repr__
+
+
+def _no_list(_self):
+    raise RuntimeError("no list")
 
 
 _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the file name out
@@ -2953,6 +2974,22 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
         {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)},
         [_MARKS[2], _MARKS[3]], id="in-the-words-of-its-error-when-its-line-cannot-be-written",
     ),
+    pytest.param(
+        {"msg": "about", "value": _Unwritable(asyncio.CancelledError), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
+        id="beside-a-value-that-raises-a-cancellation-when-it-is-written",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"values": _no_list})(x="ok"), "failure": _ABSENT},
+        [_MARKS[2], _MARKS[3]], id="beside-arguments-given-by-name-that-cannot-give-their-values",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"values": _no_list})({"x": "ok", _MARKS[1]: _Unwritable()})},
+        [_MARKS[1]], id="in-the-name-of-an-argument-when-they-cannot-give-their-values",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _no_list})(x="ok", failure=_ABSENT)},
+        [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-argument-when-they-cannot-give-their-names",
+    ),
     # The words of another line, or of a folder it came from, are not the notice's.
     pytest.param(
         {"msg": "%s, but no title one: retry the message three times", "args": ("a subtitle two lines long",)}, [],
@@ -2965,6 +3002,12 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
 ])
 def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found):
     assert _marks_in(logging.makeLogRecord(given)) == found
+
+
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+def test_an_interrupt_and_an_exit_end_the_reading_of_a_record(kind):
+    with pytest.raises(kind):
+        _marks_in(logging.makeLogRecord({"msg": "about", "value": _Unwritable(kind)}))
 
 
 def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library, monkeypatch, every_record):
