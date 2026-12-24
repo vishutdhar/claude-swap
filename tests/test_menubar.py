@@ -3619,8 +3619,10 @@ def _real_runs(folder: Path, *, patience=30):
     ``ended(name)`` for the end of the one that holds a lock.
 
     However the test ends, no process and no thread of it is left, and every
-    process it started was waited for. Where that cannot be had, and where a
-    run was still going on at the end of a test that did not fail, it fails.
+    process it started was waited for; where that cannot be had, this fails
+    and says which part. An error raised through it goes on when all of that
+    is done. At a plain return it fails, also only then, when a run was still
+    going on.
 
     The stop file comes first, for the stand-ins that nobody here can reach. A
     helper is ended by its run object, on the thread that waits for it: that
@@ -3714,7 +3716,12 @@ def _real_runs(folder: Path, *, patience=30):
 
 @pytest.fixture
 def helper_runs(tmp_path):
-    """``_real_runs`` for one test."""
+    """``_real_runs`` for one test.
+
+    The test runner comes back here with a plain return after a test that
+    failed too. So a run which that test left going is told as well, as an
+    error of the teardown beside the test's own failure.
+    """
     with _real_runs(tmp_path / "my tools") as runs:
         yield runs
 
@@ -3731,24 +3738,39 @@ def _signals_by_number(monkeypatch):
     return senders
 
 
+# The two ways into the end of ``_real_runs`` from a test that failed.
+_both_ways = pytest.mark.parametrize("raised", [True, False], ids=["an error raised through it", "a plain return"])
+
+
 @contextlib.contextmanager
-def _a_test_that_fails(tmp_path):
-    """``helper_runs`` for a test that fails once the block is through. Nothing of it is left then."""
-    with pytest.raises(RuntimeError, match="the test failed"):
+def _a_test_that_fails(tmp_path, raised, *, told="the test left a run going"):
+    """``_real_runs`` for a test that fails once the block is through. Nothing of it is left then.
+
+    Its failure is ``raised`` through that, or it is a plain return, as the
+    test runner makes of it (``helper_runs``). On the second way ``told`` is
+    said as well: None when the test left no run going.
+    """
+    if raised:
+        ends = pytest.raises(RuntimeError, match="the test failed")
+    else:
+        ends = pytest.raises(AssertionError, match=told) if told else contextlib.nullcontext()
+    with ends:
         with _real_runs(tmp_path / "my tools") as helper_runs:
             yield helper_runs
-            raise RuntimeError("the test failed")
+            if raised:
+                raise RuntimeError("the test failed")
     assert [proc for proc in helper_runs.procs if proc.returncode is None] == []  # each was waited for
     assert not any(thread.is_alive() for thread in helper_runs.threads)
     assert _still_held(helper_runs.folder) == []
 
 
-def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_signal(tmp_path, monkeypatch):
+@_both_ways
+def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_signal(tmp_path, monkeypatch, raised):
     # The process is reaped by the run's own thread, which can do so at any
     # moment. A signal by number from another thread could then reach a
     # process or a group that has nothing to do with the test.
     senders = _signals_by_number(monkeypatch)
-    with _a_test_that_fails(tmp_path) as helper_runs:
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
         runs, helper = helper_runs.make(_NEVER_LOOKS)
         runs.start(_ROW, [helper, "2"], None)
         helper_runs.notes("ready")
@@ -3757,13 +3779,14 @@ def test_what_a_failed_test_leaves_running_is_ended_by_its_run_and_by_no_other_s
 
 
 @needs_sessions
-def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves_nothing(tmp_path):
+@_both_ways
+def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves_nothing(tmp_path, raised):
     # The helper is held right before it says what it does on the signal, by a
     # gate that nobody opens, so that the stop at the end of the test ends it
     # as the system does.
     gate = 'note("held")\nwait(lambda: is_there("go-on"), looks=False)\n'
     body = _ENDS_ON_TERMINATE.replace("signal.signal(", f"{gate}signal.signal(")
-    with _a_test_that_fails(tmp_path) as helper_runs:
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
         runs, helper = helper_runs.make(body)
         runs.start(_ROW, [helper, "2"], None)
         helper_runs.notes("held")
@@ -3776,8 +3799,9 @@ def test_a_test_that_fails_before_its_helper_answers_the_terminate_signal_leaves
     pytest.param(_ENDS_ON_TERMINATE, id="its helper ends in its own way"),
     pytest.param(_IGNORES_TERMINATE, id="its helper ignores the signal"),
 ])
-def test_a_test_that_fails_while_a_child_of_its_helper_lives_leaves_nothing(tmp_path, body):
-    with _a_test_that_fails(tmp_path) as helper_runs:
+@_both_ways
+def test_a_test_that_fails_while_a_child_of_its_helper_lives_leaves_nothing(tmp_path, body, raised):
+    with _a_test_that_fails(tmp_path, raised) as helper_runs:
         runs, helper = helper_runs.make(body)
         runs.start(_ROW, [helper, "2"], None)
         helper_runs.notes("ready")
@@ -3786,10 +3810,11 @@ def test_a_test_that_fails_while_a_child_of_its_helper_lives_leaves_nothing(tmp_
 
 @needs_sessions
 @pytest.mark.parametrize("quits", [False, True])
-def test_a_test_of_quitting_that_fails_before_the_helper_wrote_its_note_leaves_nothing(tmp_path, quits):
+@_both_ways
+def test_a_test_of_quitting_that_fails_before_the_helper_wrote_its_note_leaves_nothing(tmp_path, quits, raised):
     # The helper has a session of its own, and it is no child of the test's. It
     # is held as soon as it runs, when it has no lock but the one it was given.
-    with _a_test_that_fails(tmp_path) as helper_runs:
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:  # the run is the menu bar's
         _runs, helper = helper_runs.make(_GOES_ON)
         text = Path(helper).read_text(encoding="utf-8")
         held = text.replace("its_own_lock = ", 'note("held")\nwait()\nits_own_lock = ')
@@ -3804,8 +3829,9 @@ def test_a_test_of_quitting_that_fails_before_the_helper_wrote_its_note_leaves_n
 
 
 @pytest.mark.parametrize("ended", [False, True])
-def test_a_test_that_fails_with_a_process_of_its_own_nobody_waited_for_leaves_nothing(tmp_path, ended):
-    with _a_test_that_fails(tmp_path) as helper_runs:
+@_both_ways
+def test_a_test_that_fails_with_a_process_of_its_own_nobody_waited_for_leaves_nothing(tmp_path, ended, raised):
+    with _a_test_that_fails(tmp_path, raised, told=None) as helper_runs:
         _runs, helper = helper_runs.make(_NEVER_LOOKS)
         proc = helper_runs.start([sys.executable, helper, "2"])
         helper_runs.notes("ready")
@@ -3846,10 +3872,13 @@ def test_the_end_of_a_test_waits_until_a_lock_that_is_held_is_free(tmp_path, mon
     assert looks == [("somebody.lock", False), ("somebody.lock", True)]
 
 
-def test_a_test_fails_when_a_lock_stays_held(tmp_path, somebodys_lock):
+@_both_ways
+def test_a_test_fails_when_a_lock_stays_held(tmp_path, somebodys_lock, raised):
     with pytest.raises(AssertionError, match="a process of the test is still alive.*: somebody.lock"):
         with _real_runs(tmp_path / "my tools", patience=0.1):
             assert somebodys_lock.acquire()
+            if raised:
+                raise RuntimeError("the test failed")
 
 
 def test_a_test_that_leaves_a_run_going_fails(tmp_path):
