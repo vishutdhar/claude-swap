@@ -2876,16 +2876,18 @@ def _library_that_raises(error):
 
 
 def _texts_of(record):
-    """Yields a log record's line, the words of an error attached to it, and each of its values in both forms.
+    """Yields a log record's line, the words of an error attached to it, and each of its names and values in both forms.
 
     The forms are ``repr`` and ``str``: an error can show in the one what it
-    leaves out of the other. A part that raises when it is written is passed
-    over, so it hides none of the others.
+    leaves out of the other. A name is read by itself, not with its value: a
+    part that raises when it is written is passed over, so it hides none of
+    the others.
     """
-    values = list(vars(record).values())  # a list of its own: another thread may still add to the record
+    named = dict(vars(record))  # a copy: another thread may still add to the record
+    held = [*named, *named.values()]
     # One mapping given to a line stands for its arguments, as logging has it.
-    values += record.args.values() if isinstance(record.args, Mapping) else record.args or ()
-    parts = [record.getMessage, *(partial(form, value) for value in values for form in (repr, str))]
+    held += [*record.args, *record.args.values()] if isinstance(record.args, Mapping) else record.args or ()
+    parts = [record.getMessage, *(partial(form, each) for each in held for form in (repr, str))]
     if record.exc_info:
         parts.append(partial(logging.Formatter().formatException, record.exc_info))
     for written in parts:
@@ -2937,7 +2939,12 @@ _ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the 
         {"msg": "about", "failure": type("_", (Exception,), {"__str__": lambda _: "failed"})(_NOTICE[2])},
         [_MARKS[2], _MARKS[3]], id="in-an-extra-value-whose-text-leaves-it-out",
     ),
+    pytest.param({"msg": "about", _MARKS[1]: 1}, [_MARKS[1]], id="in-the-name-of-an-extra-value"),
     # What cannot be written hides nothing that stands beside it.
+    pytest.param(
+        {"msg": "about", "args": {_MARKS[1]: _Unwritable()}}, [_MARKS[1]],
+        id="in-the-name-of-an-argument-that-cannot-be-written",
+    ),
     pytest.param(
         {"msg": "about %s", "args": (_Unwritable(),), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
         id="beside-an-argument-that-cannot-be-written",
