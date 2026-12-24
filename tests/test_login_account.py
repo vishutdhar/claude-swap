@@ -922,13 +922,16 @@ def test_where_the_live_config_alone_says_who_is_in_use_a_silent_live_login_is_t
 ):
     """With the variable set the live login is not asked whose it is
     (``_active_slot``), so a read of it that fails leaves nothing open for
-    another account: both looks go to its stored login."""
+    another account: both looks go to its stored login, and none to the live one."""
     s = _switcher(temp_home, stored=((1, A), (2, B)))
     _store_logins(s, _creds_until("old1", 1000), _creds_until("old2", 2000))
     monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(tmp_path / "secure"))
     get_credentials_path().mkdir(parents=True)
     with pytest.raises(CredentialReadError):
         _ends_at(s, "1")
+    monkeypatch.setattr(s._store, "_read_active_credentials", lambda: pytest.fail("the live login was read"))
+    with pytest.raises(pytest.fail.Exception, match="the live login was read"):
+        _ends_at(s, "1")  # premise: this is the reader the live login comes through
     assert _ends_at(s, "2") == 2000.0
 
 
