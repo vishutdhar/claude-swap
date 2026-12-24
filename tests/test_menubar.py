@@ -9,6 +9,8 @@ tested there.
 from __future__ import annotations
 
 import ast
+import asyncio
+import concurrent.futures
 import datetime as _dt
 import enum
 import errno
@@ -2797,6 +2799,8 @@ _NOT_POSTED = [
         _raises(lambda argv, said: subprocess.TimeoutExpired(argv + [said], 10, said, said)), id="out-of-time",
     ),
     pytest.param(_raises(lambda argv, said: RuntimeError(said)), id="any-other-error"),
+    # An error in Python's sense, which a cancellation of the asyncio kind is not.
+    pytest.param(_raises(lambda argv, said: concurrent.futures.CancelledError(said)), id="cancelled-as-a-future"),
     pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), id="refused"),
     pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), id="killed"),
     pytest.param(lambda argv, **kw: None, id="no-result"),
@@ -2949,19 +2953,34 @@ def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, e
     assert library == ["runner", _NOTICE]
 
 
-def test_what_ends_the_process_passes_through_notify(monkeypatch):
-    # Ctrl-C while it waits, in a menu bar run with --foreground.
-    def interrupt(*_texts, **_kwargs):
-        raise KeyboardInterrupt
+@pytest.mark.parametrize("where", ["the-runners-call", "the-read-of-its-status", "the-library"])
+@pytest.mark.parametrize("kind", [
+    KeyboardInterrupt,  # Ctrl-C while it waits, in a menu bar run with --foreground
+    SystemExit,
+    asyncio.CancelledError,
+])
+def test_what_is_no_error_in_pythons_sense_passes_through_notify(monkeypatch, kind, where):
+    assert not issubclass(kind, Exception)  # premise; the futures' own cancellation is one, see _NOT_POSTED
+    raised, asked = kind(), []
 
-    asked = []
-    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=lambda *texts: asked.append(texts)))
-    with pytest.raises(KeyboardInterrupt):
-        menubar.notify(*_NOTICE, run=interrupt)
-    assert asked == []  # it ends there: the library is not asked
-    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=interrupt))
-    with pytest.raises(KeyboardInterrupt):
-        menubar.notify(*_NOTICE, run=lambda argv, **kw: _Proc(1))
+    def stop(*_args, **_kwargs):
+        raise raised
+
+    def notification(*texts):
+        asked.append(texts)
+        if where == "the-library":
+            stop()
+
+    run = {
+        "the-runners-call": stop,
+        "the-read-of-its-status": lambda argv, **kw: _Unreadable(raised),
+        "the-library": lambda argv, **kw: _Proc(1),
+    }[where]
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    with pytest.raises(kind) as caught:
+        menubar.notify(*_NOTICE, run=run)
+    assert caught.value is raised
+    assert asked == ([_NOTICE] if where == "the-library" else [])  # after the runner it ends there
 
 
 def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
