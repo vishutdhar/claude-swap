@@ -24,8 +24,12 @@ Every notice the menu bar app posts is seen on macOS 27.
 ### 3.2 How a notice is posted, in this order
 
 1. **Through the system's script runner.** The program is `/usr/bin/osascript`, named by one constant of the module. Its arguments hold nothing of the notice: the script goes to its standard input. The arguments of a running program can be read by other programs on the same Mac, and a notice can name an account. The script is one statement: `display notification <message> with title <title> subtitle <subtitle>`, each text as a string of the script's language (3.3). The call has a limit of 10 seconds. When the runner ends with status 0 the notice is posted, and nothing more is done.
-2. **Through the library, as before**, when step 1 did not post: the constant names no runner, the runner is not there, it could not be started, it ran out of time, it ended with another status, or its result carries no status. Only a plain whole number is a status: anything else a result carries in its place (a text, a truth value) counts as none and is not written to the log. One line at the debug level says which; it holds none of the three texts. An error is named in it by the module's own rule for a log (`_class_name`): the name of its class only when a trusted module really holds that class under that name, and a neutral word for any other, since a class built at run time can carry any text as its name.
-3. **Not at all**, when the library raises as well: one more line at the debug level, with the error named by the same rule. That line is written after the handling of the library's error has ended: a log handler that cannot write prints the error that is being handled at that moment, and the library's error can quote the notice. `notify` never raises into its caller, and a debug line that cannot be written stops neither step 2 nor the caller. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
+2. **Through the library, as before**, when step 1 did not post: the constant names no runner, the runner is not there, it could not be started, it ran out of time, it ended with another status, or its result carries no status. Only a plain whole number is a status: anything else a result carries in its place (a text, a truth value) counts as none.
+3. **Not at all**, when the library raises as well.
+
+`notify` writes NO line to the log and prints nothing, on any path. Its first versions wrote a debug line for step 2 and one for step 3, and two review rounds in a row each found a way for such a line to carry what it must not: a class built at run time can carry any text as its name, and when a log handler cannot write, Python's own logging prints the calling source line and the error that is being handled. A line about a failure is one more place for a notice's text or an error's words to land, and in an install whose log is written at the info level such a line was never seen. So there is none. A notice that neither route posted is lost without a trace, as every notice was before this change (section 9).
+
+`notify` raises no error into its caller. What ends the whole process (a keyboard interrupt, an exit, a cancelled task) is no error in this sense and passes through. It posts a notice once, with one exception that is meant: a runner that ran out of time may have posted before it hung, and step 2 is still taken, because a notice told twice is better than one not told.
 
 ### 3.3 A text as a string of the script
 
@@ -43,7 +47,7 @@ The suite turns the runner off for the app's tests (the constant names none), so
 
 1. No words of a notice change, and no notice is added or taken away.
 2. The dashboard, the menu and what the app does without a notice stay as they are.
-3. `notify` puts a text of a notice into no argument of a program and into no line of a log. (Older warnings beside some of the notices log the same words; they are not this change's.)
+3. `notify` puts a text of a notice into no argument of a program, writes no log record and prints nothing. (Older warnings beside some of the notices log the same words; they are not this change's.)
 4. Text the fork writes carries no em dash and no emoji. Synthetic fixtures only.
 5. Tests first, each shown RED before its code. The pure parts (the string, the script, the order of the route with a stand-in runner) are tested where they hold on Linux, Windows and macOS.
 6. A fix outside this change's own code is a change of its own (`tasks/lessons.md`, 2026-12-23).
@@ -54,15 +58,15 @@ The suite turns the runner off for the app's tests (the constant names none), so
 2. The script: one statement, one line, the three texts in their places.
 3. The runner's call: its arguments are the program alone; the script is its standard input, as UTF-8; the limit is passed.
 4. The order of 3.2, each with a stand-in runner and a stand-in for the library: status 0 posts once and the library is not called; no runner named, a runner that is not there, one that cannot be started, one that runs out of time and one that ends with another status each call the library exactly once with the three texts; the library raising after a failed runner raises nothing.
-5. The debug lines of 3.2 hold none of the three texts: also when the error that is named is of a class built at run time whose name is the script (raised by the runner's call, by the read of its status, or by the library), and when the name of the error's class cannot be read at all. `notify` writes exactly one record after a runner that did not post and exactly two when the library fails as well; another module's record beside them is not counted.
+5. `notify` writes no log record and prints nothing to the output or the error stream, on every path of 3.2: the runner posts; each way a named runner does not post; no runner named; the library raises as well. Shown with a handler on the root logger that takes every level and with both streams captured, and also when the error that the runner's call, the read of its status or the library raises is of a class built at run time whose name is the script.
 6. No place in the package calls the library's function but `notify` (a scan of the source, which also finds the function reached by its name through `getattr`).
 7. In the app's tests the runner is off: a notice of the app reaches the tests' stand-in and starts no program.
 8. Two notices posted one after the other arrive in that order.
 9. A result of the runner whose status cannot be read: the library is called once and nothing is raised.
-10. A log handler that raises: the library is still called once after a runner that did not post, and nothing is raised on either debug line.
+10. A log handler that raises on every record changes nothing: the library is still called once after a runner that did not post, and nothing is raised (`notify` does not log, so the handler is never reached).
 11. For each way a named runner does not post, the runner was tried exactly once before the library. With no runner named it is not tried at all.
 12. A status that is zero as a member of a subclass of the whole number type is no status.
-13. A log that cannot be written, after the library raised an error that quotes the notice: nothing of the notice is printed to the error stream.
+13. No name of the package's source stands for a debug line of a notice any more: the helpers that wrote and named those lines are gone, and the scan of item 6 finds no logging call inside `notify`.
 
 ## 6. Review
 
@@ -84,3 +88,4 @@ With the change that follows it (the background re-login), on the owner's word. 
 1. A banner posted through the script runner carries that runner's icon, and a click on it opens the system's script editor. The owner's rotation job posts its banners the same way.
 2. When the system stops showing the runner's notices, step 2 is all that is left, and it shows nothing on macOS 27.3 today.
 3. The caller waits for the runner (3.4), so a runner that hangs holds the menu for up to the limit of 10 seconds for each notice, and several notices of one tick add up.
+4. A notice that neither the runner nor the library posted is lost without a trace: `notify` writes nothing to the log (3.2). Before this change every notice was lost that way on macOS 27.
