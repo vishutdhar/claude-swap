@@ -27,6 +27,10 @@ A click opens a Terminal window that runs `cswap login N` for that account. The 
 
 `relogin_helper` in `menubar_settings.json` can name a program of your own that renews an account when called as `<program> N`. It must be the absolute path of a file you may execute; a click then runs it in place of `cswap login N`. Three cases keep `cswap login N`, each checked at the click and not taken from the drawn menu: a path that is not usable (the log says why); the account in use while its live login is signed out, because only `cswap login` writes the live login as well as the saved one; and an account for which that cannot be told at that moment (its live login cannot be read, for example), because it could be the signed-out one. The account in use is the one the live config names, as it is for `cswap login`: `.claude.json`, or the older `.config.json` where that one is still in use. Write the setting while the menu bar is not running: a running one keeps its settings in memory and saves them over the file at the next change.
 
+## Notifications
+
+The menu bar posts its notifications through macOS's own script runner, `/usr/bin/osascript`. A banner therefore carries that runner's icon, and a click on it opens Script Editor. When the runner cannot post, the older way is used: the menu bar posts the notification itself.
+
 ## The wrapper app
 
 `cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.

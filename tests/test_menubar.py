@@ -8,10 +8,16 @@ tested there.
 
 from __future__ import annotations
 
+import ast
+import asyncio
+import concurrent.futures
+import configparser
 import datetime as _dt
+import enum
 import errno
 import json
 import logging
+import operator
 import os
 import plistlib
 import shlex
@@ -20,15 +26,19 @@ import stat
 import subprocess
 import threading
 import sys
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from claude_swap import launch_agent, menubar, oauth, process_detection
+from claude_swap import launch_agent, menubar, oauth, process_detection, spawn
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
 from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from tests.conftest import RealStoreWriteBlocked
 
 
 # --- notification identity -----------------------------------------------------
@@ -2639,6 +2649,834 @@ def test_adapt_snapshot_records_each_accounts_organization():
     b.org_uuid = ""
     snap = menubar._adapt_snapshot(_FakeSnap([a, b]))
     assert snap["orgs"] == {"1": "org-a", "2": ""}
+
+
+# --- notices ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, string", [
+    ("Account switched", '"Account switched"'),
+    ("", '""'),
+    ('say "yes"', r'"say \"yes\""'),
+    ("a\\b", r'"a\\b"'),
+    ("ends in \\", r'"ends in \\"'),  # one backslash there would take the closing quote
+    ('a \\" b', r'"a \\\" b"'),  # a backslash before a quote: each gets its own
+    ('" & (do shell script "id") & "', r'"\" & (do shell script \"id\") & \""'),  # still one string
+    ("one\ntwo", '"one two"'),
+    ("one\ttwo", '"one two"'),
+    ("one\x1btwo", '"one two"'),
+    ("one\x00two", '"one two"'),
+    ("one\x7ftwo", '"one two"'),  # DEL
+    ("one\x85two", '"one two"'),  # a C1 control: the next line
+    ("one\x9ftwo", '"one two"'),  # the last of them
+    ("one\u2028two", '"one two"'),  # Unicode's line break
+    ("one\u2029two", '"one two"'),  # and its paragraph break
+    ("one\r\n\ttwo", '"one two"'),  # a run of them is one space
+    ("one\t\x7f\ntwo", '"one two"'),
+    ("one\t\x85\ntwo", '"one two"'),
+    ("one\t\x9f\ntwo", '"one two"'),
+    ("one\t\u2028\ntwo", '"one two"'),
+    ("one\t\u2029\ntwo", '"one two"'),
+    ("caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000", '"caf\u00e9 \u2026 5h \u2192 \u65e5\u672c \U00020000"'),
+    ("one\udc80two", '"one?two"'),  # half of a surrogate pair cannot be sent as UTF-8
+])
+def test_a_text_is_one_string_of_the_script_on_one_line(text, string):
+    assert menubar.applescript_string(text) == string
+
+
+def test_a_notices_script_is_one_statement_with_each_text_in_its_place():
+    assert menubar.notice_script("claude-swap", 'Could not "open"', "first\nsecond \\") == (
+        r'display notification "first second \\" with title "claude-swap" subtitle "Could not \"open\""'
+    )
+
+
+# A title, a subtitle and a message that the string's rules each change, and the script that posts them.
+_AS_GIVEN = (
+    'The "red" tool\nin C:\\one\tnow', 'Not "green"\nin D:\\two\tyet', 'It is "blue"\nin E:\\three\tagain',
+)
+_AS_SCRIPT = (
+    r'display notification "It is \"blue\" in E:\\three again"'
+    r' with title "The \"red\" tool in C:\\one now"'
+    r' subtitle "Not \"green\" in D:\\two yet"'
+)
+
+
+def test_each_text_of_a_notices_script_goes_through_the_strings_rules():
+    # The title too, though every notice of the app has a plain one today.
+    assert menubar.notice_script(*_AS_GIVEN) == _AS_SCRIPT
+
+
+# Each text names an account, as a notice can. The words are made up: no other
+# text of the suite has one of them and none is part of another, so a line
+# that holds one is about this notice.
+_NOTICE = ("vorbelun@wubnik.example", "quimtaz@wubnik.example", "drespolk@wubnik.example")
+_MARKS = ("vorbelun", "quimtaz", "drespolk", "@wubnik.example")
+
+
+@pytest.fixture
+def library(monkeypatch):
+    """The notices the library was asked to post. A stand-in, so no test here needs AppKit."""
+    posted = []
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=lambda *a: posted.append(a)))
+    return posted
+
+
+@pytest.fixture
+def failing_library(monkeypatch):
+    """The same for a library that raises at each notice."""
+    asked = []
+
+    def notification(*texts):
+        asked.append(texts)
+        raise ValueError(*texts)
+
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    return asked
+
+
+@pytest.fixture
+def every_level(caplog):
+    """The root logger and the tool's make a record of a call of any level."""
+    for logger in (None, "claude-swap"):  # the tool's own has a level of its own once a test has set the log up
+        caplog.set_level(1, logger=logger)
+
+
+@pytest.fixture
+def every_record(every_level):
+    """Has the function a test gives it called with every log record of the process, as it is made.
+
+    A handler on the root logger is not given the record of a logger that
+    keeps its records to itself. The ``extra`` of a call is put on its record
+    after this, so a test reads the records when the call is over.
+    """
+    before = logging.getLogRecordFactory()
+
+    def give_to(see):
+        def make(*args, **kwargs):
+            record = before(*args, **kwargs)
+            see(record)
+            return record
+
+        logging.setLogRecordFactory(make)
+
+    yield give_to
+    logging.setLogRecordFactory(before)
+
+
+def test_a_notice_is_the_runners_standard_input_and_in_none_of_its_arguments(library, monkeypatch):
+    calls = []
+    monkeypatch.setattr(spawn, "run", lambda *a, **kw: calls.append((a, kw)) or _Proc(0))
+    menubar.notify(*_NOTICE)
+    ((args, kwargs),) = calls
+    assert args == (["/usr/bin/osascript"],)  # what other programs on the Mac can read
+    # Nothing else is given to it, so no environment of its own either.
+    assert kwargs == {"input": menubar.notice_script(*_NOTICE).encode("utf-8"), "capture_output": True, "timeout": 10}
+    assert not spawn._PASS_THROUGH & kwargs.keys()  # nothing that would make it fork
+    assert library == []  # posted once
+
+
+def test_a_runner_given_to_notify_is_used_also_when_it_counts_as_false(library, monkeypatch):
+    class Runner:
+        def __init__(self):
+            self.scripts = []
+
+        def __bool__(self):
+            return False
+
+        def __call__(self, argv, **kwargs):
+            self.scripts.append(kwargs["input"])
+            return _Proc(0)
+
+    given, started = Runner(), []
+    monkeypatch.setattr(spawn, "run", lambda *a, **kw: started.append(a) or _Proc(0))
+    menubar.notify(*_NOTICE, run=given)
+    assert started == []
+    assert given.scripts == [menubar.notice_script(*_NOTICE).encode("utf-8")]
+    assert library == []
+
+
+def _raises(error):
+    def run(argv, **kwargs):
+        raise error(argv, kwargs["input"].decode("utf-8"))
+    return run
+
+
+def _noted(run, asked):
+    """``run``, with each attempt put in ``asked``, the list the library's stand-in fills too.
+
+    A runner that failed may have posted all the same, so a second attempt
+    could tell a notice twice.
+    """
+    def attempt(argv, **kwargs):
+        asked.append("runner")
+        return run(argv, **kwargs)
+    return attempt
+
+
+class _Unreadable:
+    """What a runner gave back when even asking it for its status is an error."""
+
+    def __init__(self, error):
+        self._error = error
+
+    @property
+    def returncode(self):
+        raise self._error
+
+
+def _named_after(script):
+    """An error of a class built at run time: any text can be its name, and it can claim any module."""
+    return type(script, (Exception,), {"__module__": "builtins"})()
+
+
+class _Status(enum.IntEnum):
+    POSTED = 0
+
+
+class _Whole(int):
+    """An integer of a class of its own."""
+
+
+# How the runner can fail to post. Each error carries the script, as a real one can.
+_NOT_POSTED = [
+    pytest.param(_raises(lambda argv, said: FileNotFoundError(2, said, argv[0])), id="not-there"),
+    pytest.param(_raises(lambda argv, said: PermissionError(13, said, argv[0])), id="not-started"),
+    pytest.param(
+        _raises(lambda argv, said: subprocess.TimeoutExpired(argv + [said], 10, said, said)), id="out-of-time",
+    ),
+    pytest.param(_raises(lambda argv, said: RuntimeError(said)), id="any-other-error"),
+    # An error in Python's sense, which a cancellation of the asyncio kind is not.
+    pytest.param(_raises(lambda argv, said: concurrent.futures.CancelledError(said)), id="cancelled-as-a-future"),
+    pytest.param(lambda argv, **kw: _Proc(1, stderr=kw["input"]), id="refused"),
+    pytest.param(lambda argv, **kw: _Proc(-9, stderr=kw["input"]), id="killed"),
+    pytest.param(lambda argv, **kw: None, id="no-result"),
+    pytest.param(lambda argv, **kw: object(), id="a-result-with-no-status"),
+    pytest.param(
+        lambda argv, **kw: _Unreadable(RuntimeError(kw["input"].decode("utf-8"))), id="a-status-that-cannot-be-read",
+    ),
+    pytest.param(_raises(lambda argv, said: _named_after(said)), id="an-error-named-after-the-script"),
+    pytest.param(
+        lambda argv, **kw: _Unreadable(_named_after(kw["input"].decode("utf-8"))),
+        id="a-status-whose-error-is-named-after-the-script",
+    ),
+    # Only a plain integer is a status.
+    pytest.param(lambda argv, **kw: _Proc("posted"), id="a-text-as-status"),
+    pytest.param(lambda argv, **kw: _Proc("0"), id="zero-as-a-text"),
+    pytest.param(lambda argv, **kw: _Proc(0.0), id="zero-as-a-float"),
+    pytest.param(lambda argv, **kw: _Proc(False), id="false-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(True), id="true-as-status"),
+    pytest.param(lambda argv, **kw: _Proc(_Status.POSTED), id="zero-of-an-enumeration"),
+    pytest.param(lambda argv, **kw: _Proc(_Whole(0)), id="zero-of-another-kind-of-integer"),
+]
+
+
+@pytest.mark.parametrize("run", _NOT_POSTED)
+def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, run):
+    menubar.notify(*_NOTICE, run=_noted(run, library))
+    assert library == ["runner", _NOTICE]
+
+
+@pytest.mark.parametrize("fails", [
+    pytest.param(lambda argv, **kw: _Proc(1), id="refused"),
+    pytest.param(_raises(lambda argv, said: RuntimeError(said)), id="an-error"),
+])
+def test_the_library_is_given_the_texts_as_they_came_and_not_as_the_script_has_them(library, fails):
+    scripts = []
+
+    def run(argv, **kwargs):
+        scripts.append(kwargs["input"].decode("utf-8"))
+        return fails(argv, **kwargs)
+
+    menubar.notify(*_AS_GIVEN, run=run)
+    assert (scripts, library) == ([_AS_SCRIPT], [_AS_GIVEN])
+
+
+@pytest.mark.parametrize("none", [None, ""])
+@pytest.mark.parametrize("texts", [
+    pytest.param(_NOTICE, id="plain"),
+    pytest.param(_AS_GIVEN, id="with-what-a-script-changes"),  # the library takes a text as it is
+])
+def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, texts, none):
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
+    started = []
+    menubar.notify(*texts, run=lambda *a, **kw: started.append(a) or _Proc(0))
+    assert started == [] and library == [texts]
+
+
+@pytest.mark.parametrize("run", _NOT_POSTED)
+def test_a_notice_nothing_can_post_raises_nothing(failing_library, run):
+    menubar.notify(*_NOTICE, run=_noted(run, failing_library))
+    assert failing_library == ["runner", _NOTICE]
+
+
+def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
+    asked = []
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), asked))
+    assert asked == ["runner"]
+
+
+def _library_that_raises(error):
+    """The library, when posting raises ``error`` with the notice's script as its words."""
+    def notification(*texts):
+        raise error(menubar.notice_script(*texts))
+    return SimpleNamespace(notification=notification)
+
+
+# What the reading of a record passes over: an error, and a cancellation of the
+# asyncio kind, which is no ``Exception``. Anything else ends the reading: an
+# interrupt, an exit, and the suite's own guard of the real account store,
+# which nothing may take.
+_PASSED_OVER = (Exception, asyncio.CancelledError)
+
+
+def _readable(*parts):
+    """Yields what each of ``parts`` gives when called; one that raises is passed over and hides none of the others."""
+    for part in parts:
+        try:
+            given = part()
+        except _PASSED_OVER:
+            continue
+        yield given
+
+
+def _as_far_as_it_goes(part):
+    """Yields one by one what the list that ``part`` gives holds, up to its end or to where it raises."""
+    try:
+        yield from part()
+    except _PASSED_OVER:
+        pass
+
+
+def _entries_of(mapping):
+    """Yields each name and each value of a mapping.
+
+    A value is asked for by its name, so one that cannot be read hides no
+    other. The values are asked for without their names too: a mapping that
+    cannot give the ones may give the others.
+    """
+    names = [*_as_far_as_it_goes(lambda: mapping)]
+    yield from names
+    yield from _readable(*(partial(operator.getitem, mapping, name) for name in names))
+    yield from _as_far_as_it_goes(lambda: mapping.values())
+
+
+def _texts_of(record):
+    """Yields a log record's line, each of its names and values and its error in both forms, and the error's traceback.
+
+    The forms are ``repr`` and ``str``: an error can show in the one what it
+    leaves out of the other. A name is read by itself, not with its value, so
+    that one of the two that cannot be written does not hide the other.
+    """
+    named = dict(vars(record))  # a copy: another thread may still add to the record
+    held, args = [*named, *named.values()], record.args
+    if isinstance(args, Mapping):  # one mapping given to a line stands for its arguments, as logging has it
+        held += _entries_of(args)
+    else:
+        held += args or ()
+    # An attached error is read by itself, before its traceback: Python's writer
+    # of that takes whatever the text of the error raises, an interrupt too.
+    held += _readable(lambda: record.exc_info[1])
+    parts = [record.getMessage, *(partial(form, each) for each in held for form in (repr, str))]
+    if record.exc_info:
+        parts.append(partial(logging.Formatter().formatException, record.exc_info))
+    yield from _readable(*parts)
+
+
+def _marks_in(record):
+    """The pieces of ``_NOTICE`` a log record holds, in any of what ``_texts_of`` reads."""
+    texts = list(_texts_of(record))
+    return [mark for mark in _MARKS if any(mark in text for text in texts)]
+
+
+class _Unwritable:
+    """A value that raises when it is written, in either form."""
+
+    def __init__(self, error=RuntimeError):
+        self._error = error
+
+    def __repr__(self):
+        raise self._error("no form")
+
+    __str__ = __repr__
+
+
+def _no_list(_self):
+    raise RuntimeError("no list")
+
+
+def _names_cut_short(self):
+    yield from dict.__iter__(self)
+    raise RuntimeError("changed meanwhile")
+
+
+def _section(**entries):
+    """A section of a settings file: ``configparser`` puts an entry's value together when it is asked for."""
+    settings = configparser.ConfigParser()
+    settings.read_dict({"section": entries})
+    return settings["section"]
+
+
+def _caused_by(cause, error):
+    error.__cause__ = cause
+    return error
+
+
+_ABSENT = FileNotFoundError(2, "absent", _NOTICE[2])  # its ``repr`` leaves the file name out
+
+
+@pytest.mark.parametrize("given, found", [
+    pytest.param({"msg": "about %s", "args": (_MARKS[0],)}, [_MARKS[0]], id="in-its-line"),
+    pytest.param(
+        {"msg": "%s%s@%s.example", "args": ("dres", "polk", "wubnik")}, [_MARKS[2], _MARKS[3]],
+        id="in-its-line-alone-which-puts-it-together",
+    ),
+    pytest.param(
+        {"msg": "about %.0s", "args": (_MARKS[1],)}, [_MARKS[1]], id="in-an-argument-the-line-does-not-show",
+    ),
+    pytest.param({"msg": "about", "notice": _MARKS[2]}, [_MARKS[2]], id="in-an-extra-value"),
+    pytest.param(
+        {"msg": "about", "exc_info": (Exception, type("_", (Exception,), {"__str__": lambda _: _NOTICE[0]})(), None)},
+        [_MARKS[0], _MARKS[3]], id="in-the-words-of-its-error",
+    ),
+    pytest.param(  # which the traceback alone tells
+        {"msg": "about", "exc_info": (ValueError, _caused_by(ValueError(_NOTICE[0]), ValueError("failed")), None)},
+        [_MARKS[0], _MARKS[3]], id="in-the-words-of-the-cause-of-its-error",
+    ),
+    # An error names its file only as text, so the text of each value is read too.
+    pytest.param({"msg": "about", "failure": _ABSENT}, [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-extra-value"),
+    pytest.param(
+        {"msg": "about %.0s", "args": (_ABSENT,)}, [_MARKS[2], _MARKS[3]],
+        id="in-the-text-of-an-argument-the-line-does-not-show",
+    ),
+    pytest.param(
+        {"msg": "about", "args": {"failure": _ABSENT}}, [_MARKS[2], _MARKS[3]],
+        id="in-the-text-of-an-argument-given-by-name",
+    ),
+    pytest.param(
+        {"msg": "about", "failure": type("_", (Exception,), {"__str__": lambda _: "failed"})(_NOTICE[2])},
+        [_MARKS[2], _MARKS[3]], id="in-an-extra-value-whose-text-leaves-it-out",
+    ),
+    pytest.param({"msg": "about", _MARKS[1]: 1}, [_MARKS[1]], id="in-the-name-of-an-extra-value"),
+    # What cannot be written hides nothing that stands beside it.
+    pytest.param(
+        {"msg": "about", "args": {_MARKS[1]: _Unwritable()}}, [_MARKS[1]],
+        id="in-the-name-of-an-argument-that-cannot-be-written",
+    ),
+    pytest.param(
+        {"msg": "about %s", "args": (_Unwritable(),), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
+        id="beside-an-argument-that-cannot-be-written",
+    ),
+    pytest.param(
+        {"msg": "about %s", "args": (_Unwritable(),), "exc_info": (FileNotFoundError, _ABSENT, None)},
+        [_MARKS[2], _MARKS[3]], id="in-the-words-of-its-error-when-its-line-cannot-be-written",
+    ),
+    pytest.param(
+        {"msg": "about", "failure": _ABSENT,
+         "exc_info": (Exception, type("_", (Exception,), {"__str__": _no_list})(_NOTICE[0]), None)},
+        [_MARKS[0], _MARKS[2], _MARKS[3]], id="in-and-beside-its-error-when-the-text-of-that-cannot-be-written",
+    ),
+    # ``exc_info`` as logging never leaves it, but a record may hold anything there.
+    pytest.param(
+        {"msg": "about", "exc_info": True, "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
+        id="beside-the-mere-word-that-there-is-an-error",
+    ),
+    pytest.param({"msg": "about", "exc_info": _ABSENT}, [_MARKS[2], _MARKS[3]], id="in-its-error-given-by-itself"),
+    pytest.param(
+        {"msg": "about", "value": _Unwritable(asyncio.CancelledError), "failure": _ABSENT}, [_MARKS[2], _MARKS[3]],
+        id="beside-a-value-that-raises-a-cancellation-when-it-is-written",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"values": _no_list})(x="ok"), "failure": _ABSENT},
+        [_MARKS[2], _MARKS[3]], id="beside-arguments-given-by-name-that-cannot-give-their-values",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"values": _no_list})({"x": "ok", _MARKS[1]: _Unwritable()})},
+        [_MARKS[1]], id="in-the-name-of-an-argument-when-they-cannot-give-their-values",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _no_list})(x="ok", failure=_ABSENT)},
+        [_MARKS[2], _MARKS[3]], id="in-the-text-of-an-argument-when-they-cannot-give-their-names",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _no_list, "values": _no_list})(x="ok"),
+         "failure": _ABSENT},
+        [_MARKS[2], _MARKS[3]], id="beside-arguments-given-by-name-that-can-give-neither",
+    ),
+    pytest.param(
+        {"msg": "%(x)s", "args": type("_", (dict,), {"__iter__": _names_cut_short})(
+            {"x": "ok", _MARKS[1]: _Unwritable()},
+        )},
+        [_MARKS[1]], id="in-the-name-of-an-argument-when-they-cannot-give-all-their-names",
+    ),
+    pytest.param(
+        {"msg": "%(ok)s", "args": _section(ok="hello", one=_NOTICE[2], bad="%(missing)s", other=_MARKS[0])},
+        [_MARKS[0], _MARKS[2], _MARKS[3]], id="in-the-arguments-before-and-after-one-that-cannot-be-read",
+    ),
+    # The words of another line, or of a folder it came from, are not the notice's.
+    pytest.param(
+        {"msg": "%s, but no title one: retry the message three times", "args": ("a subtitle two lines long",)}, [],
+        id="not-in-an-ordinary-sentence",
+    ),
+    pytest.param(
+        {"msg": "about", "pathname": "/tmp/subtitle one/message three/title/runner.py"}, [],
+        id="not-in-the-path-of-its-source",
+    ),
+])
+def test_a_piece_of_the_notice_is_found_wherever_a_record_holds_it(given, found):
+    assert _marks_in(logging.makeLogRecord(given)) == found
+
+
+@pytest.mark.parametrize("raising", [
+    pytest.param(lambda stop: {"value": _Unwritable(stop)}, id="a-value"),
+    pytest.param(
+        lambda stop: {"args": type("_", (dict,), {"__iter__": lambda _: repr(_Unwritable(stop))})(x="ok")},
+        id="the-names-of-its-arguments",
+    ),
+    pytest.param(
+        lambda stop: {"exc_info": (
+            Exception, type("_", (Exception,), {"__str__": lambda _: repr(_Unwritable(stop))})(), None,
+        )},
+        id="the-text-of-its-error",
+    ),
+])
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit, RealStoreWriteBlocked])
+def test_an_interrupt_an_exit_and_the_suites_own_guard_end_the_reading_of_a_record(kind, raising):
+    with pytest.raises(kind):
+        _marks_in(logging.makeLogRecord({"msg": "about", **raising(kind)}))
+
+
+def test_the_record_of_a_logger_that_keeps_its_records_to_itself_is_seen(library, monkeypatch, every_record):
+    alone, own, written, records = logging.getLogger("claude-swap.test-alone"), logging.Handler(), [], []
+    own.emit = lambda record: written.append(record.getMessage())
+    monkeypatch.setattr(alone, "handlers", [own])
+    monkeypatch.setattr(alone, "propagate", False)  # so the root logger's handlers are never given them
+    every_record(records.append)
+    menubar.notify(*_NOTICE, run=lambda argv, **kw: alone.debug(_NOTICE[2]) or _Proc(0))
+    assert written == [_NOTICE[2]]  # premise: it came during the call
+    assert [_marks_in(r) for r in records if r.name == alone.name] == [[_MARKS[2], _MARKS[3]]]
+
+
+@pytest.fixture
+def notify_in_silence(every_record, capfd):
+    """Posts ``_NOTICE``, checks that nothing was said of it, and gives back every record that was made during the call.
+
+    ``passing`` is the very object that has to pass through ``notify``, when one has to.
+    """
+    def post(run=None, *, passing=None):
+        records = []
+        every_record(records.append)
+        if passing is None:
+            menubar.notify(*_NOTICE, run=run)
+        else:
+            with pytest.raises(type(passing)) as caught:
+                menubar.notify(*_NOTICE, run=run)
+            assert caught.value is passing
+        # The call is over: a record of what follows is none of its own. To read
+        # a record can make another, and to read that too could go on for ever.
+        made, here = tuple(records), threading.get_ident()
+        printed = capfd.readouterr()
+        logging.getLogger("claude-swap").debug("a line of this test")  # premise: a line of the tool's log is seen here
+        assert "a line of this test" in [r.msg for r in records[len(made):] if r.thread == here]
+        # An app that another test left running on a thread may write beside it.
+        assert [r.getMessage() for r in made if r.thread == here] == []
+        # No thread writes a line that holds a piece of the notice.
+        assert [(r.getMessage(), marks) for r in made if (marks := _marks_in(r))] == []
+        assert (printed.out, printed.err) == ("", "")
+        return made
+
+    return post
+
+
+_POSTED = pytest.param(lambda argv, **kw: _Proc(0), id="posted")
+_LIBRARIES = [
+    pytest.param(SimpleNamespace(notification=lambda *texts: None), id="the-library-posts"),
+    pytest.param(_library_that_raises(ValueError), id="the-library-raises"),
+    pytest.param(_library_that_raises(_named_after), id="the-librarys-error-is-named-after-the-script"),
+    pytest.param(None, id="the-library-is-not-installed"),
+]
+
+
+@pytest.mark.parametrize("rumps", _LIBRARIES)
+@pytest.mark.parametrize("run", [_POSTED, pytest.param(None, id="no-runner-named"), *_NOT_POSTED])
+def test_notify_writes_no_log_record_and_prints_nothing(monkeypatch, notify_in_silence, run, rumps):
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    if run is None:
+        monkeypatch.setattr(menubar, "NOTICE_RUNNER", None)
+    notify_in_silence(run)
+
+
+@pytest.mark.parametrize("rumps", _LIBRARIES)
+@pytest.mark.parametrize("run", [_POSTED, *_NOT_POSTED])
+def test_notify_is_as_silent_with_the_tools_own_starter(monkeypatch, notify_in_silence, run, rumps):
+    # As for the app: the caller names no runner of its own, so ``notify`` takes the tool's starter.
+    started = []
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", "/no/such/runner")
+    monkeypatch.setattr(spawn, "run", _noted(run, started))
+    notify_in_silence()
+    assert started == ["runner"]  # premise: the starter was asked
+
+
+def test_a_line_of_another_thread_that_holds_nothing_of_the_notice_is_let_be(library, monkeypatch, notify_in_silence):
+    alone = logging.getLogger("claude-swap.test-alone")
+    monkeypatch.setattr(alone, "handlers", [logging.NullHandler()])
+    monkeypatch.setattr(alone, "propagate", False)
+
+    def lines():
+        alone.debug("ok %s", _Unwritable())  # no handler writes it out, so nobody has seen that it cannot be
+        logging.getLogger("claude-swap").debug("a line of another thread")
+
+    def run(_argv, **_kwargs):
+        worker = threading.Thread(target=lines)
+        worker.start()
+        worker.join()
+        return _Proc(0)
+
+    made = notify_in_silence(run)
+    assert [r.msg for r in made if r.name == alone.name] == ["ok %s"]  # premise: both came during the call
+    assert "a line of another thread" in [*_readable(*(r.getMessage for r in made))]
+
+
+def test_the_check_of_silence_reads_no_record_that_its_own_reading_makes(library, notify_in_silence):
+    log, read = logging.getLogger("claude-swap"), []
+
+    class Telling:
+        """A value that logs a line about itself each time its text is read."""
+
+        def __str__(self):
+            read.append(self)
+            if len(read) <= 50:  # so that a check that reads those lines too comes to an end here
+                log.debug("a line of its own", extra={"value": self})
+            return "a value"
+
+    def run(_argv, **_kwargs):
+        worker = threading.Thread(
+            target=log.debug, args=("a line of another thread",), kwargs={"extra": {"value": Telling()}},
+        )
+        worker.start()
+        worker.join()
+        return _Proc(0)
+
+    notify_in_silence(run)
+    assert len(read) == 1  # the worker's record alone
+
+
+@pytest.mark.parametrize("kind", [None, KeyboardInterrupt], ids=["returned", "raised"])
+def test_a_record_that_is_made_when_the_call_is_over_is_none_of_the_calls(
+    library, monkeypatch, capfd, notify_in_silence, kind,
+):
+    late, own, written = logging.getLogger("claude-swap.test-late"), logging.Handler(), []
+    own.emit = lambda record: written.append(record.getMessage())
+    monkeypatch.setattr(late, "handlers", [own])
+    passing, streams = kind and kind(), capfd.readouterr
+
+    def run(_argv, **_kwargs):
+        if passing is not None:
+            raise passing
+        return _Proc(0)
+
+    def read():
+        late.debug(_NOTICE[2])
+        return streams()
+
+    monkeypatch.setattr(capfd, "readouterr", read)  # the check reads the streams through this very object
+    made = notify_in_silence(run, passing=passing)
+    assert written == [_NOTICE[2]]  # premise: the line came, as the streams were read
+    assert [r.msg for r in made if r.thread == threading.get_ident()] == []  # nor the check's own line
+
+
+def test_the_check_of_silence_fails_where_no_line_of_the_tools_log_is_seen(library, monkeypatch, notify_in_silence):
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "disabled", True)
+    with pytest.raises(AssertionError, match="a line of this test"):
+        notify_in_silence(lambda argv, **kw: _Proc(0))
+
+
+@pytest.fixture
+def full_disk(every_level):
+    """A handler of the root logger that raises at every line of this thread.
+
+    It is the test's own and takes a line of any level: pytest's handlers
+    take the level a run gives them (``--log-level``), and a line below that
+    never reaches them.
+    """
+    here, root, handler = threading.get_ident(), logging.getLogger(), logging.Handler()
+
+    def refuse(record):
+        if record.thread == here:  # the logger is shared: a line of another thread is let be
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    handler.emit = refuse
+    root.addHandler(handler)
+    yield
+    root.removeHandler(handler)
+
+
+def test_a_log_that_raises_at_every_line_changes_nothing_for_a_notice(library, full_disk):
+    menubar.notify(*_NOTICE, run=_noted(lambda argv, **kw: _Proc(1), library))
+    assert library == ["runner", _NOTICE]
+    with pytest.raises(OSError):  # premise: a line of the tool's log reaches it
+        logging.getLogger("claude-swap").debug("a line of this test")
+
+
+@pytest.mark.parametrize("where", ["the-runners-call", "the-read-of-its-status", "the-library"])
+@pytest.mark.parametrize("kind", [
+    KeyboardInterrupt,  # Ctrl-C while it waits, in a menu bar run with --foreground
+    SystemExit,
+    asyncio.CancelledError,
+])
+def test_what_is_no_error_in_pythons_sense_passes_through_notify(monkeypatch, notify_in_silence, kind, where):
+    assert not issubclass(kind, Exception)  # premise; the futures' own cancellation is one, see _NOT_POSTED
+    raised, asked = kind(), []
+
+    def stop(*_args, **_kwargs):
+        raise raised
+
+    def notification(*texts):
+        asked.append(texts)
+        if where == "the-library":
+            stop()
+
+    run = {
+        "the-runners-call": stop,
+        "the-read-of-its-status": lambda argv, **kw: _Unreadable(raised),
+        "the-library": lambda argv, **kw: _Proc(1),
+    }[where]
+    monkeypatch.setitem(sys.modules, "rumps", SimpleNamespace(notification=notification))
+    notify_in_silence(run, passing=raised)
+    assert asked == ([_NOTICE] if where == "the-library" else [])  # after the runner it ends there
+
+
+def test_two_notices_are_posted_in_their_order_on_the_callers_thread(library):
+    posted = []
+
+    def run(_argv, **kwargs):
+        posted.append((threading.get_ident(), kwargs["input"].decode("utf-8")))
+        return _Proc(0)
+
+    menubar.notify("claude-swap", "the first", "1", run=run)
+    menubar.notify("claude-swap", "the second", "2", run=run)
+    here = threading.get_ident()
+    assert posted == [
+        (here, menubar.notice_script("claude-swap", "the first", "1")),
+        (here, menubar.notice_script("claude-swap", "the second", "2")),
+    ]
+
+
+def test_a_real_program_reads_the_script_as_utf8_and_what_it_prints_stays_out_of_our_output(library, tmp_path, capfd):
+    # The menu bar's own output is a log file of launchd's, and a runner can
+    # quote the script. Output that is no text at all fails nothing either.
+    program = tmp_path / "runner.py"
+    program.write_text(
+        "import pathlib, sys\n"
+        "script = sys.stdin.buffer.read()\n"
+        "pathlib.Path(__file__).with_name('got').write_bytes(script)\n"
+        "for output in (sys.stdout, sys.stderr):\n"
+        "    output.buffer.write(script + b'\\xff')\n",
+        encoding="utf-8",
+    )
+    menubar.notify(
+        "claude-swap", "caf\u00e9 \u2192 \u65e5\u672c", "a \u2026 b \udc80",  # the last has no form in UTF-8
+        run=lambda argv, **kwargs: spawn.run([sys.executable, str(program)], **kwargs),
+    )
+    assert (tmp_path / "got").read_bytes().decode("utf-8") == (
+        'display notification "a \u2026 b ?" with title "claude-swap" subtitle "caf\u00e9 \u2192 \u65e5\u672c"'
+    )
+    assert library == []
+    captured = capfd.readouterr()
+    assert (captured.out, captured.err) == ("", "")
+
+
+@pytest.mark.parametrize("kind", ["not-there", "a-folder", "refuses"])
+def test_a_real_program_that_posts_nothing_leaves_the_notice_to_the_library(library, monkeypatch, tmp_path, kind):
+    # The stand-ins above raise what these really do. Python as the runner
+    # reads the script as its own language and ends with an error.
+    runner = {"not-there": tmp_path / "no-such-runner", "a-folder": tmp_path, "refuses": sys.executable}[kind]
+    monkeypatch.setattr(menubar, "NOTICE_RUNNER", str(runner))
+    monkeypatch.setattr(spawn, "run", _noted(spawn.run, library))
+    menubar.notify(*_NOTICE)
+    assert library == ["runner", _NOTICE]
+
+
+def _uses_of_the_librarys_notice(source: str) -> list[str]:
+    """The function around each place that takes ``notification`` from a module or an object.
+
+    The bare name as a string counts as well: it is what ``getattr`` is given,
+    also when a variable holds it first.
+    """
+    def walk(node, inside):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.Attribute) and child.attr == "notification":
+                yield inside
+            elif isinstance(child, ast.ImportFrom) and any(a.name == "notification" for a in child.names):
+                yield inside
+            elif isinstance(child, ast.Constant) and child.value == "notification":
+                yield inside
+            named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            yield from walk(child, child.name if named else inside)
+
+    return list(walk(ast.parse(source), ""))
+
+
+@pytest.mark.parametrize("line, found", [
+    ('rumps.notification("a", "b", "c")', ["post"]),
+    ("told = rumps.rumps.notification", ["post"]),
+    ("from rumps import notification as told", ["post"]),
+    ('getattr(rumps, "notification")("a", "b", "c")', ["post"]),
+    ('name = "notification"; getattr(rumps, name)("a", "b", "c")', ["post"]),
+    ('rumps.alert("no notification")', []),
+])
+def test_the_scan_finds_the_librarys_notice_by_attribute_by_import_and_by_name(line, found):
+    assert _uses_of_the_librarys_notice(f"import rumps\ndef post():\n    {line}\n") == found
+
+
+def test_only_notify_asks_the_library_to_post_a_notice():
+    package = Path(menubar.__file__).parent
+    uses = [
+        (path.relative_to(package).as_posix(), inside)
+        for path in sorted(package.rglob("*.py"))
+        for inside in _uses_of_the_librarys_notice(path.read_text(encoding="utf-8"))
+    ]
+    assert uses == [("menubar.py", "notify")]
+
+
+# What writes a line: a logger's methods, ``print``, the ``warning`` of the
+# tool's own printer, and ``write`` of a stream.
+_WRITES = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log", "print", "write"}
+
+
+def _writes_in(function: str, source: str) -> list[str]:
+    """Each call in the body of ``function`` of a name in ``_WRITES``, bare or on an object.
+
+    A helper it calls is not looked into; the test that takes every record of
+    the log and both streams sees what such a one writes.
+    """
+    (body,) = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == function]
+    called = [n.func for n in ast.walk(body) if isinstance(n, ast.Call)]
+    names = [f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "") for f in called]
+    return [name for name in names if name in _WRITES]
+
+
+@pytest.mark.parametrize("line, found", [
+    ('logging.getLogger("claude-swap").debug("a")', ["debug"]),
+    ('_logger.log(10, "a")', ["log"]),
+    ('print("a")', ["print"]),
+    ('warning("a")', ["warning"]),
+    ('sys.stderr.write("a")', ["write"]),
+    ('error = "print"', []),
+])
+def test_the_scan_finds_what_writes_a_line(line, found):
+    assert _writes_in("post", f'def post():\n    {line}\ndef other():\n    print("b")\n') == found
+
+
+def test_notify_holds_no_call_that_writes_a_line_and_its_helpers_for_one_are_gone():
+    package = Path(menubar.__file__).parent
+    assert _writes_in("notify", (package / "menubar.py").read_text(encoding="utf-8")) == []
+    assert [
+        (path.relative_to(package).as_posix(), name)
+        for path in sorted(package.rglob("*.py"))
+        for name in ("_debug_notice", "_error_name")
+        if name in path.read_text(encoding="utf-8")
+    ] == []
 
 
 # --- snapshot worker logging --------------------------------------------------------

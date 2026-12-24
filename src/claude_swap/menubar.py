@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
-from claude_swap import launch_agent, oauth, pace
+from claude_swap import launch_agent, oauth, pace, spawn
 from claude_swap.codex_usage import CodexState, ur_text
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -1383,9 +1383,9 @@ class ReloginRow:
     divider_before: bool = False  # the first row that is not due, after one that is
 
 
-# What would break a name out of its line, or take the row's one tab: the
-# control characters, the tab and the line breaks among them, and Unicode's
-# own two line breaks.
+# What would break a text out of its line (a row's name, a notice's string), or
+# take the row's one tab: the control characters, the tab and the line breaks
+# among them, and Unicode's own two line breaks.
 _LINE_CONTROLS_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 
@@ -2002,6 +2002,72 @@ class DashboardLauncher(TerminalLauncher):
             script_dir = Path(script_dir)
             open_fn = lambda: _open_dashboard_from_here(script_dir)  # noqa: E731
         super().__init__(logger, DASHBOARD_JOB, open_fn, start_thread)
+
+
+# ---- notices ----------------------------------------------------------------------
+
+# The program that posts the notices: the system's script runner. Measured on
+# macOS 27.3: a notice it posts shows as a banner, and the same one posted by
+# the library (``rumps.notification``, the system's older notification
+# interface) does not show. None: no runner, every notice goes to the library.
+NOTICE_RUNNER: str | None = "/usr/bin/osascript"
+NOTICE_TIMEOUT = 10  # seconds
+
+
+def applescript_string(text: str) -> str:
+    """``text`` as one string of AppleScript, on one line whatever it holds.
+
+    The script is sent as UTF-8. Half of a surrogate pair, which an
+    undecodable file name in an error's words holds, has no such form and
+    becomes a question mark.
+    """
+    line = _LINE_CONTROLS_RE.sub(" ", text).encode("utf-8", "replace").decode("utf-8")
+    return '"' + line.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notice_script(title: str, subtitle: str, message: str) -> str:
+    """The one statement that posts a notice."""
+    return (
+        f"display notification {applescript_string(message)}"
+        f" with title {applescript_string(title)}"
+        f" subtitle {applescript_string(subtitle)}"
+    )
+
+
+def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
+    """Post one notice; raises no error (what is no ``Exception`` passes through).
+
+    Through the system's script runner, or through the library when that did
+    not post. The caller waits for the runner (a call took 0.15 seconds), so
+    two notices come in the order they were posted. A runner that ran out of
+    time may have posted before it hung; the library is asked all the same,
+    since a notice told twice is better than one not told.
+
+    A notice can name an account. Other programs on the Mac can read the
+    runner's arguments, so the script goes to its standard input. And nothing
+    is said to the log, also not when neither posted: an error, its class's
+    name and what a failing log handler prints can each carry a notice's text.
+    ``run`` defaults to ``spawn.run``, looked up at call time.
+    """
+    if NOTICE_RUNNER:
+        try:
+            proc = (run if run is not None else spawn.run)(
+                [NOTICE_RUNNER],
+                input=notice_script(title, subtitle, message).encode("utf-8"),
+                capture_output=True,
+                timeout=NOTICE_TIMEOUT,
+            )
+            status = getattr(proc, "returncode", None)  # guarded too: ``run`` may give back anything
+            if type(status) is int and status == 0:  # only a plain integer is a status, not a boolean
+                return
+        except Exception:
+            pass  # not posted: the library's turn
+    try:
+        import rumps  # lazy, as everywhere here: this module loads without it
+
+        rumps.notification(title, subtitle, message)
+    except Exception:
+        pass  # lost without a trace
 
 
 def _take_worker_snapshot(
@@ -2682,7 +2748,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self._refresh_finished()  # its hop has not landed yet, or never will
             for launcher in (self._dashboard, self._relogin):
                 while (error := launcher.take_error()) is not None:
-                    rumps.notification("claude-swap", launcher.job.open_failed, error)
+                    notify("claude-swap", launcher.job.open_failed, error)
             self._refresh_health_row()
 
         def _health(self, *, snap=None):
@@ -2771,7 +2837,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 )
             except Exception as e:  # never let a bad start crash the menu bar
                 self.switcher._logger.warning("auto-switch engine failed to start: %s", e)
-                rumps.notification("claude-swap", "Auto-switch failed to start", str(e))
+                notify("claude-swap", "Auto-switch failed to start", str(e))
                 self._engine_failure = str(e)
                 self._dirty = True  # the health row picks it up on the next tick
                 return
@@ -2858,17 +2924,17 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 events, self._engine_events = self._engine_events, []
             for ev in events:
                 if ev.kind == "switch" and not getattr(ev, "dry_run", False):
-                    rumps.notification("claude-swap", "Auto-switched account", ev.human())
+                    notify("claude-swap", "Auto-switched account", ev.human())
                     self.refresh_async()  # reflect the switch promptly
                 elif ev.kind == "account-quarantined":
-                    rumps.notification("claude-swap", "Account quarantined", ev.human())
+                    notify("claude-swap", "Account quarantined", ev.human())
                 elif ev.kind == "all-exhausted":
-                    rumps.notification("claude-swap", "All accounts exhausted", ev.human())
+                    notify("claude-swap", "All accounts exhausted", ev.human())
                 elif ev.kind == "config-warning":
                     # e.g. an autoswitch.model name no account reports — the
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
-                    rumps.notification("claude-swap", "Configuration warning", ev.human())
+                    notify("claude-swap", "Configuration warning", ev.human())
                 elif ev.kind == "error":
                     # A failed tick. The engine retries by itself, so dropping
                     # this hid a switch that could never succeed; say it once
@@ -2877,7 +2943,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
                         self.switcher._logger.warning("auto-switch %s", ev.human())
-                        rumps.notification("claude-swap", "Auto-switch error", ev.human())
+                        notify("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us
                     # stopping it. Before this the reference stayed set: the
@@ -2891,7 +2957,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                             "usage but will not switch until it is restarted",
                             self._engine_failure,
                         )
-                        rumps.notification(
+                        notify(
                             "claude-swap",
                             "Auto-switch stopped",
                             f"{self._engine_failure}. Open the menu to restart it.",
@@ -3390,7 +3456,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 return False
 
         def _notify_switched(self):
-            rumps.notification(
+            notify(
                 "claude-swap",
                 "Account switched",
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
@@ -3799,13 +3865,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 else:
                     rumps.alert(title="claude-swap", message=outcome[1])
             if not_saved and quitting:
-                # A notification would not outlive the process.
+                # An alert is seen before the process ends; a notification that
+                # falls back to the library would not outlive it.
                 rumps.alert(
                     title="claude-swap",
                     message="Rename not saved: another cswap process was busy",
                 )
             elif not_saved:
-                rumps.notification(
+                notify(
                     "claude-swap", "Could not rename", "Another cswap process is busy, try again"
                 )
             if toggled:
