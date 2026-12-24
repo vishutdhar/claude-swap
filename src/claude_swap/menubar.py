@@ -2091,8 +2091,12 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
         import rumps  # lazy, as everywhere here: this module loads without it
 
         rumps.notification(title, subtitle, message)
+        return
     except Exception as exc:
-        _debug_notice("notice not posted by the library either (%s)", _error_name(exc))
+        failure = _error_name(exc)
+    # Not inside the except clause: a log handler that cannot write prints the
+    # error being handled together with its own, and that one can quote the notice.
+    _debug_notice("notice not posted by the library either (%s)", failure)
 
 
 def _take_worker_snapshot(

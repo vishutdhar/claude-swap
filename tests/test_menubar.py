@@ -2952,6 +2952,27 @@ def test_a_log_that_cannot_be_written_raises_nothing_when_the_library_fails_too(
     assert failing_log == [_no_runner("status 1"), _no_library("ValueError")]
 
 
+def test_a_log_that_cannot_be_written_prints_no_text_of_a_notice(failing_library, caplog, capsys):
+    # A handler that cannot write prints its error to our output, which is a
+    # log file of launchd's, and with it any error being handled at that
+    # moment. The library's can quote the notice, and here it does.
+    class Full:
+        def write(self, _text):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    logger, handler = logging.getLogger("claude-swap"), logging.StreamHandler(Full())
+    handler.addFilter(_from_notify)
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    logger.addHandler(handler)
+    try:
+        menubar.notify(*_NOTICE, run=_raises(lambda argv, said: RuntimeError(said)))
+    finally:
+        logger.removeHandler(handler)
+    printed = capsys.readouterr().err
+    assert printed.count("--- Logging error ---") == 2  # both lines were tried
+    assert [mark for mark in _MARKS if mark in printed] == []
+
+
 def test_a_notice_without_the_library_installed_raises_nothing(monkeypatch, notice_log):
     monkeypatch.setitem(sys.modules, "rumps", None)  # makes ``import rumps`` raise
     asked = []
