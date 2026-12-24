@@ -2705,9 +2705,19 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._dashboard = DashboardLauncher(switcher._logger, switcher.backup_dir)
             self._relogin = TerminalLauncher(switcher._logger, RELOGIN_JOB, self._open_relogin)
             self._relogin_warned: set = set()  # (helper, reason) pairs the log already has
-            # The row whose account a background sign-in is renewing, as it was
-            # drawn when it was clicked; None while none runs.
+            # Runs a helper out of sight; the sync tick takes the end of a run.
+            self._relogin_background = BackgroundRelogin(
+                switcher._logger, held=self._relogin_held,
+                ends_at=lambda num: self.switcher.read_login_expires_at(num),
+            )
+            # The row whose account such a run is renewing, as it was drawn
+            # when it was clicked: set before the run starts, cleared once its
+            # end was taken; None while none runs.
             self._relogin_running: ReloginRow | None = None
+            # The accounts whose last background sign-in did not finish
+            # (``_relogin_account``): the next click runs the helper in a
+            # Terminal window. In memory only.
+            self._relogin_marks: set = set()
             # Native menu support (usage panels, deferred rebuilds). The
             # target and the delegate live as long as the app; rebuilds
             # never replace them.
@@ -3142,6 +3152,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             self._detect_active_change()
             self._drain_engine_events()
             self._drain_rename_outcomes()
+            self._drain_relogin_end()  # after the renames: its notice names the account
             if self._refresh_again and not self._refreshing:
                 self._refresh_again = False
                 fresh, self._fresh_again = self._fresh_again, False
@@ -3701,7 +3712,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             def plain():
                 return rumps.MenuItem(
                     f"{row.account}  {row.time}".rstrip(),
-                    callback=None if row.off else self._make_relogin(row.num, row.email, row.org),
+                    callback=None if row.off else self._make_relogin(row),
                 )
 
             logger = self.switcher._logger
@@ -4014,14 +4025,14 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             # Opens on a worker thread; a failure surfaces via on_sync_tick.
             self._dashboard.start()
 
-        def _make_relogin(self, num, email, org):
+        def _make_relogin(self, row):
             def cb(_sender):
-                # Opens on a worker thread; a failure surfaces via on_sync_tick.
-                self._relogin.start(num, email, org)
+                # Runs on a worker thread; a failure surfaces via on_sync_tick.
+                self._relogin.start(row)
             return cb
 
-        def _open_relogin(self, num, email, org):
-            """Start the re-login of the account a row showed (the launcher's worker thread).
+        def _open_relogin(self, row):
+            """Start the re-login of the account ``row`` showed (the launcher's worker thread).
 
             The row is as old as the last rebuild, so the store is asked again
             who holds the slot: nothing starts for an account that left it. A
@@ -4030,12 +4041,91 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
             Which program runs is asked of the store as well, for the same
             reason: a login is blanked just when a sign-in ends. The login
             itself checks who signed in; this menu writes nothing.
+
+            ``relogin_route`` says where it runs. One click is worked on at a
+            time (the launcher's flag), and every run starts here, so none
+            starts between the look at ``_relogin_running`` and the start.
             """
-            roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
-            if not self.switcher._holds_identity(roster.get(num) or {}, email, org):
+            num = row.num
+            if not self._relogin_held(row):
                 return False, f"Account {num} was removed or moved since the menu was drawn. Nothing was started."
+            running = self._relogin_running is not None
+            program, cmd = (None, []) if running else self._relogin_program(num)
+            before = None
+
+            def read_before():
+                nonlocal before
+                try:
+                    before = self.switcher.read_login_expires_at(num)
+                except Exception as e:
+                    # The class alone: a message could quote what was read.
+                    self.switcher._logger.debug(
+                        "When the sign-in of account %s ends could not be read: %s", num, type(e).__name__
+                    )
+                    return False
+                return True
+
+            account = self._relogin_account(row)
+            route = relogin_route(
+                running=running, program=program, marked=account in self._relogin_marks, read_before=read_before
+            )
+            if route is ReloginRoute.DROPPED:
+                return True, "a sign-in is running"
+            if route is ReloginRoute.HELPER_IN_BACKGROUND:
+                self._relogin_running = row  # before the start: the tick may take the end of a short run at once
+                self._dirty = True
+                self._relogin_background.start(row, cmd, before)
+                return True, "started in the background"
+            ok, message = open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+            if ok and route is ReloginRoute.HELPER_IN_TERMINAL:
+                self._relogin_marks.discard(account)
+            return ok, message
+
+        def _drain_relogin_end(self):
+            """Take the end of a background sign-in, once: the mark, a new
+            reading, the rows again, and one notice (the main thread)."""
+            done = self._relogin_background.take()
+            if done is None:
+                return
+            row, end = done.row, done.end
+            self._relogin_running = None
+            self._dirty = True  # the next tick draws rows that can be clicked
+            if end.result is ReloginResult.DID_NOT_FINISH:
+                self._relogin_marks.add(self._relogin_account(row))
+            elif end.result is ReloginResult.SIGNED_IN_AGAIN:
+                self._relogin_marks.discard(self._relogin_account(row))
+                # Another program wrote the login. The views' cache does not
+                # know of it, and a refresh already in flight may have read
+                # the old one: the bump drops its reading, as after a pause.
+                self.switcher.drop_login_cache()
+                with self._snapshot_lock:
+                    self._snapshot_gen += 1
+                self._request_refresh()
+            snap = self.snapshot
+            orgs = snap.get("orgs") or {}
+            alias = next((  # as the rows name it now: a rename may have come since the click
+                entry[5] for entry in snap["accounts"]
+                if _is_account_of(row, str(entry[0]), entry[1], orgs.get(entry[0]))
+            ), None)
+            notify("claude-swap", *relogin_notice(
+                end, num=row.num, email=row.email, alias=alias,
+                names_only=self.settings.show_names_only, now=time.time(),
+            ))
+
+        def _relogin_held(self, row):
+            """Whether the account of ``row`` still holds its slot, as the store has it now."""
+            roster = (self.switcher._get_sequence_data() or {}).get("accounts") or {}
+            return self.switcher._holds_identity(roster.get(row.num) or {}, row.email, row.org)
+
+        @staticmethod
+        def _relogin_account(row):
+            """What a mark is kept by: the account, whichever slot it is in."""
+            return row.email, row.org or ""
+
+        def _relogin_program(self, num):
+            """The program that renews account ``num`` and its command (``relogin_choice``)."""
             helper = self.settings.relogin_helper
-            cmd, problem = relogin_command(
+            program, cmd, problem = relogin_choice(
                 num, helper, live_signed_out=self._live_signed_out(num) if helper else None
             )
             if problem and (helper, problem) not in self._relogin_warned:
@@ -4043,7 +4133,7 @@ def create_app(switcher, codex_monitor=None, launch_agents_dir=None):
                 self.switcher._logger.warning(
                     "relogin_helper %r is not used (%s); running cswap login instead", helper, problem
                 )
-            return open_relogin_from_here(num, cmd, self.switcher.backup_dir)
+            return program, cmd
 
         def _live_signed_out(self, num):
             """Whether account ``num`` is the one in use and signed out, as the

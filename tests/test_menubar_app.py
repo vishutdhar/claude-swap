@@ -12,6 +12,7 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -53,6 +54,18 @@ class _FakeSwitcher:
 
     def live_login_signed_out(self, num):
         return False
+
+    sign_ins: dict = {}  # slot number -> when its sign-in ends, as the store has it now; an error: it cannot be read
+    login_cache_drops = 0
+
+    def read_login_expires_at(self, num):
+        ends_at = self.sign_ins.get(num)
+        if isinstance(ends_at, Exception):
+            raise ends_at
+        return ends_at
+
+    def drop_login_cache(self):
+        self.login_cache_drops += 1
 
     def switch_to(self, num):
         self.switched.append(num)
@@ -4070,14 +4083,374 @@ def test_a_relogin_click_reaches_terminal_with_the_script_alone(relogin_menu, mo
     assert " /venv/bin/cswap login 2\n" in script
 
 
-def test_a_relogin_click_runs_the_helper_when_one_is_set(app, relogins, tmp_path):
-    program = _usable_helper(tmp_path)
-    app.settings.relogin_helper = str(program)
+# A helper runs in the background. The run itself, its process and its signals are
+# pinned in test_menubar.py; a stand-in is the process here.
+
+class _HelperProcess:
+    """The helper's process: it runs until the test ends it, or until it is told to end."""
+
+    pid = 4242  # no signal is sent to it: see ``background``
+
+    def __init__(self):
+        self.returncode, self._ended = None, threading.Event()
+
+    def end(self, status):
+        self.returncode = status
+        self._ended.set()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self._ended.wait(timeout):
+            raise menubar.subprocess.TimeoutExpired("the helper", timeout)
+        return self.returncode
+
+
+class _Background:
+    """What the app's run object did, and the end of its run."""
+
+    def __init__(self, app, helper):
+        self.app, self.helper = app, helper
+        self.started, self.signals, self.processes, self.threads = [], [], [], []
+
+    def start_process(self, argv):
+        self.started.append(argv)
+        self.processes.append(_HelperProcess())
+        return self.processes[-1]
+
+    def signal_process(self, _pid, *, kill):
+        self.signals.append("kill" if kill else "terminate")
+        self.processes[-1].end(-9 if kill else -15)
+
+    def start_thread(self, target):
+        self.threads.append(threading.Thread(target=target, daemon=True))
+        self.threads[-1].start()
+
+    def wait_for_start(self, count=1):
+        assert _until(lambda: len(self.started) == count)
+
+    def end(self, status=0, *, ends_at=None):
+        """The helper of the last run ends, having stored a sign-in that ends at ``ends_at``."""
+        if ends_at is not None:
+            num = self.started[-1][-1]
+            self.app.switcher.sign_ins = {**self.app.switcher.sign_ins, num: ends_at}
+        self.processes[-1].end(status)
+        self.settle()
+
+    def settle(self):
+        """Until the worker of the last run is done: its end waits for the tick."""
+        self.threads[-1].join(5)
+        assert not self.threads[-1].is_alive()
+
+
+def _until(holds, seconds=5):
+    deadline = time.monotonic() + seconds
+    while not holds() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return holds()
+
+
+@pytest.fixture
+def rows_of_a_run(monkeypatch):
+    """The stand-in for the row builder above, for a menu that is drawn while a sign-in runs."""
+    monkeypatch.setattr(
+        menubar, "relogin_rows",
+        lambda snap, *, names_only, now, signing_in=None: _REAL_RELOGIN_ROWS(
+            snap, names_only=names_only, now=_NOW, signing_in=signing_in
+        ),
+    )
+
+
+@pytest.fixture
+def background(app, relogins, rows_of_a_run, monkeypatch, tmp_path):
+    """The app with a usable helper set, whose background runs are stand-ins (``_Background``)."""
+    helper = str(_usable_helper(tmp_path))
+    app.settings.relogin_helper = helper
+    app.switcher.sign_ins = {"1": _NOW + 6 * _DAY, "2": _NOW + 20 * _DAY}  # account 3's is not known
+    stand_in = _Background(app, helper)
+    runs = app._relogin_background
+    monkeypatch.setattr(runs, "_start_process", stand_in.start_process)
+    monkeypatch.setattr(runs, "_signal_process", stand_in.signal_process)
+    monkeypatch.setattr(runs, "_start_thread", stand_in.start_thread)
+    monkeypatch.setattr(runs, "_poll", 0.005)
+    yield stand_in
+    for process in stand_in.processes:
+        process.end(0)
+    for thread in stand_in.threads:
+        thread.join(5)
+        assert not thread.is_alive()
+
+
+def _relogin_titles(app):
+    """The titles of the submenu as they are shown, a divider as an empty one."""
+    return [i.title() for i in _relogin_items_as_shown(app)]
+
+
+def _drawn_row(app, num):
+    rows = _REAL_RELOGIN_ROWS(app.snapshot, names_only=app.settings.show_names_only, now=_NOW)
+    return next(row for row in rows if row.num == num)
+
+
+def test_a_relogin_click_runs_the_helper_in_the_background(app, relogins, notes, background):
+    clicked = _drawn_row(app, "2")
     _press_relogin(app, "2")
-    _press_relogin(app, "1")  # the live account too, while it is signed in
-    assert [(num, cmd) for num, cmd, _folder in relogins] == [
-        ("2", [str(program), "2"]), ("1", [str(program), "1"]),
+    background.wait_for_start()
+    assert background.started == [[background.helper, "2"]]
+    assert app._relogin_running == clicked  # as it was drawn: it keeps that place while it runs
+    app.on_sync_tick(None)
+    assert _relogin_titles(app) == [
+        "1  Mon  (a@example.com)\t6d 14h", "", "2  b@example.com\tsigning in\u2026", "3  Wed  (c@example.com)",
+        "", _STOP,
     ]
+    assert relogins == []  # no Terminal window,
+    assert notes == []  # and no notice: the browser window that opens is the sign
+
+
+def test_the_live_accounts_relogin_runs_the_helper_too_while_it_is_signed_in(app, relogins, background):
+    _press_relogin(app, "1")
+    background.wait_for_start()
+    assert background.started == [[background.helper, "1"]] and relogins == []
+
+
+@pytest.mark.parametrize("helper_still_set", [True, False])
+def test_a_relogin_click_while_one_runs_is_dropped_and_says_nothing(
+    app, relogins, notes, background, monkeypatch, helper_still_set
+):
+    # Not drawn yet, so the rows can still be clicked: a click that was on its way.
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    if not helper_still_set:
+        app.settings.relogin_helper = ""  # nor does the tool's own command open its window beside it
+    asked = []
+    with monkeypatch.context() as watched:
+        for read in ("live_login_signed_out", "read_login_expires_at"):
+            watched.setattr(app.switcher, read, lambda num, read=read: asked.append((read, num)))
+        for num in ("3", "2"):
+            _press_relogin(app, num)
+    assert asked == []  # nothing is chosen or prepared for it
+    app.on_sync_tick(None)
+    assert background.started == [[background.helper, "2"]]
+    assert relogins == [] and notes == []
+
+
+def test_a_relogin_click_while_one_runs_still_says_that_its_account_is_gone(app, notes, background):
+    # The roster is asked first, for this click as for any other.
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    app.switcher.roster = {"2": "b@example.com"}
+    _press_relogin(app, "3")
+    assert _refused_relogin(app, notes, "3")
+
+
+def test_a_relogin_whose_time_cannot_be_read_first_runs_the_helper_in_a_window(
+    app, relogins, notes, background, caplog
+):
+    # Nobody could tell afterwards whether it did anything, so it does not run out of sight.
+    in_a_window = ("2", [background.helper, "2"], app.switcher.backup_dir)
+    app.switcher.sign_ins = {"2": menubar.CredentialReadError("the login of b@example.com cannot be read")}
+    with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+        _press_relogin(app, "2")
+    assert relogins == [in_a_window]
+    assert [m for m in caplog.messages if "2" in m] == [
+        "When the sign-in of account 2 ends could not be read: CredentialReadError"  # and none of its words
+    ]
+    assert app._relogin_running is None and background.started == []
+    # It leaves no mark: once the time can be read, the next click runs in the background.
+    app.switcher.sign_ins = {"2": None}  # read, and not known, is no failure
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    assert background.started == [[background.helper, "2"]]
+    assert relogins == [in_a_window] and notes == []
+
+
+def _run_that_does_not_finish(app, background, num):
+    count = len(background.started)
+    _press_relogin(app, num)
+    background.wait_for_start(count + 1)
+    background.end(status=1)
+    app.on_sync_tick(None)  # tells it, and marks the account
+    app.on_sync_tick(None)  # draws the rows again
+
+
+def test_after_a_run_that_did_not_finish_the_next_click_opens_the_window_once(app, relogins, background):
+    _run_that_does_not_finish(app, background, "2")
+    _press_relogin(app, "2")
+    assert relogins == [("2", [background.helper, "2"], app.switcher.backup_dir)]
+    assert background.started == [[background.helper, "2"]]
+    _press_relogin(app, "2")  # and the one after it is in the background again
+    background.wait_for_start(2)
+    assert background.started == [[background.helper, "2"]] * 2 and len(relogins) == 1
+
+
+def test_a_run_that_did_not_finish_marks_its_own_account_alone(app, relogins, background):
+    _run_that_does_not_finish(app, background, "2")
+    _press_relogin(app, "3")
+    background.wait_for_start(2)
+    assert background.started == [[background.helper, "2"], [background.helper, "3"]] and relogins == []
+
+
+def test_the_window_that_does_not_open_leaves_the_mark(app, relogins, notes, background, monkeypatch):
+    _run_that_does_not_finish(app, background, "2")
+    del notes[:]
+    with monkeypatch.context() as broken:
+        broken.setattr(menubar, "open_relogin_from_here", lambda *_a: (False, "Terminal said no"))
+        _press_relogin(app, "2")
+    app.on_sync_tick(None)
+    assert notes == [("claude-swap", "Could not open the re-login", "Terminal said no")]
+    _press_relogin(app, "2")
+    assert [cmd for _num, cmd, _folder in relogins] == [[background.helper, "2"]]  # the window again
+    assert len(background.started) == 1
+
+
+def test_the_tools_own_command_opens_its_window_with_a_mark_and_leaves_it(app, relogins, background, monkeypatch):
+    _run_that_does_not_finish(app, background, "2")
+    with monkeypatch.context() as signed_out:
+        signed_out.setattr(app.switcher, "live_login_signed_out", lambda _num: True)
+        _press_relogin(app, "2")
+    _press_relogin(app, "2")
+    # The second click is the marked account's next one with the helper as its program.
+    assert [cmd for _num, cmd, _folder in relogins] == [[*_OWN, "login", "2"], [background.helper, "2"]]
+    assert len(background.started) == 1
+
+
+# How it ended: one notice on the tick, the mark, and the rows again.
+
+def _in_27_days():
+    """A sign-in that ends in 27 days and 23 hours, with half an hour of room for a slow run."""
+    return time.time() + 27 * _DAY + 23 * 3600 + 1800
+
+
+@pytest.fixture
+def refreshes(app, monkeypatch):
+    """The readings the app asked for: the generation and the cache drops there were by then."""
+    asked = []
+    monkeypatch.setattr(
+        app, "_request_refresh", lambda: asked.append((app._snapshot_gen, app.switcher.login_cache_drops))
+    )
+    return asked
+
+
+@pytest.mark.parametrize("names_only, num, name", [
+    (False, "1", "Mon (a@example.com)"), (True, "1", "Mon"), (True, "2", "b@example.com"),
+])
+def test_signed_in_again_is_told_once_and_read_at_once(app, notes, background, refreshes, names_only, num, name):
+    app.settings.show_names_only = names_only
+    generation = app._snapshot_gen
+    _press_relogin(app, num)
+    background.wait_for_start()
+    app.on_sync_tick(None)
+    background.end(status=3, ends_at=_in_27_days())  # its status decides nothing
+    assert notes == [] and refreshes == []  # the worker only stores it; the main thread shows it
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", f"{name} is signed in again", "The sign-in lasts 27d 23h. You can close its browser window."),
+    ]
+    # One reading, with the cache dropped before it; one already on its way is outdated by now.
+    assert refreshes == [(generation + 1, 1)]
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert len(notes) == 1 and len(refreshes) == 1
+
+
+_CLICK_AGAIN = "Click the account again to do it in a Terminal window."
+
+
+@pytest.mark.parametrize("how, reason", [
+    ("status 0", ""), ("status 3", ""), ("a stop", "It was stopped. "),
+    ("the limit", "It took longer than 30 minutes. "), ("no start", "The helper could not be started. "),
+])
+def test_a_sign_in_that_did_not_finish_is_told_with_its_reason(
+    app, notes, background, refreshes, monkeypatch, how, reason
+):
+    runs, generation = app._relogin_background, app._snapshot_gen
+    if how == "the limit":
+        monkeypatch.setattr(runs, "_limit", 0)
+    if how == "no start":
+        monkeypatch.setattr(runs, "_start_process", lambda _argv: (_ for _ in ()).throw(OSError(8, "Exec format error")))
+    _press_relogin(app, "1")
+    if how == "a stop":
+        runs.stop()
+    elif how.startswith("status"):
+        background.wait_for_start()
+        background.end(status=int(how[-1]))
+    background.settle()
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "The sign-in of Mon (a@example.com) did not finish", f"{reason}{_CLICK_AGAIN}"),
+    ]
+    assert refreshes == [] and app.switcher.login_cache_drops == 0  # nothing new to read
+    assert app._snapshot_gen == generation
+
+
+def test_an_account_that_moved_while_it_ran_is_told_by_its_number_and_not_marked(
+    app, relogins, notes, background, refreshes
+):
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    roster, app.switcher.roster = app.switcher.roster, {**app.switcher.roster, "2": "new@example.com"}
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    app.on_sync_tick(None)
+    assert notes == [
+        ("claude-swap", "The sign-in of account 2 did not finish", "The account was removed or moved while it ran."),
+    ]
+    assert refreshes == [] and app.switcher.login_cache_drops == 0
+    app.switcher.roster = roster
+    _press_relogin(app, "2")  # nothing is marked: this one is in the background too
+    background.wait_for_start(2)
+    assert relogins == []
+
+
+def test_signed_in_again_takes_the_accounts_mark_off(app, relogins, background, refreshes):
+    _run_that_does_not_finish(app, background, "2")
+    marked = set(app._relogin_marks)
+    assert len(marked) == 1  # premise
+    app._relogin_marks.clear()
+    _press_relogin(app, "2")
+    background.wait_for_start(2)
+    app._relogin_marks |= marked  # as it would be, had it been marked while this one ran
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    assert app._relogin_marks == set()
+
+
+def test_the_rows_can_be_clicked_again_at_the_first_rebuild_after_the_end_was_told(app, background, refreshes):
+    idle = _relogin_titles(app)
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    app.on_sync_tick(None)
+    assert _relogin_titles(app)[-1] == _STOP
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    assert app._relogin_running is None
+    app.on_sync_tick(None)
+    assert _relogin_titles(app) == idle
+    rows = [i for i in _relogin_items_as_shown(app) if not i.isSeparatorItem()]
+    assert all(i.action() is not None and i.isEnabled() for i in rows)
+
+
+def test_the_notice_names_the_account_as_its_row_is_named_by_then(app, notes, background, refreshes):
+    _press_relogin(app, "2")
+    background.wait_for_start()
+    app._apply_rename("2", "b@example.com", None, "Tue")  # while its sign-in runs
+    app.settings.show_names_only = True
+    background.end(ends_at=_in_27_days())
+    app.on_sync_tick(None)
+    assert [subtitle for _app, subtitle, _message in notes] == ["Tue is signed in again"]
+
+
+def test_the_mark_follows_its_account_to_another_slot(app, relogins, background):
+    # It is the account whose sign-in did not finish, whatever its number is now.
+    _run_that_does_not_finish(app, background, "2")
+    app.switcher.roster = {"1": "a@example.com", "2": "c@example.com", "3": "b@example.com"}
+    _draw_relogin_rows(app, None, slot2="c@example.com", slot3="b@example.com")
+    _press_relogin(app, "3")
+    assert relogins == [("3", [background.helper, "3"], app.switcher.backup_dir)]
+    _press_relogin(app, "2")
+    background.wait_for_start(2)
+    assert background.started[-1] == [background.helper, "2"]
 
 
 _BLANK_LOGIN = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
@@ -4100,10 +4473,11 @@ def _live_login(switcher, email, login):
 
 
 @pytest.fixture
-def relogin_store(real_app, monkeypatch, tmp_path):
+def relogin_store(real_app, rows_of_a_run, monkeypatch, tmp_path):
     """The app over a real store of accounts 1 and 2, with a usable helper set:
-    ``(app, switcher, helper, opened)``. No window opens; ``opened`` holds
-    what each click would have run, ``[(number, command), ...]``."""
+    ``(app, switcher, helper, opened)``. No window opens and no helper runs;
+    ``opened`` holds what each click would have run, ``[(number, command), ...]``.
+    A helper in the background ends at once (``_tell_the_end``)."""
     app, switcher = real_app
     data = switcher._get_sequence_data()
     data["sequence"] = [1, 2]
@@ -4120,7 +4494,21 @@ def relogin_store(real_app, monkeypatch, tmp_path):
     monkeypatch.setattr(
         menubar, "open_relogin_from_here", lambda num, cmd, _folder: opened.append((num, cmd)) or (True, "ok")
     )
+
+    def start_process(argv):
+        opened.append((argv[-1], argv))
+        process = _HelperProcess()
+        process.end(0)
+        return process
+
+    monkeypatch.setattr(app._relogin_background, "_start_process", start_process)
     return app, switcher, helper, opened
+
+
+def _tell_the_end(app):
+    """The ticks until the end of a background run was told."""
+    assert app._relogin_running is not None
+    assert _until(lambda: app.on_sync_tick(None) or app._relogin_running is None)
 
 
 def _draw_from_store(app, switcher, tmp_path):
@@ -4152,6 +4540,8 @@ def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
     _live_login(switcher, *at_the_click)
 
     _press_relogin(app, "1")
+    if runs_the_helper:
+        _tell_the_end(app)
     assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
 
 
@@ -4166,6 +4556,7 @@ def test_a_relogin_click_asks_about_the_account_that_was_clicked(
     assert _draw_from_store(app, switcher, tmp_path) == {signed_out: "needed", healthy: "20d 14h"}
 
     _press_relogin(app, healthy)
+    _tell_the_end(app)
     _press_relogin(app, signed_out)
     assert opened == [(healthy, [helper, healthy]), (signed_out, [*_OWN, "login", signed_out])]
 
@@ -4180,7 +4571,46 @@ def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store
 
     _press_relogin(app, "1")
     _press_relogin(app, "2")
+    _tell_the_end(app)
     assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
+
+
+@pytest.mark.parametrize("days_stored, told", [
+    (21.6, "b@example.com is signed in again"), (None, "The sign-in of b@example.com did not finish"),
+], ids=["the helper stored a login", "it stored none"])
+def test_a_background_run_is_judged_by_the_store_and_not_by_the_apps_cache(
+    relogin_store, notes, monkeypatch, tmp_path, days_stored, told
+):
+    # The app's cache is a login behind when the click comes. Were "before"
+    # read from it, a helper that stored nothing would have signed in again;
+    # were "after", one that did store a login would not have finished.
+    app, switcher, _helper, _opened = relogin_store
+    another_program = ClaudeAccountSwitcher()  # the same store, and a cache of its own
+
+    def store(days):
+        login = json.loads(_full_login("2"))
+        login["claudeAiOauth"]["refreshTokenExpiresAt"] = int((_NOW + days * _DAY) * 1000)
+        another_program._write_account_credentials("2", "b@example.com", json.dumps(login))
+
+    def helper(_argv):
+        if days_stored:
+            store(days_stored)
+        process = _HelperProcess()
+        process.end(0)
+        return process
+
+    monkeypatch.setattr(app._relogin_background, "_start_process", helper)
+    store(10.6)
+    assert _draw_from_store(app, switcher, tmp_path)["2"] == "10d 14h"
+    store(20.6)
+    assert _draw_from_store(app, switcher, tmp_path)["2"] == "10d 14h"  # premise: the cache is behind
+
+    _press_relogin(app, "2")
+    _tell_the_end(app)
+    assert [subtitle for _app, subtitle, _message in notes] == [told]
+    if days_stored:  # and the views read the new login at once
+        assert _draw_from_store(app, switcher, tmp_path)["2"] == "21d 14h"
+    _wait_idle(app)
 
 
 def _live_login_unread(_num):
@@ -4369,7 +4799,7 @@ def test_a_relogin_of_a_slot_that_is_not_a_number_starts_nothing(app, relogins, 
     app.switcher.roster = {**app.switcher.roster, num: "a@example.com"}
     workers = []
     monkeypatch.setattr(app._relogin, "_start_thread", workers.append)
-    assert app._relogin.start(num, "a@example.com", "") is True
+    assert app._relogin.start(replace(_drawn_row(app, "1"), num=num)) is True
     workers.pop()()
     assert app._relogin.in_flight is False  # free at once
     assert relogins == []
