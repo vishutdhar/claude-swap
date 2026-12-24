@@ -29,7 +29,8 @@ After the roster check of the earlier specification (its 3.3 item 4), for the cl
 1. A background sign-in is running, for any account: the click is dropped, with no notice. The rows are greyed while one runs (3.5), so this is for a click that was already on its way.
 2. The program is the tool's own command (chosen exactly as before this change: no helper is set, the helper is not usable, or the read at the click does not answer "no"): a Terminal window, as before this change.
 3. The program is the helper, and the account's last background sign-in did not finish (3.7): the helper in a Terminal window, as before this change. The mark of 3.7 is taken off when the window's start succeeded.
-4. Otherwise: the helper in the background (3.2).
+4. The program is the helper, and the read of "before" (3.2 item 3) fails: the helper in a Terminal window, as before this change, and no mark is set or taken off. What the app could not judge afterwards it does not run out of sight.
+5. Otherwise: the helper in the background (3.2).
 
 ### 3.2 A background sign-in
 
@@ -39,7 +40,7 @@ After the roster check of the earlier specification (its 3.3 item 4), for the cl
    - a session of its own, so that it is no part of the app's process group and does not end with the app;
    - the app's own environment and working directory. A working directory that is gone refuses the start, as it does for the Terminal window.
 2. One runs at a time, for the whole app. The helper is one program for every account, and a second one would be refused by it minutes later.
-3. Right before the start the worker reads when the account's sign-in ends (the time the rows count from), from the store and past the app's own cache. That is the "before" of 3.4.
+3. Right before the start the worker reads when the account's sign-in ends (the time the rows count from), from the store and past the app's own cache. That is the "before" of 3.4. A login that carries no such time is read and has none: "before" is then not known. A read that fails (the keychain does not answer, the store cannot be read) is another thing: nothing is started in the background (3.1 step 4).
 4. The run has a limit of 30 minutes. A sign-in in a browser takes a minute; a helper may first wait for locks of its own.
 5. The worker waits for the helper itself to end. It reads nothing from it.
 
@@ -58,7 +59,7 @@ A second "Stop signing in" while the first is at work does nothing.
 When the helper has ended (by itself, by 3.3, or because it could not be started), the worker decides, in this order:
 
 1. The account is no longer in the roster under the number, address and organisation of the click: **the account moved**.
-2. The store, read past the app's own cache, says when the account's sign-in ends ("after"), and "before" was not known or "after" is later than "before": **signed in again**. This holds whatever the helper's exit status was, and also after 3.3: a sign-in the person had just approved stands.
+2. The store, read past the app's own cache, says when the account's sign-in ends ("after"), "after" is still ahead, and "before" was not known or "after" is later than "before": **signed in again**. This holds whatever the helper's exit status was, and also after 3.3: a sign-in the person had just approved stands.
 3. Otherwise: **did not finish**, with one reason: it was stopped by the person; it ran out of time; the helper could not be started; or none of these.
 
 The helper's exit status is written to the log at the info level, with the account's number and with nothing of the helper's output. It decides nothing.
@@ -83,7 +84,7 @@ While Mon's sign-in runs:
     ───────────────────────────
     Stop signing in                    the one row that can be clicked
 
-1. The account that is being signed in keeps its place. Rows do not move while one runs.
+1. The account that is being signed in keeps the place it had when it was clicked, also when its helper has saved the new login before it ended and a refresh has read it.
 2. Its right column reads `signing in…` in place of its time, with the system's own ellipsis character, as "Open dashboard…" has it. It stands on the right edge all the times share. The stop that makes that edge is counted for the widest right text, as it is today.
 3. Every account row is greyed while one runs, and none can be clicked: one state for all the rows, in the system's own colour for a menu item that is off, the account and the right column alike.
 4. One row is added at the bottom, after a divider of its own: `Stop signing in`. It starts at the rows' left edge, has no right column and is a plain menu item. After it was clicked it is greyed until the sign-in has ended.
@@ -92,7 +93,7 @@ While Mon's sign-in runs:
 
 ### 3.6 What the person is told
 
-One notice when the sign-in has ended, through `notify` (the notices that show), on the sync tick. The account is named as the rows name it, `account_identity` with "Show names only" as it is set, on one line.
+One notice when the sign-in has ended, through `notify` (the notices that show), on the sync tick. The account is named as the rows name it, `account_identity` with "Show names only" as it is set, on one line, with each run of spaces as one space: the name stands in a sentence here.
 
 1. **Signed in again**: subtitle `<account> is signed in again`; message `The sign-in lasts <time>. You can close its browser window.` The time is `oauth.format_countdown` of "after", the rows' own form.
 2. **Did not finish**: subtitle `The sign-in of <account> did not finish`; message, by the reason of 3.4: `It was stopped.`, `It took longer than 30 minutes.`, `The helper could not be started.` or nothing, each followed by `Click the account again to do it in a Terminal window.`
@@ -131,13 +132,13 @@ No notice when the sign-in starts: the browser window that opens is the sign.
 
 ## 5. Tests the change owes
 
-1. Where a click runs (3.1): each of the four steps, in order; a click while one runs is dropped with no notice; the tool's own command opens the Terminal window with a mark or without one; the mark sends the helper to the Terminal window once and is taken off when the start succeeded, and stays when the start failed.
+1. Where a click runs (3.1): each of its steps, in order; a "before" that cannot be read sends the helper to the Terminal window, starts nothing in the background and changes no mark; a click while one runs is dropped with no notice; the tool's own command opens the Terminal window with a mark or without one; the mark sends the helper to the Terminal window once and is taken off when the start succeeded, and stays when the start failed.
 2. The start (3.2): the helper's arguments; nothing on its input; its output and errors on the null device; a session of its own; the app's environment; a working directory that is gone refuses the start with no process started.
 3. One at a time: a second start while one runs starts no process.
 4. "Before" and "after" are read past the app's cache: with a cached login that is older than the stored one, the stored one is what is compared.
 5. Ending early (3.3): the terminate signal goes to the helper alone; a helper that ends on it within the wait gets no kill; one that does not gets the kill on its group after the wait; a second stop does nothing.
 6. The limit ends a run the same way, and gives its own reason.
-7. How it ended (3.4), each row exactly: the account moved; "after" later than "before"; "before" unknown and "after" known; "after" equal to "before"; "after" unknown; and each of those with exit status 0, with another status, after a stop and after the limit. A helper that could not be started.
+7. How it ended (3.4), each row exactly: the account moved; "after" later than "before"; "after" later than "before" and already past; "before" unknown and "after" known; "after" equal to "before"; "after" unknown; and each of those with exit status 0, with another status, after a stop and after the limit. A helper that could not be started.
 8. The exit status is logged with the account's number; nothing of the output is.
 9. The rows (3.5): the running row keeps its place and reads `signing in…`; every account row is off; the row "Stop signing in" is there only while one runs, after a divider of its own, and is off after its click; the spoken texts; one right edge with the longer right text.
 10. The notices (3.6): the exact subtitle and message of each outcome and each reason; the account named with "Show names only" on and off; one notice for one run; none at the start.
