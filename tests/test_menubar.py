@@ -3141,7 +3141,7 @@ _LATER, _SAME = _NOW + 27 * _DAY, _NOW + 6 * _DAY
 
 @pytest.mark.parametrize("how, reason, status", [
     ("status 0", "ENDED", 0), ("status 3", "ENDED", 3), ("a stop", "STOPPED", -15), ("the limit", "TIMED_OUT", -15),
-    ("no start", "NOT_STARTED", None),
+    ("no start", "NOT_STARTED", "OSError (errno 8)"), ("no thread", "NOT_STARTED", "RuntimeError"),
 ])
 @pytest.mark.parametrize("held, before, after, result", [
     (True, _SAME, _LATER, "SIGNED_IN_AGAIN"),
@@ -3164,7 +3164,12 @@ def test_the_store_says_how_a_background_run_ended(caplog, held, before, after, 
     def refuse(_argv):
         raise OSError(8, "Exec format error", _HELPER)
 
-    extra = {"limit": 0} if reason == "TIMED_OUT" else {"start_process": refuse} if reason == "NOT_STARTED" else {}
+    def no_threads(_target):
+        raise RuntimeError("can't start new thread")
+
+    extra = {
+        "the limit": {"limit": 0}, "no start": {"start_process": refuse}, "no thread": {"start_thread": no_threads},
+    }.get(how, {})
     runs, threads = _run_with(child, look=look, **extra)
     assert _over(runs, threads, before=before, stopped=reason == "STOPPED") == menubar.ReloginEnd(
         menubar.ReloginResult[result],
@@ -3174,7 +3179,7 @@ def test_the_store_says_how_a_background_run_ended(caplog, held, before, after, 
     assert asked == [_ROW]  # one look: the slot's holder and the time are of one moment
     said = [(r.levelname, r.getMessage()) for r in caplog.records]
     if reason == "NOT_STARTED":
-        assert said == [("WARNING", "The re-login helper of account 2 could not be started: OSError (errno 8)")]
+        assert said == [("WARNING", f"The re-login helper of account 2 could not be started: {status}")]
     else:
         assert said == [("INFO", f"The re-login helper of account 2 ended with status {status}")]
 
@@ -3198,6 +3203,63 @@ def test_a_stop_is_the_terminate_signal_then_a_wait_then_the_kill_signal(ends_on
     runs, threads = _run_with(child, stop_wait=5)
     assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
     assert child.seen == seen
+
+
+@pytest.mark.parametrize("early", ["a stop", "the limit"])
+def test_a_helper_that_has_ended_by_itself_when_it_is_to_be_ended_early_is_not_signalled(caplog, early):
+    # It ends between the look that found it running and the wake for the stop or the limit.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child()
+
+    def poll():
+        found, child.returncode = child.returncode, 3
+        return found
+
+    child.poll = poll
+    runs, threads = _run_with(child, **({} if early == "a stop" else {"limit": 0}))
+    assert _over(runs, threads, stopped=early == "a stop") == _did_not_finish("ENDED")
+    assert child.seen == []
+    assert caplog.messages == ["The re-login helper of account 2 ended with status 3"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("no"), OSError(errno.EINVAL, "Invalid argument"), AttributeError("no")])
+@pytest.mark.parametrize("ends_on, seen, status", [
+    (("terminate", "kill"), [("terminate", 4242)], "status -15"),  # the call raised, and the signal arrived all the same
+    (("kill",), [("terminate", 4242), ("wait", 5), ("kill", 4242)], "status -9"),
+    ((), [("terminate", 4242), ("wait", 5), ("kill", 4242), ("wait", 5)], "no status"),
+])
+def test_an_error_of_a_signal_call_does_not_end_the_wait_for_the_helper(caplog, error, ends_on, seen, status):
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child(ends_on=ends_on)
+
+    def signal_process(pid, *, kill):
+        child.signalled(pid, kill=kill)
+        raise error
+
+    runs, threads = _run_with(child, signal_process=signal_process, stop_wait=5)
+    assert _over(runs, threads, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == seen
+    signals = len([name for name, _value in seen if name != "wait"])
+    failed = f"The re-login helper of account 2 could not be signalled: {type(error).__name__}"
+    assert caplog.messages == [failed] * signals + [f"The re-login helper of account 2 ended with {status}"]
+
+
+@pytest.mark.parametrize("held, after, end", [
+    (True, _LATER, menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_LATER)),
+    (True, _SAME, menubar.ReloginEnd(menubar.ReloginResult.DID_NOT_FINISH, reason=menubar.ReloginRun.TIMED_OUT)),
+    (False, None, menubar.ReloginEnd(menubar.ReloginResult.ACCOUNT_MOVED)),
+])
+def test_a_helper_that_is_still_there_after_both_waits_is_given_up_and_judged_as_any_other(caplog, held, after, end):
+    # Rows that say "signing in" for the life of the app would be worse.
+    caplog.set_level(logging.INFO, logger="claude-swap")
+    child = _Child(ends_on=())
+    runs, threads = _run_with(
+        child, limit=0, stop_wait=5, look=lambda _row: LoginExpiry(held=held, expires_at=after)
+    )
+    assert _over(runs, threads, before=_SAME) == end
+    assert child.returncode is None  # premise: it still runs
+    assert caplog.messages == ["The re-login helper of account 2 ended with no status"]
+    assert runs.start(_ROW, [_HELPER, "2"], None) is True  # and the next click can start one
 
 
 def test_a_second_stop_does_nothing():
@@ -3236,6 +3298,7 @@ def test_a_working_directory_that_is_gone_refuses_the_start(monkeypatch, caplog)
 
 
 def test_a_run_whose_thread_cannot_start_has_an_end_all_the_same(caplog):
+    # How it ended is the store's to say, as for every other run (above).
     def no_threads(_target):
         raise RuntimeError("can't start new thread")
 
@@ -3261,13 +3324,19 @@ def test_a_store_that_cannot_be_read_at_the_end_shows_no_new_sign_in(caplog):
     ]
 
 
-def test_a_run_that_fails_in_an_unforeseen_way_still_ends(caplog):
+@pytest.mark.parametrize("after, end", [
+    (_SAME, menubar.ReloginEnd(menubar.ReloginResult.DID_NOT_FINISH, reason=menubar.ReloginRun.ENDED)),
+    (_LATER, menubar.ReloginEnd(menubar.ReloginResult.SIGNED_IN_AGAIN, ends_at=_LATER)),  # the store decides here too
+])
+def test_a_run_that_fails_in_an_unforeseen_way_still_ends(caplog, after, end):
     # Without an end the menu would say "signing in" until the app is quit.
-    def broken(_pid, *, kill):
-        raise RuntimeError("no such signal")
+    def broken():
+        raise RuntimeError("no such process")
 
-    runs, threads = _run_with(_Child(), signal_process=broken)
-    assert _over(runs, threads, stopped=True) == _did_not_finish("ENDED")
+    child = _Child()
+    child.poll = broken
+    runs, threads = _run_with(child, look=lambda _row: LoginExpiry(held=True, expires_at=after))
+    assert _over(runs, threads, before=_SAME) == end
     assert caplog.messages == ["The background sign-in of account 2 stopped unexpectedly: RuntimeError"]
 
 
@@ -4434,17 +4503,22 @@ def _told_of(caplog, secret):
 _MET_BY_A_RUN = [
     pytest.param("start_thread", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="thread"),
     pytest.param("start_process", "NOT_STARTED", "The re-login helper of account 2 could not be started: ", id="start"),
-    pytest.param("signal_process", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="signal"),
+    pytest.param("clock", "ENDED", "The background sign-in of account 2 stopped unexpectedly: ", id="unforeseen"),
+    pytest.param("signal_process", "STOPPED", "The re-login helper of account 2 could not be signalled: ", id="signal"),
     pytest.param("look", "ENDED", "How the sign-in of account 2 ended could not be read: ", id="store"),
 ]
 
 
 def _end_of_a_run_that_meets(error, place):
-    """The end of a whole run of account 2, with ``error`` raised at ``place``."""
-    def meet(*_args, **_kwargs):
+    """The end of a whole run of account 2, with ``error`` raised at ``place``, once."""
+    child = _Child(None if place == "signal_process" else 0)
+
+    def meet(*args, **kwargs):
+        if kwargs.get("kill"):  # the terminate signal could not be sent, and this one can
+            return child.signalled(*args, **kwargs)
         raise error
 
-    runs, threads = _run_with(_Child(None if place == "signal_process" else 0), **{place: meet})
+    runs, threads = _run_with(child, **{place: meet})
     return _over(runs, threads, stopped=place == "signal_process")
 
 

@@ -2360,12 +2360,12 @@ class BackgroundRelogin:
             self._stop = stop
         failure = None
         try:
-            self._start_thread(lambda: self._work(row, argv, before, stop))
+            self._start_thread(lambda: self._work(row, before, lambda: self._run(row, argv, stop)))
         except Exception as exc:
             failure = _start_failure_name(exc)
         if failure is not None:
             self._not_started(row, failure)
-            self._over(row, ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.NOT_STARTED))
+            self._work(row, before, lambda: ReloginRun.NOT_STARTED)
         return True
 
     @property
@@ -2394,30 +2394,28 @@ class BackgroundRelogin:
                 self._row = None
             return done
 
-    def _over(self, row: ReloginRow, end: ReloginEnd) -> None:
-        with self._lock:
-            self._done = ReloginDone(row, end)
-
     def _not_started(self, row: ReloginRow, why: str) -> None:
         self._logger.warning("The re-login helper of account %s could not be started: %s", row.num, why)
 
-    def _work(self, row: ReloginRow, argv: list[str], before: float | None, stop: threading.Event) -> None:
-        """One run, on its worker thread. Whatever happens here, it comes to an
-        end, or the menu would say that the account is being signed in for good."""
-        end = ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=ReloginRun.ENDED)
-        failure = None
+    def _work(self, row: ReloginRow, before: float | None, go: Callable[[], ReloginRun]) -> None:
+        """One run: what ``go`` does, and then how the sign-in ended, whichever
+        way the run went. Whatever happens here, it comes to an end, or the
+        menu would say that the account is being signed in for good."""
+        run, failure = ReloginRun.ENDED, None
+        end = ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
         try:
             try:
-                run = self._run(row, argv, stop)
-                end = self._judge(row, before, run)
+                run = go()
             except Exception as exc:
                 failure = _failure_name(exc)
             if failure is not None:
                 self._logger.warning(
                     "The background sign-in of account %s stopped unexpectedly: %s", row.num, failure
                 )
+            end = self._judge(row, before, run)
         finally:
-            self._over(row, end)
+            with self._lock:
+                self._done = ReloginDone(row, end)
 
     def _run(self, row: ReloginRow, argv: list[str], stop: threading.Event) -> ReloginRun:
         """Start the helper and wait for it to end, by itself or early."""
@@ -2439,12 +2437,14 @@ class BackgroundRelogin:
         run = ReloginRun.ENDED
         while proc.poll() is None:
             if stop.wait(self._poll):
-                run = ReloginRun.STOPPED
+                early = ReloginRun.STOPPED
             elif self._clock() >= deadline:
-                run = ReloginRun.TIMED_OUT
+                early = ReloginRun.TIMED_OUT
             else:
                 continue
-            self._end_early(proc)
+            if proc.poll() is None:  # else it ended by itself since the last look
+                run = early
+                self._end_early(row, proc)
             break
         # The status alone. It decides nothing, and the helper's output is not kept.
         # Only a plain whole number is one; None is that of a helper no signal has ended.
@@ -2453,14 +2453,27 @@ class BackgroundRelogin:
         self._logger.info("The re-login helper of account %s ended with %s", row.num, said)
         return run
 
-    def _end_early(self, proc: subprocess.Popen) -> None:
+    def _end_early(self, row: ReloginRow, proc: subprocess.Popen) -> None:
         """The terminate signal, a wait, and the kill signal for a helper that did not end.
 
         A helper that is terminated can end its own work in its own order: the
-        sign-in it was at, its locks. A kill leaves that half done.
+        sign-in it was at, its locks. A kill leaves that half done. One that
+        is still there after both waits is given up.
+
+        A signal that could not be sent does not end the wait: the helper may
+        end all the same, and a run left here would lose sight of it. The log
+        has a line for it, or nothing would say why a helper was given up.
         """
         for kill in (False, True):
-            self._signal_process(proc.pid, kill=kill)
+            failure = None
+            try:
+                self._signal_process(proc.pid, kill=kill)
+            except Exception as exc:
+                failure = _failure_name(exc)
+            if failure is not None:
+                self._logger.warning(
+                    "The re-login helper of account %s could not be signalled: %s", row.num, failure
+                )
             try:
                 proc.wait(timeout=self._stop_wait)
                 return
@@ -2475,16 +2488,15 @@ class BackgroundRelogin:
         one's. A store that cannot be read shows no new sign-in, nor that the
         account moved: the sign-in did not finish as far as anyone can tell.
         """
-        now_held, failure = LoginExpiry(held=True), None
         try:
-            now_held = self._look(row)
+            found = self._look(row)
+            return relogin_end(
+                held=found.held, before=before, after=found.expires_at, now=self._now(), run=run
+            )
         except Exception as exc:
             failure = _failure_name(exc)  # its name alone: a message could quote what was read
-        if failure is not None:
-            self._logger.debug("How the sign-in of account %s ended could not be read: %s", row.num, failure)
-        return relogin_end(
-            held=now_held.held, before=before, after=now_held.expires_at, now=self._now(), run=run
-        )
+        self._logger.debug("How the sign-in of account %s ended could not be read: %s", row.num, failure)
+        return ReloginEnd(ReloginResult.DID_NOT_FINISH, reason=run)
 
 
 # ---- notices ----------------------------------------------------------------------
