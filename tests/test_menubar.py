@@ -3791,7 +3791,10 @@ def test_the_end_of_a_failed_test_sends_no_signal_by_a_number_from_the_tests_own
         runs, helper = helper_runs.make(_NEVER_LOOKS)
         runs.start(_ROW, [helper, "2"], None)
         helper_runs.notes("ready")
-    assert senders and threading.get_ident() not in senders
+    # One signal, from the run's worker: the helper ends of the terminate signal,
+    # and no kill follows. The count matters: a thread that starts once the
+    # worker is over can be given the worker's number.
+    assert senders == [helper_runs.threads[0].ident]
 
 
 @_both_ways
