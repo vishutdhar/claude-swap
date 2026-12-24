@@ -4911,6 +4911,7 @@ def test_a_relogin_click_judges_the_live_login_as_the_store_has_it_then(
     _press_relogin(app, "1")
     if runs_the_helper:
         _tell_the_end(app)
+    _wait_idle(app, timeout=30)  # a tick that sees another account in use reads again
     assert opened == [("1", [helper, "1"] if runs_the_helper else [*_OWN, "login", "1"])]
 
 
@@ -4927,6 +4928,7 @@ def test_a_relogin_click_asks_about_the_account_that_was_clicked(
     _press_relogin(app, healthy)
     _tell_the_end(app)
     _press_relogin(app, signed_out)
+    _wait_idle(app, timeout=30)
     assert opened == [(healthy, [helper, healthy]), (signed_out, [*_OWN, "login", signed_out])]
 
 
@@ -4941,6 +4943,7 @@ def test_a_relogin_click_goes_by_the_account_the_live_config_names(relogin_store
     _press_relogin(app, "1")
     _press_relogin(app, "2")
     _tell_the_end(app)
+    _wait_idle(app, timeout=30)
     assert opened == [("1", [*_OWN, "login", "1"]), ("2", [helper, "2"])]
 
 
