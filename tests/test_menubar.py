@@ -3533,6 +3533,23 @@ def test_an_error_of_the_wait_for_a_helper_counts_as_not_ended_yet(caplog, ends_
     assert caplog.messages == [f"The re-login helper of account 2 ended with {status}"]
 
 
+@pytest.mark.parametrize("status", [0, -15])
+def test_a_wait_that_fails_with_the_status_of_the_helper_known_is_the_last_step(caplog, status):
+    # The helper was waited for by then: its number can be another process's.
+    caplog.set_level(logging.DEBUG, logger="claude-swap")
+    child = _Child(ends_on=())
+
+    def wait(timeout):
+        child.seen.append(("wait", timeout))
+        child.returncode = status
+        raise OSError(errno.EIO, "no answer")
+
+    child.wait = wait
+    assert _end_step_by_step(child, stopped=True) == _did_not_finish("STOPPED")
+    assert child.seen == [("terminate", 4242), ("wait", 5), "the store"]
+    assert caplog.messages == [f"The re-login helper of account 2 ended with status {status}"]
+
+
 @_each_way_it_ends
 @pytest.mark.parametrize("wait_fails", [False, True])
 @pytest.mark.parametrize("call, answers, stopped", [

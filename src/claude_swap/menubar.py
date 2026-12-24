@@ -2493,7 +2493,8 @@ class BackgroundRelogin:
 
         A wait that fails says no more than one whose time ran out, that the
         helper has not ended yet, and like it has no line. Each step is tried
-        once.
+        once. When the helper's status is known by then it was waited for, and
+        its number is not its own any more: no signal follows.
         """
         for kill in (False, True):
             failure = None
@@ -2509,7 +2510,8 @@ class BackgroundRelogin:
                 proc.wait(timeout=self._stop_wait)
                 return
             except Exception:  # ``TimeoutExpired``, or an error of the wait itself
-                continue
+                if proc.returncode is not None:
+                    return
 
     def _judge(self, row: ReloginRow, before: float | None, run: ReloginRun) -> ReloginEnd:
         """How the sign-in ended, as the store has it now (``relogin_end``).
