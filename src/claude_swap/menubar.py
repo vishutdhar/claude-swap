@@ -2371,8 +2371,8 @@ class BackgroundRelogin:
         except Exception as exc:
             failure = _start_failure_name(exc)
         if failure is not None:
-            self._not_started(row, failure)
             self._work(row, before, lambda: ReloginRun.NOT_STARTED)
+            self._not_started(row, failure)  # last: were it to raise before, the run would have no end
         return True
 
     @property

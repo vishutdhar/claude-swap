@@ -3445,6 +3445,27 @@ def test_a_run_whose_thread_cannot_start_has_an_end_all_the_same(caplog):
     assert caplog.messages == ["The re-login helper of account 2 could not be started: RuntimeError"]
 
 
+def test_a_run_whose_thread_cannot_start_has_its_end_before_the_line_about_it_is_written(monkeypatch):
+    # Else a log that raises would leave the run held with no end, and no click could start another.
+    threads, refusals = _ManualThreads(), [RuntimeError("can't start new thread")]
+
+    def start_thread(target):
+        if refusals:
+            raise refusals.pop()
+        threads(target)
+
+    def warning(*_args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(logging.getLogger("claude-swap"), "warning", warning)
+    runs, _threads = _run_with(_Child(status=0), start_thread=start_thread)
+    with pytest.raises(OSError, match="No space left on device"):  # the one who asked for the start gets it
+        runs.start(_ROW, [_HELPER, "2"], None)
+    assert runs.running is _ROW
+    assert runs.take() == menubar.ReloginDone(_ROW, _did_not_finish("NOT_STARTED"))
+    assert _over(runs, threads) == _did_not_finish("ENDED")  # and the next start is a run as any other
+
+
 def test_a_store_that_cannot_be_read_at_the_end_shows_no_new_sign_in(caplog):
     # Nor does it show that the account moved. The error's own words can quote what was read.
     def torn(_row):
