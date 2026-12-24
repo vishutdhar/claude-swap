@@ -1248,15 +1248,53 @@ def test_the_running_row_stays_when_its_new_login_shows_before_the_helper_has_en
     assert _row_of(num, rows).time == "signing in\u2026"
 
 
-def test_the_rows_of_a_long_run_have_one_divider():
-    # The running row is due by the same clock as the others: were it held at
-    # what it was at the click, a row after it could become due before it does.
+def test_the_running_row_stays_when_its_old_login_runs_out_while_it_runs():
+    # Account 2's sign-in is over at the click, and account 1's, second below
+    # it, is over eleven seconds later: two that are over go by their number.
+    accts = [_login_row("1", 10), _login_row("2", -1)]
+    idle = _relogin_rows(*accts)
+    assert [r.num for r in idle] == ["2", "1"]
+    assert [r.num for r in menubar.relogin_rows(
+        menubar._adapt_snapshot(_FakeSnap(accts)), names_only=True, now=_NOW + 11
+    )] == ["1", "2"]  # premise
+    rows = _rows_while(_row_of("1", idle), *accts, now=_NOW + 11)
+    assert [(r.num, r.time) for r in rows] == [("2", "needed"), ("1", "signing in\u2026")]
+
+
+@pytest.mark.parametrize("num, changed, order", [
+    # Another program renews account 4, the first: the rows below it move up, the running one stays.
+    ("1", {"4": _login_row("4", 24 * _DAY, alias="Fri")}, ["2", "1", "4", "3", "5"]),
+    ("3", {"4": _login_row("4", 24 * _DAY, alias="Fri")}, ["1", "2", "4", "3", "5"]),
+    # The login of account 3, below it, is dead now.
+    ("2", {"3": _login_row("3", sentinel="re-login needed", alias="Thu")}, ["3", "4", "2", "1", "5"]),
+    # An account more, and accounts less: with no such place left, the last one.
+    ("2", {"6": _login_row("6", -5, alias="Sun")}, ["4", "6", "2", "1", "3", "5"]),
+    ("3", {"4": None, "5": None}, ["1", "2", "3"]),
+    ("5", {"1": None, "2": None, "3": None}, ["4", "5"]),
+    ("4", {"1": None, "2": None, "3": None, "5": None}, ["4"]),
+])
+def test_the_running_row_keeps_its_index_when_the_other_rows_change(num, changed, order):
+    idle = _relogin_rows(*_roster())
+    assert [r.num for r in idle] == ["4", "1", "2", "3", "5"]  # premise
+    after = {**{a.number: a for a in _roster()}, **changed}
+    rows = _rows_while(_row_of(num, idle), *(a for a in after.values() if a is not None))
+    assert [r.num for r in rows] == order
+    assert [r.index for r in rows] == list(range(len(rows)))
+
+
+def test_the_running_row_is_due_as_it_was_at_the_click_and_the_divider_goes_by_every_rows_own():
     accts = [_login_row("1", 7 * _DAY + 60), _login_row("2", 7 * _DAY + 120), _login_row("3", 20 * _DAY)]
     clicked = _relogin_rows(*accts)[0]
     assert (clicked.num, clicked.due) == ("1", False)  # premise
     rows = _rows_while(clicked, *accts, now=_NOW + 600)
     assert [(r.num, r.due, r.divider_before) for r in rows] == [
-        ("1", True, False), ("2", True, False), ("3", False, True),
+        ("1", False, False), ("2", True, False), ("3", False, True),
+    ]
+    # Its new login shows, and it is due as it was all the same.
+    renewed = [_login_row("4", 25 * _DAY, alias="Fri") if a.number == "4" else a for a in _roster()]
+    rows = _rows_while(_row_of("4", _relogin_rows(*_roster())), *renewed)
+    assert [(r.num, r.due, r.divider_before) for r in rows] == [
+        ("4", True, False), ("1", True, False), ("2", False, True), ("3", False, False), ("5", False, False),
     ]
 
 

@@ -1385,8 +1385,7 @@ class ReloginRow:
     spoken: str
     due: bool  # the sign-in is over, or ends within ``oauth.LOGIN_DUE_WITHIN_S``
     divider_before: bool = False  # the first row that is not due, after one that is
-    expires_at: float | None = None  # with ``dead``, what gave the row its place
-    dead: bool = False
+    index: int = 0  # its place among the rows, from the top
     off: bool = False  # greyed, and cannot be clicked: a sign-in runs
 
 
@@ -1455,26 +1454,23 @@ def relogin_rows(
 
     ``signing_in`` is the row that was clicked while its account is being
     signed in: that account's row says so, and every row is off. It keeps the
-    place its login gave it at the click. A helper stores the new login before
-    it ends, and a refresh in between would send the row down the list.
+    index it had at the click (the last place when fewer rows are left) and
+    is ``due`` as it was then, whatever its own login and the other rows do. A
+    helper stores the new login before it ends, the old one can run out, and
+    another account's row can change its place: the row that was clicked would
+    jump away under the eye. The other rows stand in their order around it.
     """
     dead = snap.get("dead_logins") or ()
     api_keys = snap.get("api_keys") or ()
     orgs = snap.get("orgs") or {}
-    keyed = []
+    keyed, running = [], None
     for num, email, _active, _display, _last_good, alias, _disabled, _fetched_at, *extra in snap["accounts"]:
         number = str(num)
         if num in api_keys or email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or not _is_slot_number(number):
             continue
-        expires_at, is_dead = extra[0] if extra else None, num in dead
-        running = (
-            signing_in is not None and signing_in.num == number
-            and _is_account_of(signing_in, email, orgs.get(num))
-        )
-        if running:
-            expires_at, is_dead = signing_in.expires_at, signing_in.dead
+        expires_at = extra[0] if extra else None
         left = None if expires_at is None else expires_at - now
-        if is_dead or (left is not None and left <= 0):
+        if num in dead or (left is not None and left <= 0):
             time_text, note, due, urgency = "needed", "re-login needed", True, (0, 0.0)
         elif left is None:
             time_text, note, due, urgency = "", "", False, (2, 0.0)
@@ -1483,20 +1479,22 @@ def relogin_rows(
             note = f"re-login in {time_text}"
             due = oauth.login_time_left(expires_at, False, now) is not None
             urgency = (1, left)
-        if running:
-            time_text, note = SIGNING_IN, "signing in"
         account = f"{number}  {_account_on_one_line(email, alias, names_only=names_only)}"
         row = ReloginRow(
             num=number, email=email, org=orgs.get(num), account=account, time=time_text,
-            spoken=f"{account}, {note}" if note else account, due=due,
-            expires_at=expires_at, dead=is_dead, off=signing_in is not None,
+            spoken=f"{account}, {note}" if note else account, due=due, off=signing_in is not None,
         )
-        keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
+        if signing_in is not None and signing_in.num == number and _is_account_of(signing_in, email, orgs.get(num)):
+            running = replace(row, time=SIGNING_IN, spoken=f"{account}, signing in", due=signing_in.due)
+        else:
+            keyed.append(((urgency, len(number), number), row))  # by length, then text: 9 before 10
     rows = [row for _key, row in sorted(keyed, key=lambda pair: pair[0])]
-    for i in range(1, len(rows)):
-        if rows[i - 1].due and not rows[i].due:
-            rows[i] = replace(rows[i], divider_before=True)
-    return rows
+    if running is not None:
+        rows.insert(signing_in.index, running)  # past the end is the last place
+    return [
+        replace(row, index=i, divider_before=i > 0 and rows[i - 1].due and not row.due)
+        for i, row in enumerate(rows)
+    ]
 
 
 # ---- a command in a Terminal window: the dashboard, a re-login --------------------
