@@ -2875,6 +2875,21 @@ def test_a_notice_the_runner_does_not_post_goes_to_the_library_once(library, run
     assert library == ["runner", _NOTICE]
 
 
+@pytest.mark.parametrize("fails", [
+    pytest.param(lambda argv, **kw: _Proc(1), id="refused"),
+    pytest.param(_raises(lambda argv, said: RuntimeError(said)), id="an-error"),
+])
+def test_the_library_is_given_the_texts_as_they_came_and_not_as_the_script_has_them(library, fails):
+    scripts = []
+
+    def run(argv, **kwargs):
+        scripts.append(kwargs["input"].decode("utf-8"))
+        return fails(argv, **kwargs)
+
+    menubar.notify(*_AS_GIVEN, run=run)
+    assert (scripts, library) == ([_AS_SCRIPT], [_AS_GIVEN])
+
+
 @pytest.mark.parametrize("none", [None, ""])
 def test_with_no_runner_named_a_notice_goes_to_the_library_and_starts_nothing(library, monkeypatch, none):
     monkeypatch.setattr(menubar, "NOTICE_RUNNER", none)
