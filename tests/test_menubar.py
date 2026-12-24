@@ -2787,6 +2787,24 @@ def _named_after(script):
     return type(script, (Exception,), {"__module__": "builtins"})()
 
 
+def _nameless(part, script):
+    """An error whose class raises when the module asks it for ``part`` of its name.
+
+    Only when the module does: pytest reads the name as well to report a test
+    that failed, and an error there ends the whole run.
+    """
+    class Meta(type):
+        def __getattribute__(cls, name):
+            if name == part and sys._getframe(1).f_globals is vars(menubar):
+                raise RuntimeError(script)
+            return super().__getattribute__(name)
+
+    class Nameless(Exception, metaclass=Meta):
+        pass
+
+    return Nameless()
+
+
 # How the runner can fail to post, and the word for it in the log. Each error
 # carries the script, as a real one can.
 _NOT_POSTED = [
@@ -2809,6 +2827,13 @@ _NOT_POSTED = [
     pytest.param(
         lambda argv, **kw: _Unreadable(_named_after(kw["input"].decode("utf-8"))),
         "Exception", id="a-status-whose-error-is-named-after-the-script",
+    ),
+    pytest.param(
+        _raises(lambda argv, said: _nameless("__qualname__", said)), "Exception", id="an-error-whose-name-cannot-be-read",
+    ),
+    pytest.param(
+        lambda argv, **kw: _Unreadable(_nameless("__module__", kw["input"].decode("utf-8"))),
+        "Exception", id="a-status-whose-error-has-a-module-that-cannot-be-read",
     ),
     # Only a plain integer is a status. The text is one ``_notice_lines`` finds in any line of the log.
     pytest.param(lambda argv, **kw: _Proc("unsent@example.com"), "no status", id="a-text-as-status"),
@@ -2848,6 +2873,8 @@ def test_a_notice_nothing_can_post_raises_nothing(failing_library, notice_log, r
 @pytest.mark.parametrize("error, name", [
     pytest.param(TimeoutError, "TimeoutError", id="of-a-trusted-module"),
     pytest.param(_named_after, "Exception", id="named-after-the-script"),
+    pytest.param(lambda said: _nameless("__qualname__", said), "Exception", id="whose-name-cannot-be-read"),
+    pytest.param(lambda said: _nameless("__module__", said), "Exception", id="whose-module-cannot-be-read"),
 ])
 def test_an_error_of_the_library_is_named_by_the_logs_own_rule(monkeypatch, notice_log, error, name):
     asked = []

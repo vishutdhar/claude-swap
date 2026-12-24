@@ -2034,6 +2034,15 @@ def notice_script(title: str, subtitle: str, message: str) -> str:
     )
 
 
+def _error_name(exc: Exception) -> str:
+    """How a notice's debug line names an error: by the log's own rule
+    (``_class_name``), which may raise on a hostile class. Never raises."""
+    try:
+        return _class_name(type(exc))
+    except Exception:
+        return UNNAMED_FAILURE
+
+
 def _debug_notice(line: str, *args) -> None:
     """One debug line about a notice. A log that cannot be written stops no notice."""
     try:
@@ -2055,7 +2064,7 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
     runner's arguments, so the script goes to its standard input; and the log
     says how a post failed, never with an error's own words or the runner's,
     which can quote the script. An error is named by the log's own rule
-    (``_class_name``), since a class can be named after the script as well.
+    (``_error_name``), since a class can be named after the script as well.
     ``run`` defaults to ``spawn.run``, looked up at call time.
     """
     if not NOTICE_RUNNER:
@@ -2076,14 +2085,14 @@ def notify(title: str, subtitle: str, message: str, *, run=None) -> None:
             else:
                 failure = f"status {status}"
         except Exception as exc:
-            failure = _class_name(type(exc))
+            failure = _error_name(exc)
     _debug_notice("notice not confirmed by the script runner (%s); trying the library", failure)
     try:
         import rumps  # lazy, as everywhere here: this module loads without it
 
         rumps.notification(title, subtitle, message)
     except Exception as exc:
-        _debug_notice("notice not posted by the library either (%s)", _class_name(type(exc)))
+        _debug_notice("notice not posted by the library either (%s)", _error_name(exc))
 
 
 def _take_worker_snapshot(
